@@ -10,3 +10,16 @@ export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
 export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }
 export interface UploadJob { job_id: string; filename: string; stage: string; result?: UploadResult; error?: string }
+export interface ModelProfile {
+  id: string; label: string; description: string; installed: boolean;
+  missing_model_ids: string[]; download_size_mb: number;
+}
+export interface ModelRuntime {
+  hardware: {ram_gb: number; cpu_threads: number; gpu_name?: string | null; vram_gb?: number | null};
+  recommended_profile: string; active_profile?: string | null; profiles: ModelProfile[];
+  embedding_provider: string; reranker_provider: string;
+}
+export interface ModelJob { job_id: string; profile_id: string; stage: string; error?: string }
+export interface ModelActivation {
+  active_profile: string; embedding_provider: string; reranker_provider: string; reindexed_documents: number;
+}

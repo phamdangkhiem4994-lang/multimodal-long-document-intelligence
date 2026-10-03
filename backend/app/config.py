@@ -11,6 +11,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     data_dir: Path = Path("data")
+    model_dir: Path = Path("models")
     runtime_profile: str = "development"
     text_embedding_provider: str = "auto-e5"
     text_embedding_model_path: Path | None = Path("models/text-embedding")
@@ -44,6 +45,7 @@ class Settings(BaseModel):
         values: dict[str, Any] = {}
         mapping = {
             "MLDI_DATA_DIR": ("data_dir", Path),
+            "MLDI_MODEL_DIR": ("model_dir", Path),
             "MLDI_RUNTIME_PROFILE": ("runtime_profile", str),
             "MLDI_TEXT_EMBEDDING_PROVIDER": ("text_embedding_provider", str),
             "MLDI_TEXT_EMBEDDING_MODEL": ("text_embedding_model_path", Path),

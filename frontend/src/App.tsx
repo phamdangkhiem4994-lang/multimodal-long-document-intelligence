@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, HistoryItem } from './contracts';
+import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime } from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
 
 function readingState(id: string): {page?: number; question?: string; queryId?: string} {
@@ -23,6 +23,11 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
   const [warnings, setWarnings] = useState<number[]>([]);
+  const [modelRuntime, setModelRuntime] = useState<ModelRuntime | null>(null);
+  const [modelJobId, setModelJobId] = useState<string | null>(null);
+  const [modelBusy, setModelBusy] = useState('');
+  const [modelNotice, setModelNotice] = useState('');
+  const [modelError, setModelError] = useState('');
   const initialSelection = useRef(false);
 
   function stopTracking() {
@@ -35,6 +40,31 @@ export default function App() {
     setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, saved.page || 1))); setAnswer(null); setHighlight(null); setError('');
     setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
   }
+  useEffect(() => {
+    api.modelRuntime().then(setModelRuntime).catch(e => setModelError(e.message));
+  }, []);
+  useEffect(() => {
+    if(!modelJobId) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function pollModel() {
+      try {
+        const job = await api.modelJob(modelJobId!);
+        if(!active) return;
+        if(job.stage === 'ready') {
+          setModelRuntime(await api.modelRuntime()); setModelJobId(null); setModelBusy('');
+          setModelNotice('Tải model xong. Có thể chuyển sang profile này.'); return;
+        }
+        if(job.stage === 'failed') {
+          setModelJobId(null); setModelBusy(''); setModelError(job.error || 'Không tải được model.'); return;
+        }
+        setModelBusy('Đang tải model về máy…');
+      } catch(e) {if(active) {setModelJobId(null); setModelBusy(''); setModelError((e as Error).message); return;}}
+      if(active) timer = setTimeout(pollModel, 1200);
+    }
+    void pollModel();
+    return () => {active = false; clearTimeout(timer);};
+  }, [modelJobId]);
   useEffect(() => {
     let active = true;
     api.documents(archivedView).then(d => {if(active) {
@@ -112,6 +142,19 @@ export default function App() {
     try { setAnswer(await api.query(question, selected.document_id)); setHistory(await api.history(selected.document_id)); }
     catch (e) { setError((e as Error).message); } finally { setBusy(''); }
   }
+  async function downloadProfile(profileId: string) {
+    setModelError(''); setModelNotice(''); setModelBusy('Đang chuẩn bị tải model…');
+    try { const job = await api.downloadModelProfile(profileId); setModelJobId(job.job_id); }
+    catch(e) {setModelBusy(''); setModelError((e as Error).message);}
+  }
+  async function activateProfile(profileId: string) {
+    setModelError(''); setModelNotice(''); setModelBusy('Đang chuyển model và cập nhật chỉ mục…');
+    try {
+      const result = await api.activateModelProfile(profileId);
+      setModelRuntime(await api.modelRuntime());
+      setModelNotice(result.reindexed_documents ? `Đã chuyển profile và lập lại chỉ mục ${result.reindexed_documents} tài liệu.` : 'Đã chuyển profile.');
+    } catch(e) {setModelError((e as Error).message);} finally {setModelBusy('');}
+  }
   async function moveDocument() {
     if(!selected) return;
     setBusy(archivedView ? 'Đang khôi phục…' : 'Đang chuyển vào lưu trữ…'); setError('');
@@ -137,6 +180,20 @@ export default function App() {
             onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
         </label>
         <p className="subtle">Báo cáo, paper, luận văn và tài liệu kỹ thuật.</p>
+        {modelRuntime && <details className="model-manager">
+          <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
+          <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
+          {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
+            <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
+            <p>{profile.description}</p>
+            <button disabled={!!modelBusy || !!modelJobId || profile.id === modelRuntime.active_profile}
+              onClick={() => profile.installed ? void activateProfile(profile.id) : void downloadProfile(profile.id)}>
+              {profile.id === modelRuntime.active_profile ? 'Đang dùng' : profile.installed ? 'Dùng profile' : `Tải ~${profile.download_size_mb} MB`}
+            </button>
+          </div>)}
+          {(modelBusy || modelNotice) && <p className="model-status">{modelBusy || modelNotice}</p>}
+          {modelError && <p className="error">{modelError}</p>}
+        </details>}
         <input className="search" aria-label="Tìm tài liệu" placeholder="Tìm tên tài liệu…" value={search} onChange={e => setSearch(e.target.value)}/>
         <div className="library-tabs"><button disabled={!!busy || !!jobId} aria-pressed={!archivedView} onClick={() => setArchivedView(false)}>Thư viện</button><button disabled={!!busy || !!jobId} aria-pressed={archivedView} onClick={() => setArchivedView(true)}>Lưu trữ</button></div>
         {documents.filter(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))).map(d => <button disabled={!!busy} key={d.document_id} className={`document ${selected?.document_id === d.document_id ? 'selected' : ''}`}

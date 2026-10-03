@@ -1,4 +1,4 @@
-import type { Answer, DocumentSummary, Page, UploadResult, HistoryItem, UploadJob } from './contracts';
+import type { Answer, DocumentSummary, Page, UploadResult, HistoryItem, UploadJob, ModelRuntime, ModelJob, ModelActivation } from './contracts';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, options);
@@ -22,5 +22,9 @@ export const api = {
   upload: (file: File) => { const form = new FormData(); form.append('file', file); return request<UploadResult>('/documents', {method: 'POST', body: form}); },
   query: (question: string, document_id: string) => request<Answer>('/query', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({question, document_id, top_k: 5})
-  })
+  }),
+  modelRuntime: () => request<ModelRuntime>('/model-runtime'),
+  downloadModelProfile: (profileId: string) => request<ModelJob>(`/model-profiles/${profileId}/download`, {method: 'POST'}),
+  modelJob: (jobId: string) => request<ModelJob>(`/model-jobs/${jobId}`),
+  activateModelProfile: (profileId: string) => request<ModelActivation>(`/model-profiles/${profileId}/activate`, {method: 'POST'})
 };

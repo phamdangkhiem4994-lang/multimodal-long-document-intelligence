@@ -18,6 +18,7 @@ from app.indexing.text_embeddings import create_text_embedder
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import create_reranker
+from app.runtime.model_manager import ModelManager, ModelNotInstalledError, UnknownProfileError
 from app.models.api import QueryRequest, IngestRequest
 from app.models.answer import Answer
 from app.models.document import DocumentIR
@@ -25,16 +26,35 @@ from app.api.state import AppState
 
 app = FastAPI(title="Multimodal Long-Document Intelligence")
 settings = Settings.from_env()
+model_manager = ModelManager(settings.model_dir)
+active_runtime_profile: str | None = None
+startup_profile = None
+saved_profile_id = model_manager.active_profile_id()
+if saved_profile_id:
+    try:
+        startup_profile = model_manager.resolve(saved_profile_id)
+        active_runtime_profile = saved_profile_id
+    except (ModelNotInstalledError, UnknownProfileError):
+        startup_profile = None
+
+embedding_config = startup_profile['embedding'] if startup_profile else {
+    'provider': settings.text_embedding_provider,
+    'model_path': settings.text_embedding_model_path,
+}
+reranker_config = startup_profile['reranker'] if startup_profile else {
+    'provider': settings.reranker_provider,
+    'model_path': settings.reranker_model_path,
+}
 configured_embedder = create_text_embedder(
-    settings.text_embedding_provider,
-    model_path=settings.text_embedding_model_path,
+    embedding_config['provider'],
+    model_path=embedding_config['model_path'],
     device=settings.text_embedding_device,
     query_prefix=settings.text_embedding_query_prefix,
     document_prefix=settings.text_embedding_document_prefix,
 )
 configured_reranker = create_reranker(
-    settings.reranker_provider,
-    model_path=settings.reranker_model_path,
+    reranker_config['provider'],
+    model_path=reranker_config['model_path'],
     device=settings.reranker_device,
     batch_size=settings.reranker_batch_size,
 )
@@ -48,6 +68,8 @@ upload_dir = Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
 application_state.recover_interrupted_jobs()
 processing_lock = RLock()
+model_processing_lock = RLock()
+model_download_jobs: dict[str, dict] = {}
 
 
 def reset_index(
@@ -85,6 +107,120 @@ def runtime_status():
             'layout_provider': 'heuristic', 'reasoner': 'extractive',
             'indexed_documents': len(indexer.documents),
             'persistence_enabled': index_file is not None}
+
+
+@app.get('/model-runtime')
+def model_runtime_status():
+    payload = model_manager.status()
+    payload['active_profile'] = active_runtime_profile
+    if payload['active_profile'] is None:
+        embedding_name = configured_embedder.__class__.__name__ if configured_embedder is not None else 'none'
+        reranker_name = getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__)
+        if embedding_name == 'HashingTextEmbedder' and reranker_name in {'CandidateReranker', 'heuristic'}:
+            payload['active_profile'] = 'lite'
+        elif embedding_name == 'SentenceTransformerTextEmbedder' and reranker_name == 'cross-encoder':
+            model_path = str(getattr(configured_embedder, 'model_path', ''))
+            payload['active_profile'] = 'quality' if 'e5-base' in model_path else 'balanced'
+    payload.update({
+        'embedding_provider': configured_embedder.__class__.__name__ if configured_embedder is not None else 'none',
+        'embedding_identifier': getattr(configured_embedder, 'identifier', None),
+        'reranker_provider': getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__),
+    })
+    return payload
+
+
+def _activate_model_profile(profile_id: str) -> dict:
+    global configured_embedder, configured_reranker, indexer, active_runtime_profile
+    try:
+        profile = model_manager.resolve(profile_id)
+    except ModelNotInstalledError as exc:
+        raise HTTPException(
+            409,
+            {
+                'code': 'models_not_installed',
+                'profile_id': profile_id,
+                'missing_model_ids': exc.missing_model_ids,
+            },
+        ) from exc
+    except UnknownProfileError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    embedding_config = profile['embedding']
+    reranker_config = profile['reranker']
+    new_embedder = create_text_embedder(
+        embedding_config['provider'],
+        model_path=embedding_config['model_path'],
+        device=settings.text_embedding_device,
+    )
+    new_reranker = create_reranker(
+        reranker_config['provider'],
+        model_path=reranker_config['model_path'],
+        device=settings.reranker_device,
+        batch_size=settings.reranker_batch_size,
+    )
+
+    previous_identifier = getattr(indexer.embedder, 'identifier', None)
+    next_identifier = getattr(new_embedder, 'identifier', None)
+    reindexed_documents = 0
+    if previous_identifier != next_identifier:
+        documents = list(indexer.documents.values())
+        replacement = HierarchicalIndexer(embedder=new_embedder)
+        for document in documents:
+            replacement.index(document)
+        indexer = replacement
+        reindexed_documents = len(documents)
+        _save_index()
+    else:
+        indexer.embedder = new_embedder
+
+    configured_embedder = new_embedder
+    configured_reranker = new_reranker
+    model_manager.activate(profile_id)
+    active_runtime_profile = profile_id
+    return {
+        'active_profile': profile_id,
+        'embedding_provider': embedding_config['provider'],
+        'reranker_provider': reranker_config['provider'],
+        'reindexed_documents': reindexed_documents,
+        'profile': model_manager.profile(profile_id),
+    }
+
+
+@app.post('/model-profiles/{profile_id}/activate')
+def activate_model_profile(profile_id: str):
+    with processing_lock:
+        return _activate_model_profile(profile_id)
+
+
+def _download_model_profile(job_id: str, profile_id: str) -> None:
+    job = model_download_jobs[job_id]
+    job['stage'] = 'downloading'
+    try:
+        with model_processing_lock:
+            result = model_manager.download_profile(profile_id)
+        job.update(stage='ready', result=result)
+    except Exception as exc:
+        job.update(stage='failed', error=str(exc))
+
+
+@app.post('/model-profiles/{profile_id}/download', status_code=202)
+def download_model_profile(profile_id: str, background: BackgroundTasks):
+    try:
+        model_manager.profile(profile_id)
+    except UnknownProfileError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    job = {'job_id': uuid4().hex, 'profile_id': profile_id, 'stage': 'queued'}
+    model_download_jobs[job['job_id']] = job
+    background.add_task(_download_model_profile, job['job_id'], profile_id)
+    return job
+
+
+@app.get('/model-jobs/{job_id}')
+def model_download_job(job_id: str):
+    job = model_download_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, 'Không tìm thấy lượt tải model')
+    return job
 
 
 def _ingestion_pipeline():

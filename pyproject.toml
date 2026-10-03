@@ -28,6 +28,7 @@ ml = [
   "torch>=2.3",
   "transformers>=4.44",
   "sentence-transformers>=3.0",
+  "huggingface-hub>=0.24",
   "faiss-cpu>=1.8",
   "qdrant-client>=1.10",
 ]
