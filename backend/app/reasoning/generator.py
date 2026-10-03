@@ -6,6 +6,22 @@ from typing import Any
 
 class GroundedAnswerGenerator:
     @staticmethod
+    def _asks_for_locator(query: str) -> bool:
+        lowered = query.lower()
+        return any(
+            phrase in lowered
+            for phrase in (
+                "mục nào",
+                "câu nào",
+                "phần nào",
+                "đoạn nào",
+                "where in",
+                "which item",
+                "which section",
+            )
+        )
+
+    @staticmethod
     def _tokens(text: str) -> set[str]:
         return set(re.findall(r"\w+", text.lower(), flags=re.UNICODE))
 
@@ -118,6 +134,14 @@ class GroundedAnswerGenerator:
             answer = self._extract_numbered_item(query, evidence, item_number) or ""
             if answer and self._asks_for_answer(query) and not self._contains_explicit_answer(answer):
                 answer = f"{answer} Tài liệu không cung cấp đáp án cho câu hỏi này trong bằng chứng đã truy xuất."
+
+        if (
+            not answer
+            and evidence
+            and evidence[0].get("level") == "item"
+            and self._asks_for_locator(query)
+        ):
+            answer = str(evidence[0].get("content", "")).strip()
 
         if not answer:
             answer = self._best_matching_span(query, evidence) or ""

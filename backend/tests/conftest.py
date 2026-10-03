@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import os
+
 import pymupdf
 import pytest
+
+
+# Keep the test suite deterministic even when optional local ML models exist.
+os.environ.setdefault("MLDI_TEXT_EMBEDDING_PROVIDER", "hashing")
+os.environ.setdefault("MLDI_RERANKER_PROVIDER", "heuristic")
 
 
 @pytest.fixture(autouse=True)
@@ -41,4 +48,3 @@ def sample_heading_pdf(tmp_path):
     doc.save(path)
     doc.close()
     return path
-

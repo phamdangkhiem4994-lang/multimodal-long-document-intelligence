@@ -91,3 +91,31 @@ def test_natural_language_query_selects_relevant_numbered_item_instead_of_whole_
     assert result["answer"] == (
         "14. Biến static là gì? Ứng dụng của static trong bài toán đoạn thẳng (LINE)?"
     )
+
+
+def test_generator_trusts_top_item_level_evidence_after_reranking():
+    evidence = [
+        {
+            "evidence_id": "theory-14",
+            "page": 1,
+            "type": "text",
+            "level": "item",
+            "score": 0.92,
+            "content": "14. Biến static là gì? Ứng dụng của static trong bài toán Line?",
+        },
+        {
+            "evidence_id": "programming-6",
+            "page": 2,
+            "type": "text",
+            "level": "item",
+            "score": 0.70,
+            "content": "6. Viết phương thức trong lớp Line để trả về đoạn thẳng dài hơn.",
+        },
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Trong phần lý thuyết, mục nào nói về biến dùng chung cho cả lớp Line?",
+        evidence,
+    )
+
+    assert result["answer"].startswith("14. Biến static")

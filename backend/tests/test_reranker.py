@@ -1,0 +1,347 @@
+import numpy as np
+
+from app.retrieval.reranker import CandidateReranker, CrossEncoderReranker, create_reranker
+
+
+def _candidate(evidence_id, content, fusion):
+    return {
+        "evidence_id": evidence_id,
+        "content": content,
+        "section_id": "s1",
+        "component_scores": {"fusion": fusion},
+    }
+
+
+def test_cross_encoder_reranker_loads_local_model_and_reorders_candidates(tmp_path):
+    calls = []
+
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            assert pairs == [
+                ("doanh thu tăng vì sao", "Doanh thu năm nay là 130."),
+                ("doanh thu tăng vì sao", "Doanh thu tăng vì nhu cầu xuất khẩu phục hồi."),
+            ]
+            assert kwargs["batch_size"] == 2
+            assert kwargs["show_progress_bar"] is False
+            assert kwargs["convert_to_numpy"] is True
+            return np.asarray([-2.0, 4.0])
+
+    def factory(path, **kwargs):
+        calls.append((path, kwargs))
+        return FakeModel()
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        device="cpu",
+        batch_size=2,
+        model_factory=factory,
+    )
+    ranked = reranker.rerank(
+        "doanh thu tăng vì sao",
+        [
+            _candidate("amount", "Doanh thu năm nay là 130.", 0.9),
+            _candidate("reason", "Doanh thu tăng vì nhu cầu xuất khẩu phục hồi.", 0.5),
+        ],
+        top_k=2,
+    )
+
+    assert [item["evidence_id"] for item in ranked] == ["reason", "amount"]
+    assert np.isclose(
+        ranked[0]["component_scores"]["cross_encoder"],
+        1.0 / (1.0 + np.exp(-4.0)),
+    )
+    assert reranker.mode == "cross-encoder"
+    assert calls == [
+        (
+            str(tmp_path),
+            {
+                "device": "cpu",
+                "local_files_only": True,
+                "trust_remote_code": False,
+            },
+        )
+    ]
+
+
+def test_cross_encoder_reranker_falls_back_to_heuristic_on_runtime_failure(tmp_path):
+    class BrokenModel:
+        def predict(self, pairs, **kwargs):
+            raise RuntimeError("model unavailable")
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: BrokenModel(),
+        fallback=CandidateReranker(),
+    )
+    ranked = reranker.rerank(
+        "export demand",
+        [
+            _candidate("weak", "Revenue was 130.", 0.3),
+            _candidate("strong", "Export demand recovered.", 0.3),
+        ],
+        top_k=1,
+    )
+
+    assert ranked[0]["evidence_id"] == "strong"
+    assert reranker.mode == "heuristic-fallback"
+
+
+def test_auto_reranker_falls_back_without_local_model(tmp_path):
+    reranker = create_reranker("auto", model_path=tmp_path / "missing")
+
+    assert isinstance(reranker, CandidateReranker)
+
+
+def test_auto_reranker_uses_cross_encoder_when_local_model_exists(tmp_path):
+    reranker = create_reranker("auto", model_path=tmp_path)
+
+    assert isinstance(reranker, CrossEncoderReranker)
+
+
+def test_heuristic_reranker_uses_context_path_to_disambiguate_same_number():
+    reranker = CandidateReranker()
+    ranked = reranker.rerank(
+        "câu hỏi lý thuyết số 14",
+        [
+            {
+                **_candidate("programming", "14. Tạo một danh sách ArrayList.", 0.7),
+                "context_path": ["CHƯƠNG 2", "B. BÀI TẬP LẬP TRÌNH"],
+            },
+            {
+                **_candidate("theory", "14. Biến static là gì?", 0.7),
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "theory"
+
+
+def test_cross_encoder_scores_context_path_together_with_content(tmp_path):
+    seen = []
+
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            seen.extend(pairs)
+            return np.asarray([0.0])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    reranker.rerank(
+        "lý thuyết số 14",
+        [
+            {
+                **_candidate("theory", "14. Biến static là gì?", 0.5),
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            }
+        ],
+        top_k=1,
+    )
+
+    assert seen == [
+        (
+            "lý thuyết số 14",
+            "CHƯƠNG 2\nCÂU HỎI LÝ THUYẾT\n14. Biến static là gì?",
+        )
+    ]
+
+
+def test_cross_encoder_uses_matching_subsection_label_to_break_semantic_tie(tmp_path):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            # The generic semantic model slightly prefers the programming item.
+            return np.asarray([1.0, 0.8])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    ranked = reranker.rerank(
+        "trong phần lý thuyết mục nào nói về biến dùng chung cho lớp Line",
+        [
+            {
+                **_candidate("programming", "22. Đếm đối tượng Line bằng biến static.", 0.7),
+                "level": "item",
+                "item_number": 22,
+                "context_path": ["CHƯƠNG 2", "B. BÀI TẬP LẬP TRÌNH"],
+            },
+            {
+                **_candidate("theory", "14. Biến static là gì? Ứng dụng trong Line?", 0.7),
+                "level": "item",
+                "item_number": 14,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "theory"
+    assert ranked[0]["component_scores"]["context_label_match"] > 0
+
+
+def test_structural_locator_query_prefers_matching_subsection_when_model_semantics_disagree(tmp_path):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            # Mirrors the real CPU-model behavior observed on the OOP document:
+            # programming/static looks semantically stronger, while the query explicitly
+            # constrains the answer to the theory subsection.
+            return np.asarray([-1.067, -2.89])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    ranked = reranker.rerank(
+        "Trong phần lý thuyết, mục nào nói về biến dùng chung cho cả lớp Line?",
+        [
+            {
+                **_candidate("programming", "22. Đếm số đối tượng Line bằng biến static.", 0.664),
+                "level": "item",
+                "item_number": 22,
+                "context_path": ["CHƯƠNG 2", "B. BÀI TẬP LẬP TRÌNH"],
+            },
+            {
+                **_candidate("theory", "14. Biến static là gì? Ứng dụng trong Line?", 0.757),
+                "level": "item",
+                "item_number": 14,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "theory"
+
+
+def test_cross_encoder_keeps_content_lexical_signal_inside_same_subsection(tmp_path):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            # The generic model is only slightly more confident about item 15.
+            # Lexical evidence in the actual item text should break this near-tie.
+            return np.asarray([0.05, 0.0])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    ranked = reranker.rerank(
+        "Trong phần lý thuyết, mục nào nói về biến dùng chung cho cả lớp Line?",
+        [
+            {
+                **_candidate(
+                    "item-15",
+                    "15. Tại sao trong bài tập Line, các điểm đỉnh lại sử dụng khởi tạo không tham số?",
+                    0.70,
+                ),
+                "level": "item",
+                "item_number": 15,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+            {
+                **_candidate(
+                    "item-14",
+                    "14. Biến static là gì? Ứng dụng của static trong bài toán đoạn thẳng Line?",
+                    0.70,
+                ),
+                "level": "item",
+                "item_number": 14,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "item-14"
+    assert ranked[0]["component_scores"]["content_exact_match"] > ranked[1]["component_scores"]["content_exact_match"]
+
+
+def test_item_locator_prefers_item_evidence_over_parent_block(tmp_path):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            return np.asarray([0.0, 0.05])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    ranked = reranker.rerank(
+        "Trong phần lý thuyết, mục nào nói về biến dùng chung cho cả lớp Line?",
+        [
+            {
+                **_candidate(
+                    "parent",
+                    (
+                        "13. Tại sao cần nhiều constructor? "
+                        "14. Biến static là gì? Ứng dụng của static trong Line? "
+                        "15. Tại sao trong bài tập Line lại dùng khởi tạo không tham số?"
+                    ),
+                    0.90,
+                ),
+                "level": "element",
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+            {
+                **_candidate(
+                    "item-14",
+                    "14. Biến static là gì? Ứng dụng của static trong Line?",
+                    0.76,
+                ),
+                "level": "item",
+                "item_number": 14,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "item-14"
+    assert ranked[0]["component_scores"]["granularity_match"] == 1.0
+
+
+def test_heuristic_fallback_prefers_matching_item_for_locator_query():
+    reranker = CandidateReranker()
+    ranked = reranker.rerank(
+        "Trong phần lý thuyết, mục nào nói về biến dùng chung cho cả lớp Line?",
+        [
+            {
+                **_candidate(
+                    "parent",
+                    (
+                        "13. Tại sao cần nhiều constructor? "
+                        "14. Biến static là gì? Ứng dụng của static trong Line? "
+                        "15. Tại sao trong bài tập Line lại dùng khởi tạo không tham số?"
+                    ),
+                    0.90,
+                ),
+                "level": "element",
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+            {
+                **_candidate(
+                    "item-14",
+                    "14. Biến static là gì? Ứng dụng của static trong Line?",
+                    0.76,
+                ),
+                "level": "item",
+                "item_number": 14,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+            {
+                **_candidate(
+                    "item-15",
+                    "15. Tại sao trong bài tập Line lại dùng khởi tạo không tham số?",
+                    0.70,
+                ),
+                "level": "item",
+                "item_number": 15,
+                "context_path": ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"],
+            },
+        ],
+        top_k=3,
+    )
+
+    assert ranked[0]["evidence_id"] == "item-14"
+    assert ranked[0]["component_scores"]["granularity_match"] == 1.0

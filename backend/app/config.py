@@ -12,9 +12,15 @@ class Settings(BaseModel):
 
     data_dir: Path = Path("data")
     runtime_profile: str = "development"
-    text_embedding_provider: str = "hashing"
-    text_embedding_model_path: Path | None = None
+    text_embedding_provider: str = "auto-e5"
+    text_embedding_model_path: Path | None = Path("models/text-embedding")
     text_embedding_device: str = "cpu"
+    text_embedding_query_prefix: str = ""
+    text_embedding_document_prefix: str = ""
+    reranker_provider: str = "auto"
+    reranker_model_path: Path | None = Path("models/reranker")
+    reranker_device: str = "cpu"
+    reranker_batch_size: int = 4
     visual_embedding_provider: str = "local"
     vector_store_provider: str = "numpy"
     ocr_provider: str = "noop"
@@ -42,6 +48,12 @@ class Settings(BaseModel):
             "MLDI_TEXT_EMBEDDING_PROVIDER": ("text_embedding_provider", str),
             "MLDI_TEXT_EMBEDDING_MODEL": ("text_embedding_model_path", Path),
             "MLDI_TEXT_EMBEDDING_DEVICE": ("text_embedding_device", str),
+            "MLDI_TEXT_EMBEDDING_QUERY_PREFIX": ("text_embedding_query_prefix", str),
+            "MLDI_TEXT_EMBEDDING_DOCUMENT_PREFIX": ("text_embedding_document_prefix", str),
+            "MLDI_RERANKER_PROVIDER": ("reranker_provider", str),
+            "MLDI_RERANKER_MODEL": ("reranker_model_path", Path),
+            "MLDI_RERANKER_DEVICE": ("reranker_device", str),
+            "MLDI_RERANKER_BATCH_SIZE": ("reranker_batch_size", int),
             "MLDI_VISUAL_EMBEDDING_PROVIDER": ("visual_embedding_provider", str),
             "MLDI_VECTOR_STORE_PROVIDER": ("vector_store_provider", str),
             "MLDI_OCR_PROVIDER": ("ocr_provider", str),

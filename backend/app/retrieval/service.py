@@ -81,6 +81,7 @@ class HybridRetrievalService:
                 "top_k": top_k,
                 "candidate_count": len(fused),
                 "sources": [name for name, hits in sources.items() if hits],
+                "reranker": getattr(self.reranker, "mode", self.reranker.__class__.__name__),
             },
         )
 

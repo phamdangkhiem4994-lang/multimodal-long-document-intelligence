@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
 
 
 class CandidateReranker:
@@ -10,16 +14,279 @@ class CandidateReranker:
     def _tokens(text: str) -> set[str]:
         return set(re.findall(r"\w+", text.lower()))
 
+    @staticmethod
+    def _candidate_text(candidate: dict) -> str:
+        context = [
+            str(value).strip()
+            for value in candidate.get("context_path", [])
+            if str(value).strip()
+        ]
+        content = str(candidate.get("content", "")).strip()
+        if content:
+            context.append(content)
+        return "\n".join(context)
+
+    @staticmethod
+    def _requested_numbers(query: str) -> set[int]:
+        matches = re.findall(
+            r"\b(?:số|câu(?:\s+hỏi)?|mục|bài)\s*(\d{1,3})\b",
+            query.lower(),
+        )
+        return {int(value) for value in matches}
+
+    @classmethod
+    def _number_match(cls, query: str, candidate: dict) -> float:
+        requested = cls._requested_numbers(query)
+        item_number = candidate.get("item_number")
+        if not requested or item_number is None:
+            return 0.0
+        return 1.0 if int(item_number) in requested else 0.0
+
+    @classmethod
+    def _context_label_match(cls, query: str, candidate: dict) -> float:
+        context_path = candidate.get("context_path") or []
+        if not context_path:
+            return 0.0
+        label_tokens = cls._tokens(str(context_path[-1]))
+        if not label_tokens:
+            return 0.0
+        query_tokens = cls._tokens(query)
+        return len(query_tokens & label_tokens) / len(label_tokens)
+
+    @classmethod
+    def _content_exact_match(cls, query: str, candidate: dict) -> float:
+        query_tokens = cls._tokens(query)
+        if not query_tokens:
+            return 0.0
+        content_tokens = cls._tokens(str(candidate.get("content", "")))
+        return len(query_tokens & content_tokens) / len(query_tokens)
+
+    @staticmethod
+    def _is_structural_query(query: str) -> bool:
+        lowered = query.lower()
+        return any(
+            phrase in lowered
+            for phrase in (
+                "phần ",
+                "mục ",
+                "mục nào",
+                "câu hỏi",
+                "chương ",
+                "section ",
+                "which section",
+                "which item",
+            )
+        )
+
+    @classmethod
+    def _requested_granularity(cls, query: str) -> str | None:
+        lowered = query.lower()
+        if any(
+            phrase in lowered
+            for phrase in (
+                "mục nào",
+                "câu nào",
+                "which item",
+                "which question",
+            )
+        ):
+            return "item"
+        if cls._requested_numbers(query):
+            return "item"
+        return None
+
+    @classmethod
+    def _granularity_match(cls, query: str, candidate: dict) -> float:
+        requested = cls._requested_granularity(query)
+        if requested is None:
+            return 0.0
+        return 1.0 if candidate.get("level") == requested else 0.0
+
     def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
         query_tokens = self._tokens(query)
+        structural_query = self._is_structural_query(query)
+        requested_granularity = self._requested_granularity(query)
         ranked = []
         for candidate in candidates:
-            content_tokens = self._tokens(candidate.get("content", ""))
+            content_tokens = self._tokens(self._candidate_text(candidate))
             exact = len(query_tokens & content_tokens) / max(len(query_tokens), 1)
             hierarchy = 1.0 if candidate.get("section_id") else 0.0
+            number_match = self._number_match(query, candidate)
+            context_label_match = self._context_label_match(query, candidate)
+            content_exact_match = self._content_exact_match(query, candidate)
+            granularity_match = self._granularity_match(query, candidate)
+            item_level = 1.0 if candidate.get("level") == "item" else 0.0
             components = dict(candidate.get("component_scores", {}))
-            components.update({"exact_match": exact, "hierarchy": hierarchy})
-            score = components.get("fusion", 0.0) + 0.15 * exact + 0.05 * hierarchy
+            components.update(
+                {
+                    "exact_match": exact,
+                    "hierarchy": hierarchy,
+                    "number_match": number_match,
+                    "context_label_match": context_label_match,
+                    "content_exact_match": content_exact_match,
+                    "granularity_match": granularity_match,
+                    "item_level": item_level,
+                }
+            )
+            fusion = float(components.get("fusion", 0.0))
+            if requested_granularity == "item":
+                score = (
+                    0.45 * fusion
+                    + 0.20 * context_label_match
+                    + 0.15 * content_exact_match
+                    + 0.15 * granularity_match
+                    + 0.04 * number_match
+                    + 0.01 * item_level
+                )
+            elif structural_query:
+                score = (
+                    0.50 * fusion
+                    + 0.20 * context_label_match
+                    + 0.15 * content_exact_match
+                    + 0.10 * exact
+                    + 0.04 * number_match
+                    + 0.01 * item_level
+                )
+            else:
+                score = (
+                    0.65 * fusion
+                    + 0.20 * content_exact_match
+                    + 0.10 * exact
+                    + 0.04 * number_match
+                    + 0.01 * item_level
+                )
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]
+
+
+class CrossEncoderReranker:
+    """Offline CrossEncoder reranker with a lightweight heuristic fallback."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        device: str = "cpu",
+        batch_size: int = 4,
+        fallback: CandidateReranker | None = None,
+        model_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.device = device
+        self.batch_size = max(int(batch_size), 1)
+        self.fallback = fallback or CandidateReranker()
+        self._model_factory = model_factory
+        self._model = None
+        self.mode = "cross-encoder"
+        if model_factory is None and not self.model_path.exists():
+            raise FileNotFoundError(f"Local reranker model not found: {self.model_path}")
+
+    def _load(self):
+        if self._model is None:
+            factory = self._model_factory
+            if factory is None:
+                from sentence_transformers import CrossEncoder
+
+                factory = CrossEncoder
+            self._model = factory(
+                str(self.model_path),
+                device=self.device,
+                local_files_only=True,
+                trust_remote_code=False,
+            )
+        return self._model
+
+    @staticmethod
+    def _normalize(scores: np.ndarray) -> np.ndarray:
+        scores = np.asarray(scores, dtype=float).reshape(-1)
+        if scores.size == 0:
+            return scores
+        clipped = np.clip(scores, -30.0, 30.0)
+        return 1.0 / (1.0 + np.exp(-clipped))
+
+    def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
+        if not candidates:
+            self.mode = "cross-encoder"
+            return []
+        try:
+            pairs = [(query, self.fallback._candidate_text(item)) for item in candidates]
+            raw_scores = self._load().predict(
+                pairs,
+                batch_size=self.batch_size,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            normalized = self._normalize(raw_scores)
+        except Exception:
+            self.mode = "heuristic-fallback"
+            return self.fallback.rerank(query, candidates, top_k)
+
+        self.mode = "cross-encoder"
+        ranked = []
+        for candidate, model_score in zip(candidates, normalized, strict=True):
+            components = dict(candidate.get("component_scores", {}))
+            components["cross_encoder"] = float(model_score)
+            number_match = self.fallback._number_match(query, candidate)
+            context_label_match = self.fallback._context_label_match(query, candidate)
+            content_exact_match = self.fallback._content_exact_match(query, candidate)
+            granularity_match = self.fallback._granularity_match(query, candidate)
+            item_level = 1.0 if candidate.get("level") == "item" else 0.0
+            structural_query = self.fallback._is_structural_query(query)
+            components["number_match"] = number_match
+            components["context_label_match"] = context_label_match
+            components["content_exact_match"] = content_exact_match
+            components["granularity_match"] = granularity_match
+            components["item_level"] = item_level
+            if structural_query:
+                context_weight = 0.24 if granularity_match or self.fallback._requested_granularity(query) else 0.30
+                score = (
+                    0.40 * float(model_score)
+                    + 0.15 * float(components.get("fusion", 0.0))
+                    + context_weight * context_label_match
+                    + 0.10 * content_exact_match
+                    + 0.04 * number_match
+                    + 0.01 * item_level
+                    + 0.06 * granularity_match
+                )
+            else:
+                score = (
+                    0.50 * float(model_score)
+                    + 0.15 * float(components.get("fusion", 0.0))
+                    + 0.20 * context_label_match
+                    + 0.10 * content_exact_match
+                    + 0.04 * number_match
+                    + 0.01 * item_level
+                )
+            ranked.append({**candidate, "score": score, "component_scores": components})
+        ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
+        return ranked[:top_k]
+
+
+def create_reranker(
+    provider: str,
+    *,
+    model_path: str | Path | None = None,
+    device: str = "cpu",
+    batch_size: int = 4,
+):
+    normalized = provider.strip().lower()
+    if normalized == "auto":
+        if model_path is None or not Path(model_path).exists():
+            return CandidateReranker()
+        return CrossEncoderReranker(
+            model_path,
+            device=device,
+            batch_size=batch_size,
+        )
+    if normalized in {"heuristic", "lightweight", "default"}:
+        return CandidateReranker()
+    if normalized in {"cross-encoder", "cross_encoder", "sentence-transformers"}:
+        if model_path is None:
+            raise ValueError("MLDI_RERANKER_MODEL must point to a local model directory")
+        return CrossEncoderReranker(
+            model_path,
+            device=device,
+            batch_size=batch_size,
+        )
+    raise ValueError(f"Unsupported reranker provider: {provider}")

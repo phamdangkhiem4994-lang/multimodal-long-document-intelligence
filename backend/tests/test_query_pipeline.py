@@ -5,6 +5,7 @@ from app.api import main as api_main
 from app.indexing.indexer import HierarchicalIndexer
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
+from app.retrieval.reranker import CandidateReranker
 
 
 class KeywordEmbedder:
@@ -111,6 +112,98 @@ def test_index_and_query_api_run_end_to_end():
     assert payload["grounding_status"] == "grounded"
     assert payload["evidence"][0]["document_id"] == "annual-report"
     assert payload["evidence"][0]["page"] == 11
+
+
+def test_query_api_uses_configured_reranker(monkeypatch):
+    class TrackingReranker:
+        mode = "tracking"
+
+        def __init__(self):
+            self.called = False
+
+        def rerank(self, query, candidates, top_k):
+            self.called = True
+            return CandidateReranker().rerank(query, candidates, top_k)
+
+    reset_index(embedder=KeywordEmbedder())
+    tracking = TrackingReranker()
+    monkeypatch.setattr(api_main, "configured_reranker", tracking, raising=False)
+    client = TestClient(app)
+    assert client.post("/index", json=sample_document()).status_code == 200
+
+    response = client.post(
+        "/query",
+        json={"question": "revenue 2025", "document_id": "annual-report", "top_k": 2},
+    )
+
+    assert response.status_code == 200
+    assert tracking.called is True
+
+
+def test_hierarchical_retrieval_prefers_numbered_item_under_matching_label():
+    document = {
+        "document_id": "oop",
+        "sections": [
+            {"section_id": "chapter", "title": "CHƯƠNG 2", "start_page": 1, "end_page": 2}
+        ],
+        "pages": [
+            {
+                "number": 1,
+                "elements": [
+                    {
+                        "element_id": "theory-label",
+                        "type": "text",
+                        "section_id": "chapter",
+                        "bbox": {"x0": 0, "y0": 10, "x1": 100, "y1": 20},
+                        "content": "CÂU HỎI LÝ THUYẾT",
+                    },
+                    {
+                        "element_id": "theory",
+                        "type": "text",
+                        "section_id": "chapter",
+                        "bbox": {"x0": 0, "y0": 30, "x1": 500, "y1": 200},
+                        "content": (
+                            "13. Tại sao cần nhiều constructor? "
+                            "14. Biến static là gì? Ứng dụng của static trong Line? "
+                            "15. Tại sao dùng khởi tạo không tham số?"
+                        ),
+                    },
+                    {
+                        "element_id": "programming-label",
+                        "type": "text",
+                        "section_id": "chapter",
+                        "bbox": {"x0": 0, "y0": 220, "x1": 100, "y1": 230},
+                        "content": "B. BÀI TẬP LẬP TRÌNH",
+                    },
+                ],
+            },
+            {
+                "number": 2,
+                "elements": [
+                    {
+                        "element_id": "programming",
+                        "type": "text",
+                        "section_id": "chapter",
+                        "bbox": {"x0": 0, "y0": 10, "x1": 500, "y1": 200},
+                        "content": (
+                            "13. Thử truyền Point vào phương thức. "
+                            "14. Tạo danh sách ArrayList và tìm điểm lớn nhất. "
+                            "15. Tạo mảng Line."
+                        ),
+                    }
+                ],
+            },
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = HybridRetrievalService(indexer).search(
+        "câu hỏi lý thuyết số 14", top_k=3, document_id="oop"
+    )
+
+    assert result.evidence[0]["content"].startswith("14. Biến static")
+    assert result.evidence[0]["context_path"][-1] == "CÂU HỎI LÝ THUYẾT"
 
 
 def test_api_index_survives_indexer_reload(tmp_path):

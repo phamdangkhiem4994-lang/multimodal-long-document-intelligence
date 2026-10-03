@@ -1,5 +1,9 @@
 from app.indexing.indexer import HierarchicalIndexer
-from app.indexing.text_embeddings import SentenceTransformerTextEmbedder
+from app.indexing.text_embeddings import (
+    HashingTextEmbedder,
+    SentenceTransformerTextEmbedder,
+    create_text_embedder,
+)
 from app.indexing.vector_store import NumpyVectorStore
 
 
@@ -85,3 +89,284 @@ def test_sentence_transformer_embedder_loads_only_from_local_path(tmp_path):
             },
         )
     ]
+
+
+def test_sentence_transformer_embedder_supports_query_and_document_prefixes(tmp_path):
+    encoded = []
+
+    class FakeModel:
+        def encode(self, text, **kwargs):
+            encoded.append(text)
+            return [1.0, 0.0]
+
+    embedder = SentenceTransformerTextEmbedder(
+        tmp_path,
+        device="cpu",
+        query_prefix="query: ",
+        document_prefix="passage: ",
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+
+    embedder.encode_document("doanh thu tăng")
+    embedder.encode_query("doanh thu năm nay")
+
+    assert encoded == ["passage: doanh thu tăng", "query: doanh thu năm nay"]
+
+
+def test_indexer_uses_document_and_query_embedding_modes():
+    class ProfileEmbedder:
+        identifier = "profile:test"
+
+        def __init__(self):
+            self.documents = []
+            self.queries = []
+
+        def encode_document(self, text):
+            self.documents.append(text)
+            return [1.0, 0.0]
+
+        def encode_query(self, text):
+            self.queries.append(text)
+            return [1.0, 0.0]
+
+    embedder = ProfileEmbedder()
+    indexer = HierarchicalIndexer(embedder=embedder)
+    indexer.index({"document_id": "doc", "elements": [{"element_id": "e1", "content": "Doanh thu tăng"}]})
+
+    indexer.search_vector("doanh thu")
+
+    assert embedder.documents == ["Doanh thu tăng"]
+    assert embedder.queries == ["doanh thu"]
+
+
+def test_index_reload_rebuilds_vectors_when_embedding_model_changes(tmp_path):
+    class OldEmbedder:
+        identifier = "embedder:old"
+
+        def encode_document(self, text):
+            return [1.0, 0.0]
+
+        def encode_query(self, text):
+            return [1.0, 0.0]
+
+    class NewEmbedder:
+        identifier = "embedder:new"
+
+        def __init__(self):
+            self.documents = []
+
+        def encode_document(self, text):
+            self.documents.append(text)
+            return [0.0, 1.0]
+
+        def encode_query(self, text):
+            return [0.0, 1.0]
+
+    path = tmp_path / "index.json"
+    original = HierarchicalIndexer(embedder=OldEmbedder())
+    original.index({"document_id": "doc", "elements": [{"element_id": "e1", "content": "Doanh thu tăng"}]})
+    original.save(path)
+
+    replacement = NewEmbedder()
+    restored = HierarchicalIndexer.load(path, embedder=replacement)
+
+    assert replacement.documents == ["Doanh thu tăng"]
+    assert restored.search_vector("doanh thu")[0]["id"] == "e1"
+    assert restored.vectors.vectors["doc:e1"].tolist() == [0.0, 1.0]
+
+
+def test_auto_e5_embedder_falls_back_without_local_model(tmp_path):
+    missing = tmp_path / "missing"
+
+    embedder = create_text_embedder("auto-e5", model_path=missing)
+
+    assert isinstance(embedder, HashingTextEmbedder)
+
+
+def test_auto_e5_embedder_uses_e5_prefixes_when_local_model_exists(tmp_path):
+    embedder = create_text_embedder("auto-e5", model_path=tmp_path)
+
+    assert isinstance(embedder, SentenceTransformerTextEmbedder)
+    assert embedder.query_prefix == "query: "
+    assert embedder.document_prefix == "passage: "
+
+
+def test_indexer_adds_nearest_document_label_to_retrieval_context():
+    class RecordingEmbedder:
+        identifier = "recording"
+
+        def __init__(self):
+            self.documents = []
+
+        def encode_document(self, text):
+            self.documents.append(text)
+            return [1.0, 0.0]
+
+        def encode_query(self, text):
+            return [1.0, 0.0]
+
+    embedder = RecordingEmbedder()
+    indexer = HierarchicalIndexer(embedder=embedder)
+    indexer.index(
+        {
+            "document_id": "doc",
+            "sections": [
+                {
+                    "section_id": "chapter-2",
+                    "title": "CHƯƠNG 2: LỚP VÀ ĐỐI TƯỢNG",
+                    "start_page": 1,
+                    "end_page": 2,
+                }
+            ],
+            "pages": [
+                {
+                    "number": 1,
+                    "elements": [
+                        {
+                            "element_id": "theory-label",
+                            "type": "text",
+                            "section_id": "chapter-2",
+                            "bbox": {"x0": 0, "y0": 10, "x1": 10, "y1": 20},
+                            "content": "CÂU HỎI LÝ THUYẾT",
+                        },
+                        {
+                            "element_id": "theory-items",
+                            "type": "text",
+                            "section_id": "chapter-2",
+                            "bbox": {"x0": 0, "y0": 30, "x1": 10, "y1": 40},
+                            "content": "14. Biến static là gì?",
+                        },
+                        {
+                            "element_id": "programming-label",
+                            "type": "text",
+                            "section_id": "chapter-2",
+                            "bbox": {"x0": 0, "y0": 50, "x1": 10, "y1": 60},
+                            "content": "B. BÀI TẬP LẬP TRÌNH",
+                        },
+                    ],
+                },
+                {
+                    "number": 2,
+                    "elements": [
+                        {
+                            "element_id": "programming-items",
+                            "type": "text",
+                            "section_id": "chapter-2",
+                            "bbox": {"x0": 0, "y0": 10, "x1": 10, "y1": 20},
+                            "content": "14. Tạo một danh sách ArrayList.",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+
+    theory = indexer.elements["doc:theory-items"]
+    programming = indexer.elements["doc:programming-items"]
+    assert theory["context_path"] == [
+        "CHƯƠNG 2: LỚP VÀ ĐỐI TƯỢNG",
+        "CÂU HỎI LÝ THUYẾT",
+    ]
+    assert programming["context_path"] == [
+        "CHƯƠNG 2: LỚP VÀ ĐỐI TƯỢNG",
+        "B. BÀI TẬP LẬP TRÌNH",
+    ]
+    assert any("CÂU HỎI LÝ THUYẾT\n14. Biến static là gì?" in text for text in embedder.documents)
+    assert any("B. BÀI TẬP LẬP TRÌNH\n14. Tạo một danh sách" in text for text in embedder.documents)
+
+
+def test_indexer_splits_numbered_list_blocks_into_item_level_evidence():
+    indexer = HierarchicalIndexer()
+    indexer.index(
+        {
+            "document_id": "doc",
+            "sections": [
+                {
+                    "section_id": "chapter",
+                    "title": "CHƯƠNG 2",
+                    "start_page": 1,
+                    "end_page": 1,
+                }
+            ],
+            "pages": [
+                {
+                    "number": 1,
+                    "elements": [
+                        {
+                            "element_id": "label",
+                            "type": "text",
+                            "section_id": "chapter",
+                            "bbox": {"x0": 10, "y0": 10, "x1": 100, "y1": 20},
+                            "content": "CÂU HỎI LÝ THUYẾT",
+                        },
+                        {
+                            "element_id": "questions",
+                            "type": "text",
+                            "section_id": "chapter",
+                            "bbox": {"x0": 10, "y0": 30, "x1": 500, "y1": 200},
+                            "content": (
+                                "13. Tại sao cần nhiều constructor? "
+                                "14. Biến static là gì? Ứng dụng trong Line? "
+                                "15. Tại sao dùng khởi tạo không tham số?"
+                            ),
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+    items = [
+        item
+        for item in indexer.elements.values()
+        if item.get("source_element_id") == "questions"
+    ]
+    target = next(item for item in items if item["content"].startswith("14."))
+
+    assert len(items) == 3
+    assert target["level"] == "item"
+    assert target["parent_id"] == "questions"
+    assert target["page"] == 1
+    assert target["bbox"]["y0"] == 30
+    assert target["context_path"] == ["CHƯƠNG 2", "CÂU HỎI LÝ THUYẾT"]
+
+
+def test_index_load_rebuilds_numbered_items_when_retrieval_schema_is_old(tmp_path):
+    import json
+
+    document = {
+        "document_id": "doc",
+        "pages": [
+            {
+                "number": 1,
+                "elements": [
+                    {
+                        "element_id": "questions",
+                        "type": "text",
+                        "page": 1,
+                        "content": "1. Alpha. 2. Beta. 3. Gamma.",
+                    }
+                ],
+            }
+        ],
+    }
+    path = tmp_path / "index.json"
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+    indexer.save(path)
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["retrieval_schema_version"] = 2
+    payload["elements"] = {
+        key: value
+        for key, value in payload["elements"].items()
+        if value.get("level") != "item"
+    }
+    payload["vectors"] = {
+        key: value for key, value in payload["vectors"].items() if ":item:" not in key
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    restored = HierarchicalIndexer.load(path)
+
+    assert any(item.get("level") == "item" for item in restored.elements.values())

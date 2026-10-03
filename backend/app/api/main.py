@@ -17,6 +17,7 @@ from app.indexing.indexer import HierarchicalIndexer
 from app.indexing.text_embeddings import create_text_embedder
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
+from app.retrieval.reranker import create_reranker
 from app.models.api import QueryRequest, IngestRequest
 from app.models.answer import Answer
 from app.models.document import DocumentIR
@@ -28,6 +29,14 @@ configured_embedder = create_text_embedder(
     settings.text_embedding_provider,
     model_path=settings.text_embedding_model_path,
     device=settings.text_embedding_device,
+    query_prefix=settings.text_embedding_query_prefix,
+    document_prefix=settings.text_embedding_document_prefix,
+)
+configured_reranker = create_reranker(
+    settings.reranker_provider,
+    model_path=settings.reranker_model_path,
+    device=settings.reranker_device,
+    batch_size=settings.reranker_batch_size,
 )
 index_file: Path | None = settings.data_dir / "indexes" / "hierarchical-index.json"
 indexer = (
@@ -71,6 +80,7 @@ def health() -> dict[str, str]:
 def runtime_status():
     return {'contract_version': '1', 'mode': 'offline',
             'text_embedding_provider': settings.text_embedding_provider,
+            'reranker_provider': settings.reranker_provider,
             'ocr_provider': settings.ocr_provider, 'ocr_language': settings.ocr_language,
             'layout_provider': 'heuristic', 'reasoner': 'extractive',
             'indexed_documents': len(indexer.documents),
@@ -290,7 +300,7 @@ def query(payload: QueryRequest) -> dict:
     elif application_state.archived():
         raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
     with processing_lock:
-        result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        result = QueryPipeline(HybridRetrievalService(indexer, reranker=configured_reranker)).run(
             payload.question, document_id=payload.document_id,
             top_k=payload.top_k, claims=payload.claims,
         )
