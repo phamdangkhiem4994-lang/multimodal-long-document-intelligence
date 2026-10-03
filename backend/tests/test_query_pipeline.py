@@ -1,0 +1,204 @@
+from fastapi.testclient import TestClient
+
+from app.api.main import app, reset_index
+from app.api import main as api_main
+from app.indexing.indexer import HierarchicalIndexer
+from app.query.pipeline import QueryPipeline
+from app.retrieval.service import HybridRetrievalService
+
+
+class KeywordEmbedder:
+    def encode(self, text: str) -> list[float]:
+        lowered = text.lower()
+        return [float("revenue" in lowered), float("method" in lowered)]
+
+
+def sample_document() -> dict:
+    return {
+        "document_id": "annual-report",
+        "title": "Annual report",
+        "sections": [
+            {
+                "section_id": "financial-results",
+                "title": "Financial results",
+                "start_page": 10,
+                "end_page": 12,
+            }
+        ],
+        "pages": [
+            {
+                "number": 11,
+                "width": 1000,
+                "height": 1400,
+                "elements": [
+                    {
+                        "element_id": "revenue-table",
+                        "type": "table",
+                        "page": 11,
+                        "section_id": "financial-results",
+                        "bbox": {"x0": 10, "y0": 20, "x1": 500, "y1": 300},
+                        "content": "Revenue 2024 = 100. Revenue 2025 = 130.",
+                        "related_evidence_ids": ["management-comment"],
+                    },
+                    {
+                        "element_id": "management-comment",
+                        "type": "text",
+                        "page": 11,
+                        "section_id": "financial-results",
+                        "content": "Revenue increased because export demand recovered.",
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def test_hybrid_retrieval_fuses_sources_and_preserves_provenance():
+    indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
+    indexer.index(sample_document())
+
+    result = HybridRetrievalService(indexer).search("revenue 2025", top_k=2)
+
+    first = result.evidence[0]
+    assert first["evidence_id"] == "revenue-table"
+    assert {"dense", "lexical"}.issubset(first["provenance"])
+    assert first["document_id"] == "annual-report"
+    assert first["page"] == 11
+    assert first["bbox"]["x0"] == 10
+    assert first["component_scores"]["fusion"] > 0
+
+
+def test_query_pipeline_returns_answer_with_graph_expanded_evidence():
+    indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
+    indexer.index(sample_document())
+    pipeline = QueryPipeline(HybridRetrievalService(indexer))
+
+    result = pipeline.run("Why did revenue increase?", top_k=1)
+
+    assert result["grounding_status"] == "grounded"
+    assert {item["evidence_id"] for item in result["evidence"]} == {
+        "revenue-table",
+        "management-comment",
+    }
+    assert result["pages"] == [11]
+
+
+def test_query_pipeline_reports_unsupported_when_nothing_matches():
+    indexer = HierarchicalIndexer()
+    indexer.index(sample_document())
+
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        "quantum entanglement", top_k=2
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["evidence"] == []
+
+
+def test_index_and_query_api_run_end_to_end():
+    reset_index(embedder=KeywordEmbedder())
+    client = TestClient(app)
+
+    indexed = client.post("/index", json=sample_document())
+    response = client.post(
+        "/query",
+        json={"question": "revenue 2025", "document_id": "annual-report", "top_k": 2},
+    )
+
+    assert indexed.status_code == 200
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["grounding_status"] == "grounded"
+    assert payload["evidence"][0]["document_id"] == "annual-report"
+    assert payload["evidence"][0]["page"] == 11
+
+
+def test_api_index_survives_indexer_reload(tmp_path):
+    persistence_path = tmp_path / "hierarchical-index.json"
+    reset_index(embedder=KeywordEmbedder(), persistence_path=persistence_path)
+    client = TestClient(app)
+    assert client.post("/index", json=sample_document()).status_code == 200
+    assert persistence_path.exists()
+
+    reset_index(
+        embedder=KeywordEmbedder(),
+        persistence_path=persistence_path,
+        load_existing=True,
+    )
+    response = client.post(
+        "/query",
+        json={"question": "revenue 2025", "document_id": "annual-report"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["grounding_status"] == "grounded"
+
+
+def test_real_pdf_can_be_ingested_indexed_and_queried(sample_native_pdf):
+    reset_index()
+    client = TestClient(app)
+
+    ingested = client.post("/ingest-and-index", json={"path": str(sample_native_pdf)})
+    assert ingested.status_code == 200
+    document_id = ingested.json()["document_id"]
+
+    response = client.post(
+        "/query",
+        json={"question": "Revenue 120 million", "document_id": document_id},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["grounding_status"] == "grounded"
+    assert payload["pages"] == [1]
+    assert payload["evidence"][0]["bbox"] is not None
+    assert "Revenue was 120 million VND" in payload["answer"]
+
+
+def test_answer_endpoint_returns_generated_answer():
+    response = TestClient(app).post(
+        "/answer",
+        json={
+            "query": "What is the revenue?",
+            "evidence": [
+                {
+                    "evidence_id": "e1",
+                    "document_id": "d1",
+                    "page": 1,
+                    "type": "text",
+                    "content": "Revenue was 120 million VND.",
+                }
+            ],
+            "seed_ids": ["e1"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["grounding_status"] == "grounded"
+
+
+def test_pdf_upload_is_ingested_and_indexed(sample_native_pdf, tmp_path, monkeypatch):
+    reset_index()
+    monkeypatch.setattr(api_main, "upload_dir", tmp_path / "uploads")
+    client = TestClient(app)
+
+    with sample_native_pdf.open("rb") as stream:
+        uploaded = client.post(
+            "/documents",
+            files={"file": ("native.pdf", stream, "application/pdf")},
+        )
+
+    assert uploaded.status_code == 200
+    upload_payload = uploaded.json()
+    assert upload_payload["status"] == "ready"
+    assert upload_payload["page_count"] == 1
+
+    response = client.post(
+        "/query",
+        json={
+            "question": "Revenue 120 million",
+            "document_id": upload_payload["document_id"],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["grounding_status"] == "grounded"

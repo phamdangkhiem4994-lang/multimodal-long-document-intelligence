@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from .reranker import CandidateReranker
+
+
+@dataclass
+class RetrievalResult:
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    query: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class HybridRetrievalService:
+    def __init__(self, indexer: Any | None = None, reranker: CandidateReranker | None = None) -> None:
+        self.indexer = indexer
+        self.reranker = reranker or CandidateReranker()
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        document_id: str | None = None,
+    ) -> RetrievalResult:
+        if self.indexer is None:
+            return RetrievalResult(query=query, metadata={"mode": "empty"})
+        candidate_k = max(top_k * 4, 10)
+        sources = {
+            "lexical": [
+                hit
+                for hit in self.indexer.search_text(query, candidate_k, document_id)
+                if float(hit["score"]) > 0
+            ],
+            "dense": [
+                hit
+                for hit in self.indexer.search_vector(query, candidate_k, document_id)
+                if float(hit["score"]) > 0
+            ],
+        }
+        fused: dict[str, dict[str, Any]] = {}
+        for source, hits in sources.items():
+            maximum = max((max(float(hit["score"]), 0.0) for hit in hits), default=0.0)
+            for rank, hit in enumerate(hits, start=1):
+                key = hit.get("_index_key", hit["id"])
+                candidate = fused.setdefault(
+                    key,
+                    {
+                        **{
+                            k: v
+                            for k, v in hit.items()
+                            if k not in {"id", "_index_key", "score"}
+                        },
+                        "provenance": [],
+                        "component_scores": {},
+                    },
+                )
+                normalized = max(float(hit["score"]), 0.0) / maximum if maximum else 0.0
+                candidate["component_scores"][source] = normalized
+                candidate["component_scores"][f"{source}_rrf"] = 1.0 / (60 + rank)
+                candidate["provenance"].append(source)
+
+        for candidate in fused.values():
+            components = candidate["component_scores"]
+            candidate["component_scores"]["fusion"] = (
+                0.55 * components.get("dense", 0.0)
+                + 0.35 * components.get("lexical", 0.0)
+                + 0.10
+                * (
+                    components.get("dense_rrf", 0.0)
+                    + components.get("lexical_rrf", 0.0)
+                )
+            )
+
+        evidence = self.reranker.rerank(query, list(fused.values()), top_k)
+        return RetrievalResult(
+            query=query,
+            evidence=evidence,
+            metadata={
+                "top_k": top_k,
+                "candidate_count": len(fused),
+                "sources": [name for name, hits in sources.items() if hits],
+            },
+        )
+
+    def expand(self, evidence: list[dict]) -> list[dict]:
+        if self.indexer is None:
+            return evidence
+        return [*evidence, *self.indexer.related(evidence)]

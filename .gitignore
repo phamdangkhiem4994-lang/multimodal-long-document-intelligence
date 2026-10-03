@@ -1,6 +1,7 @@
 .worktrees/
 __pycache__/
 .pytest_cache/
+.test-tmp-all/
 .venv/
 node_modules/
 dist/

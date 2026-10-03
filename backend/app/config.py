@@ -13,6 +13,8 @@ class Settings(BaseModel):
     data_dir: Path = Path("data")
     runtime_profile: str = "development"
     text_embedding_provider: str = "hashing"
+    text_embedding_model_path: Path | None = None
+    text_embedding_device: str = "cpu"
     visual_embedding_provider: str = "local"
     vector_store_provider: str = "numpy"
     ocr_provider: str = "noop"
@@ -35,6 +37,8 @@ class Settings(BaseModel):
             "MLDI_DATA_DIR": ("data_dir", Path),
             "MLDI_RUNTIME_PROFILE": ("runtime_profile", str),
             "MLDI_TEXT_EMBEDDING_PROVIDER": ("text_embedding_provider", str),
+            "MLDI_TEXT_EMBEDDING_MODEL": ("text_embedding_model_path", Path),
+            "MLDI_TEXT_EMBEDDING_DEVICE": ("text_embedding_device", str),
             "MLDI_VISUAL_EMBEDDING_PROVIDER": ("visual_embedding_provider", str),
             "MLDI_VECTOR_STORE_PROVIDER": ("vector_store_provider", str),
             "MLDI_OCR_PROVIDER": ("ocr_provider", str),
