@@ -47,15 +47,24 @@ class DocumentIngestionPipeline:
                     except Exception as exc:
                         page_metadata["ocr_error"] = str(exc)
                 else:
-                    figures = [e for e in extracted if e["type"] == "figure"]
+                    # Hairline image strips are decorations; keep them as visual
+                    # evidence but avoid spawning OCR for regions too thin for text.
+                    figures = [e for e in extracted if e["type"] == "figure"
+                               and min(e['bbox']['x1'] - e['bbox']['x0'],
+                                       e['bbox']['y1'] - e['bbox']['y0']) >= 2]
                     if figures:
                         page_metadata["route"] = "complex"
                         page_metadata["ocr_required"] = True
-                        for figure in figures:
+                        # Busy pages may contain dozens of tiny image tiles.
+                        # One page render retains text/bboxes while bounding calls.
+                        ocr_regions = [None] if len(figures) > 8 else [
+                            tuple(figure["bbox"][k] for k in ("x0", "y0", "x1", "y1"))
+                            for figure in figures]
+                        page_metadata['ocr_mode'] = 'page' if len(figures) > 8 else 'regions'
+                        for region in ocr_regions:
                             try:
                                 if self.ocr is None:
                                     raise RuntimeError("OCR provider is not configured")
-                                region = tuple(figure["bbox"][k] for k in ("x0", "y0", "x1", "y1"))
                                 extracted.extend(self.ocr.extract(page, clip=region))
                                 page_metadata["ocr_applied"] = True
                             except Exception as exc:

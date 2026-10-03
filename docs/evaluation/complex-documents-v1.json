@@ -1,0 +1,215 @@
+{
+  "name": "Vietnamese complex documents v1",
+  "split": "development-evaluation",
+  "label_status": "assistant-drafted; requires independent team review",
+  "documents": {
+    "fpt": "../../workspace/evaluation/documents/fpt-2024-vi.pdf",
+    "paper": "../../workspace/evaluation/documents/tnu-15000-vi.pdf"
+  },
+  "sources": {
+    "fpt": "https://fpt.com/api/media/bao_cao_thuong_nien_fpt_2024_883024f1dd.pdf",
+    "paper": "https://jst.tnu.edu.vn/jst/article/download/15000/pdf"
+  },
+  "cases": [
+    {
+      "id": "fpt-table-revenue",
+      "document": "fpt",
+      "category": "table",
+      "question": "Trong bảng tình hình tài chính giai đoạn 2020–2024, tổng doanh thu FPT năm 2023 và 2024 là bao nhiêu tỷ VNĐ?",
+      "answers": [
+        "Năm 2023 là 52.618 tỷ VNĐ, năm 2024 là 62.849 tỷ VNĐ."
+      ],
+      "pages": [
+        11
+      ]
+    },
+    {
+      "id": "fpt-table-arithmetic",
+      "document": "fpt",
+      "category": "table_reasoning",
+      "question": "Dựa vào bảng tài chính giai đoạn 2020–2024, doanh thu FPT năm 2024 tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm so với 2023?",
+      "answers": [
+        "Tăng 10.231 tỷ VNĐ, tương ứng khoảng 19,4%."
+      ],
+      "pages": [
+        11
+      ],
+      "label_note": "62849 - 52618 = 10231; 10231 / 52618 * 100 = 19.4443%."
+    },
+    {
+      "id": "fpt-table-footnote",
+      "document": "fpt",
+      "category": "table_text",
+      "question": "Ở bảng tài chính giai đoạn 2020–2024, cổ tức tiền mặt chi trả năm 2024 là bao nhiêu và chú thích cho biết khoản này gồm những gì?",
+      "answers": [
+        "2.741 tỷ VNĐ; gồm phần cổ tức tiền mặt còn lại của năm trước và phần tạm ứng cổ tức của năm hiện tại nếu có."
+      ],
+      "pages": [
+        11
+      ]
+    },
+    {
+      "id": "fpt-growth-explanation",
+      "document": "fpt",
+      "category": "multihop",
+      "question": "Đối chiếu bảng doanh thu giai đoạn 2020–2024 với phân tích kết quả theo khối: doanh thu 2024 tăng bao nhiêu phần trăm và khối nào được xác định là động lực dẫn dắt?",
+      "answers": [
+        "Doanh thu tăng 19,4%; khối Công nghệ dẫn dắt, với tăng trưởng doanh thu 24,4%."
+      ],
+      "pages": [
+        11,
+        51
+      ]
+    },
+    {
+      "id": "fpt-chart-logistics",
+      "document": "fpt",
+      "category": "chart",
+      "question": "Trong biểu đồ tỷ trọng doanh thu theo ngành của Dịch vụ CNTT cho thị trường nước ngoài, ngành Logistic chiếm bao nhiêu phần trăm?",
+      "answers": [
+        "Logistic chiếm 15,7%."
+      ],
+      "pages": [
+        53
+      ],
+      "label_note": "Verified green legend and green donut segment visually; adjacent prose omits Logistic."
+    },
+    {
+      "id": "fpt-chart-series",
+      "document": "fpt",
+      "category": "chart_reasoning",
+      "question": "Biểu đồ doanh thu Dịch vụ chuyển đổi số giai đoạn 2020–2024 cho thấy doanh thu năm 2020 và 2024 là bao nhiêu, tăng khoảng bao nhiêu lần?",
+      "answers": [
+        "Từ 3.219 lên 14.340 tỷ VNĐ, tương ứng khoảng 4,45 lần."
+      ],
+      "pages": [
+        53
+      ],
+      "label_note": "14340 / 3219 = 4.4548; inspect x-axis years to pair values."
+    },
+    {
+      "id": "fpt-chart-block",
+      "document": "fpt",
+      "category": "chart",
+      "question": "Biểu đồ cơ cấu doanh thu theo khối cho biết Khối Viễn thông đóng góp bao nhiêu tỷ VNĐ và bao nhiêu phần trăm doanh thu năm 2024?",
+      "answers": [
+        "17.610 tỷ VNĐ, chiếm 28,0%."
+      ],
+      "pages": [
+        51
+      ]
+    },
+    {
+      "id": "fpt-missing-year",
+      "document": "fpt",
+      "category": "unanswerable",
+      "answerable": false,
+      "question": "Báo cáo thường niên 2024 công bố doanh thu thực hiện, đã kiểm toán của FPT năm 2027 là bao nhiêu?",
+      "answers": [
+        "Tài liệu không cung cấp doanh thu thực hiện đã kiểm toán năm 2027."
+      ],
+      "pages": []
+    },
+    {
+      "id": "paper-architecture",
+      "document": "paper",
+      "category": "text",
+      "question": "Hệ thống tra cứu kiến thức Cơ sở dữ liệu trên Neo4j có những module chính nào?",
+      "answers": [
+        "Xây dựng KG, lưu trữ đồ thị Neo4j, Semantic Query Engine và giao diện người dùng."
+      ],
+      "pages": [
+        2
+      ]
+    },
+    {
+      "id": "paper-sequence",
+      "document": "paper",
+      "category": "diagram",
+      "question": "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả đến đâu trước khi hiển thị cho người dùng?",
+      "answers": [
+        "Neo4j trả kết quả cho Backend API, rồi Backend API phản hồi kết quả về giao diện người dùng."
+      ],
+      "pages": [
+        3
+      ]
+    },
+    {
+      "id": "paper-formula",
+      "document": "paper",
+      "category": "formula",
+      "question": "Công thức F1 trong phần chỉ số đánh giá được viết thế nào theo Precision P và Recall R?",
+      "answers": [
+        "F1 = 2 * P * R / (P + R)."
+      ],
+      "pages": [
+        7
+      ]
+    },
+    {
+      "id": "paper-baseline",
+      "document": "paper",
+      "category": "table_reasoning",
+      "question": "Bảng 2 cho thấy F1 của truy xuất dựa trên KG cao hơn tìm kiếm từ khóa bao nhiêu điểm phần trăm?",
+      "answers": [
+        "92% so với 57%, cao hơn 35 điểm phần trăm."
+      ],
+      "pages": [
+        7
+      ]
+    },
+    {
+      "id": "paper-depth",
+      "document": "paper",
+      "category": "table",
+      "question": "Ở Bảng 3, câu hỏi 3-hop có F1 và thời gian phản hồi trung bình là bao nhiêu?",
+      "answers": [
+        "F1 là 81%, thời gian trung bình 190 ms."
+      ],
+      "pages": [
+        7
+      ]
+    },
+    {
+      "id": "paper-method-limit",
+      "document": "paper",
+      "category": "multihop",
+      "question": "Phương pháp Bi-MM nhận diện thực thể dựa vào gì, và phần thảo luận xác định nguyên nhân chính của lỗi nhận diện thực thể như thế nào?",
+      "answers": [
+        "Bi-MM dựa vào từ điển khái niệm; diễn đạt phức tạp làm thiếu thực thể và phải fallback sang từ khóa."
+      ],
+      "pages": [
+        5,
+        8
+      ]
+    },
+    {
+      "id": "paper-claim-evidence",
+      "document": "paper",
+      "category": "multihop",
+      "question": "Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?",
+      "answers": [
+        "Có: KG đạt F1 92% so với 57% của baseline. F1 giảm từ 97% ở 1-hop xuống 91% ở 2-hop và 81% ở 3-hop."
+      ],
+      "pages": [
+        2,
+        7
+      ]
+    },
+    {
+      "id": "paper-missing-gpu",
+      "document": "paper",
+      "category": "unanswerable",
+      "answerable": false,
+      "question": "Nghiên cứu công bố mức VRAM GPU cao nhất khi huấn luyện mô hình là bao nhiêu GB?",
+      "answers": [
+        "Tài liệu không công bố mức VRAM GPU khi huấn luyện."
+      ],
+      "pages": []
+    }
+  ],
+  "document_hashes": {
+    "fpt": "041c5a2ac49f0e8f4a29f2b1fdb82aea00608579ad33c0606adf9ad06dd8da40",
+    "paper": "26b8ed42e9552241a799f3bb04a58dee53c7a182f6a6d2f42a9b154eaf72186a"
+  }
+}

@@ -36,3 +36,58 @@ câu không chỉ định trang, câu đa trang, bảng/biểu đồ/công thứ
 đáp án trên báo cáo doanh nghiệp và tài liệu khoa học; dùng tập giữ riêng để đánh giá.
 Sửa đường dẫn PDF trong `documents` khi chuyển máy; PDF và kết quả chạy ở workspace
 không đưa vào Git. Không dùng các câu regression đã tối ưu để tuyên bố accuracy tổng thể.
+
+## Bộ tài liệu phức hợp tiếng Việt v1
+
+`complex-documents-v1.json` có 16 câu trên báo cáo thường niên FPT 2024
+(213 trang) và bài báo TNU về tra cứu kiến thức CSDL (9 trang).
+Nguồn: [FPT](https://fpt.com/vi/nha-dau-tu/bao-cao-thuong-nien),
+[TNU](https://jst.tnu.edu.vn/jst/article/download/15000/pdf).
+Bài báo ngắn dùng kiểm tra công thức/sơ đồ; báo cáo doanh nghiệp dùng kiểm tra tài liệu dài.
+Các câu mới không ghi số trang trong câu hỏi. Có text, bảng + chú thích,
+phép tính trên bảng, biểu đồ, sơ đồ, công thức, liên kết đa trang và câu không có đáp án.
+
+```powershell
+python scripts/prepare_evaluation_documents.py
+$env:PYTHONPATH='backend'
+$env:PYTHONUTF8='1'
+python -m app.evaluation.benchmark --dataset docs/evaluation/complex-documents-v1.json --mode text_only --output workspace/benchmarks/complex-v1/text-only
+python -m app.evaluation.benchmark --dataset docs/evaluation/complex-documents-v1.json --mode ocr_text --output workspace/benchmarks/complex-v1/ocr-text
+```
+
+Script chuẩn bị tải PDF lần đầu, kiểm tra định dạng và SHA256; có file đúng hash thì
+không truy cập mạng. PDF vẫn ở workspace và không được commit. Runner cũng kiểm tra
+hash trước ingestion, giúp tránh dùng đáp án gán cho phiên bản khác.
+
+Đáp án được trợ lý soạn và đối chiếu với văn bản cùng trang render, **chưa có review
+độc lập của nhóm**. Đây là tập development-evaluation, chưa phải test set giữ kín.
+Mỗi thành viên cần rà soát đáp án, đơn vị, trang nguồn và các vị trí lặp lại hợp lệ;
+chỉ sử dụng bản đã xác nhận khi báo cáo kết quả chính thức. Gold pages hiện chỉ ghi
+vị trí tham chiếu đã chọn, chưa liệt kê mọi trang lặp lại cùng thông tin.
+
+`by_category` phân tách điểm theo loại câu hỏi. `all_pages_covered` đòi đủ tất cả
+gold pages của câu đa trang, nhưng không chứng minh hệ thống đã suy luận đúng.
+Câu `answerable: false` dùng `pages: []`; loại khỏi các điểm định vị trang.
+`abstention_accuracy` chỉ chấm các câu này: trả `grounding_status: unsupported`
+là từ chối đúng, lỗi chạy hoặc trả grounded là thất bại. EM/F1 vẫn giữ riêng.
+Đây là tiêu chí trạng thái của API, chưa thay thế review ý nghĩa của câu trả lời.
+
+### Ghi chú hiệu năng lexical
+
+Khi chạy tài liệu 213 trang, tầng lexical cũ tính document frequency bằng cách
+tokenize lại toàn bộ corpus bên trong vòng lặp từng ứng viên. Thống kê tần suất và
+độ dài hiện được cập nhật khi thêm/thay đoạn văn; truy vấn chỉ tokenize câu hỏi.
+Công thức điểm và thứ tự xếp hạng được giữ nguyên. Tên lớp `BM25Index` hiện vẫn
+dùng điểm IDF đơn giản, **chưa phải BM25 đầy đủ** có chuẩn hóa độ dài và TF saturation.
+Không ghi baseline này thành BM25 chuẩn trong báo cáo học thuật.
+
+### Giới hạn số lần gọi OCR trên trang phức hợp
+
+PDF FPT dùng hàng nghìn vùng ảnh, có nhiều dải trang trí dưới 2 PDF points.
+Ingestion giữ các vùng này làm visual evidence, nhưng không gọi OCR cho dải quá mỏng.
+Trang native có hơn 8 vùng ảnh đủ kích thước được OCR cả trang một lần;
+trang ít vùng vẫn OCR theo bbox. Trang scan/corrupt vẫn đi theo route OCR cả trang cũ.
+Như vậy giới hạn số subprocess OCR mà không xóa hình/bảng khỏi tài liệu.
+OCR cả trang có thể trùng text native; cần kiểm tra chất lượng trên corpus mới khi
+đổi ngưỡng. Có thể đặt `$env:OMP_THREAD_LIMIT='1'` khi chạy batch để hạn chế
+Tesseract tranh luồng; ghi cấu hình này và tải nền khi đo latency.
