@@ -229,3 +229,8 @@ model và PaddleOCR/PP-Structure vẫn cần triển khai tiếp.
 - Giao diện React, PDF viewer và click citation để highlight đúng vùng tài liệu.
 - Benchmark, ablation study và đo RAM, VRAM, latency trên hai máy mục tiêu.
 
+# Đánh giá offline
+
+Bộ chạy benchmark xuất JSON/CSV cho từng cấu hình text, OCR và VLM.
+Xem [hướng dẫn benchmark](docs/evaluation/README.md). Bộ ba câu slide hiện tại
+chỉ dùng kiểm tra regression; cần thêm dữ liệu giữ riêng trước khi báo cáo chất lượng tổng thể.

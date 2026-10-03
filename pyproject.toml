@@ -15,6 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+evaluation = [
+  "psutil>=5.9",
+]
 ocr = [
   "pytesseract>=0.3.13",
   "Pillow>=10",

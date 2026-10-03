@@ -1,0 +1,22 @@
+{
+  "documents": {
+    "slides": "../../workspace/uploads/88c97cf4a8d349f9a1a64a9ac0d37e60/CHƯƠNG III – THỰC HIỆN DỰ ÁN.pdf"
+  },
+  "cases": [
+    {
+      "id": "slides-6-actor", "document": "slides",
+      "question": "Ở trang 6, ai là người ra yêu cầu Huy code API endpoint cho Wishlist?",
+      "answers": ["Minh yêu cầu Huy code API endpoint cho Wishlist."], "pages": [6]
+    },
+    {
+      "id": "slides-18-stance", "document": "slides",
+      "question": "Ở tình huống 3B trang 18, An có đồng ý pair programming với Bình hay không?",
+      "answers": ["Không. An muốn làm thay vì cho rằng nhanh hơn và đảm bảo chất lượng hơn."], "pages": [18]
+    },
+    {
+      "id": "slides-22-count", "document": "slides",
+      "question": "Ở tình huống trang 22, có bao nhiêu sự việc xảy ra cùng lúc?",
+      "answers": ["Sáng nay 5 sự việc xảy ra cùng lúc."], "pages": [22]
+    }
+  ]
+}
