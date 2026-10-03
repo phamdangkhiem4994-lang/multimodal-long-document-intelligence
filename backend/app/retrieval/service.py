@@ -27,6 +27,22 @@ class HybridRetrievalService:
         if self.indexer is None:
             return RetrievalResult(query=query, metadata={"mode": "empty"})
         candidate_k = max(top_k * 4, 10)
+        visual_intent = any(
+            phrase in query.lower()
+            for phrase in (
+                "hình",
+                "ảnh",
+                "biểu đồ",
+                "đồ thị",
+                "sơ đồ",
+                "bảng",
+                "figure",
+                "chart",
+                "plot",
+                "table",
+                "visual",
+            )
+        )
         sources = {
             "lexical": [
                 hit
@@ -36,6 +52,15 @@ class HybridRetrievalService:
             "dense": [
                 hit
                 for hit in self.indexer.search_vector(query, candidate_k, document_id)
+                if float(hit["score"]) > 0
+            ],
+            "visual": [
+                hit
+                for hit in (
+                    self.indexer.search_visual(query, candidate_k, document_id)
+                    if hasattr(self.indexer, "search_visual")
+                    else []
+                )
                 if float(hit["score"]) > 0
             ],
         }
@@ -61,15 +86,21 @@ class HybridRetrievalService:
                 candidate["component_scores"][f"{source}_rrf"] = 1.0 / (60 + rank)
                 candidate["provenance"].append(source)
 
+        weights = (
+            {"dense": 0.30, "lexical": 0.20, "visual": 0.45}
+            if visual_intent
+            else {"dense": 0.45, "lexical": 0.35, "visual": 0.15}
+        )
         for candidate in fused.values():
             components = candidate["component_scores"]
             candidate["component_scores"]["fusion"] = (
-                0.55 * components.get("dense", 0.0)
-                + 0.35 * components.get("lexical", 0.0)
-                + 0.10
-                * (
-                    components.get("dense_rrf", 0.0)
-                    + components.get("lexical_rrf", 0.0)
+                weights["dense"] * components.get("dense", 0.0)
+                + weights["lexical"] * components.get("lexical", 0.0)
+                + weights["visual"] * components.get("visual", 0.0)
+                + 0.05
+                * sum(
+                    components.get(f"{source}_rrf", 0.0)
+                    for source in ("dense", "lexical", "visual")
                 )
             )
 
@@ -81,6 +112,7 @@ class HybridRetrievalService:
                 "top_k": top_k,
                 "candidate_count": len(fused),
                 "sources": [name for name, hits in sources.items() if hits],
+                "visual_intent": visual_intent,
                 "reranker": getattr(self.reranker, "mode", self.reranker.__class__.__name__),
             },
         )

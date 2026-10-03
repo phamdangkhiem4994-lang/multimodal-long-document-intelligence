@@ -22,7 +22,9 @@ class Settings(BaseModel):
     reranker_model_path: Path | None = Path("models/reranker")
     reranker_device: str = "cpu"
     reranker_batch_size: int = 4
-    visual_embedding_provider: str = "local"
+    visual_embedding_provider: str = "none"
+    visual_embedding_model_path: Path | None = None
+    visual_embedding_device: str = "cpu"
     vector_store_provider: str = "numpy"
     ocr_provider: str = "noop"
     ocr_language: str = "vie+eng"
@@ -57,6 +59,8 @@ class Settings(BaseModel):
             "MLDI_RERANKER_DEVICE": ("reranker_device", str),
             "MLDI_RERANKER_BATCH_SIZE": ("reranker_batch_size", int),
             "MLDI_VISUAL_EMBEDDING_PROVIDER": ("visual_embedding_provider", str),
+            "MLDI_VISUAL_EMBEDDING_MODEL": ("visual_embedding_model_path", Path),
+            "MLDI_VISUAL_EMBEDDING_DEVICE": ("visual_embedding_device", str),
             "MLDI_VECTOR_STORE_PROVIDER": ("vector_store_provider", str),
             "MLDI_OCR_PROVIDER": ("ocr_provider", str),
             "MLDI_OCR_LANGUAGE": ("ocr_language", str),

@@ -77,6 +77,31 @@ def test_native_headings_captions_and_ruled_table_are_extracted(tmp_path):
     assert any(e["type"] == "caption" for e in ir["elements"])
 
 
+def test_chart_caption_promotes_linked_image_region_to_chart(tmp_path):
+    with pymupdf.open() as source:
+        page = source.new_page(width=220, height=140)
+        page.draw_line((20, 110), (80, 40))
+        page.draw_line((80, 40), (150, 80))
+        png = page.get_pixmap().tobytes("png")
+
+    target = tmp_path / "chart.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=400)
+        page.insert_text((50, 50), "Results")
+        page.insert_image(pymupdf.Rect(50, 100, 350, 280), stream=png)
+        page.insert_text((60, 310), "Chart 1. Revenue trend", fontsize=10)
+        doc.save(target)
+
+    ir = DocumentIngestionPipeline(ocr=RecordedOCR()).ingest(target)
+    chart = next(e for e in ir["elements"] if e["type"] == "chart")
+
+    assert chart["caption"] == "Chart 1. Revenue trend"
+    assert any(
+        relation["type"] == "caption_of" and relation["target_id"] == chart["element_id"]
+        for relation in ir["relations"]
+    )
+
+
 def test_real_tesseract_scan_coordinates_and_query(tmp_path):
     executable = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
     if not executable.exists():

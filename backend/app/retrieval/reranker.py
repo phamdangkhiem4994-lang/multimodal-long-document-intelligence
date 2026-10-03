@@ -24,6 +24,9 @@ class CandidateReranker:
         content = str(candidate.get("content", "")).strip()
         if content:
             context.append(content)
+        caption = str(candidate.get("caption", "")).strip()
+        if caption and caption != content:
+            context.append(caption)
         return "\n".join(context)
 
     @staticmethod
@@ -58,7 +61,9 @@ class CandidateReranker:
         query_tokens = cls._tokens(query)
         if not query_tokens:
             return 0.0
-        content_tokens = cls._tokens(str(candidate.get("content", "")))
+        content = str(candidate.get("content", ""))
+        caption = str(candidate.get("caption", ""))
+        content_tokens = cls._tokens(f"{content}\n{caption}")
         return len(query_tokens & content_tokens) / len(query_tokens)
 
     @staticmethod

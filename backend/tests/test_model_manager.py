@@ -19,7 +19,9 @@ def test_profile_installation_state_uses_local_model_directories(tmp_path):
 
     assert before["hashing-lite"]["installed"] is True
     assert before["heuristic-reranker"]["installed"] is True
+    assert before["visual-disabled"]["installed"] is True
     assert before["multilingual-e5-small"]["installed"] is False
+    assert before["clip-vit-base-patch32"]["installed"] is False
 
     (tmp_path / "text-embedding").mkdir()
     (tmp_path / "text-embedding" / "config.json").write_text("{}", encoding="utf-8")
@@ -36,6 +38,7 @@ def test_activate_rejects_profile_with_missing_downloads(tmp_path):
 
     assert "multilingual-e5-small" in exc.value.missing_model_ids
     assert "mmarco-minilm-reranker" in exc.value.missing_model_ids
+    assert "clip-vit-base-patch32" in exc.value.missing_model_ids
 
 
 def test_download_profile_downloads_only_missing_models(tmp_path):
@@ -49,10 +52,15 @@ def test_download_profile_downloads_only_missing_models(tmp_path):
     manager = ModelManager(tmp_path, downloader=downloader)
     result = manager.download_profile("balanced")
 
-    assert result["downloaded"] == ["multilingual-e5-small", "mmarco-minilm-reranker"]
+    assert result["downloaded"] == [
+        "multilingual-e5-small",
+        "mmarco-minilm-reranker",
+        "clip-vit-base-patch32",
+    ]
     assert [repo for repo, _ in calls] == [
         "intfloat/multilingual-e5-small",
         "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+        "openai/clip-vit-base-patch32",
     ]
     assert manager.profile("balanced")["installed"] is True
 
@@ -67,3 +75,4 @@ def test_activate_persists_selected_profile(tmp_path):
     assert reloaded.status()["active_profile"] == "lite"
     assert profile["embedding"]["provider"] == "hashing"
     assert profile["reranker"]["provider"] == "heuristic"
+    assert profile["visual"]["provider"] == "none"

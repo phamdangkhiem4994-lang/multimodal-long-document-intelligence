@@ -41,6 +41,7 @@ def test_activate_lite_profile_switches_runtime_without_download(tmp_path, monke
     assert payload["active_profile"] == "lite"
     assert payload["embedding_provider"] == "hashing"
     assert payload["reranker_provider"] == "heuristic"
+    assert payload["visual_embedding_provider"] == "none"
 
 
 def test_activate_missing_profile_returns_download_requirement(tmp_path, monkeypatch):
@@ -53,6 +54,7 @@ def test_activate_missing_profile_returns_download_requirement(tmp_path, monkeyp
     detail = response.json()["detail"]
     assert detail["code"] == "models_not_installed"
     assert "multilingual-e5-small" in detail["missing_model_ids"]
+    assert "clip-vit-base-patch32" in detail["missing_model_ids"]
 
 
 def test_profile_download_job_installs_models(tmp_path, monkeypatch):

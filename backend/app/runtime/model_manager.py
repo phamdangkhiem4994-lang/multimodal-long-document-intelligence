@@ -82,6 +82,36 @@ class ModelManager:
             "directory": "reranker",
             "size_hint_mb": 470,
         },
+        {
+            "id": "visual-disabled",
+            "kind": "visual_embedding",
+            "label": "Visual Off",
+            "description": "Tắt visual retrieval để tiết kiệm RAM/VRAM trên máy yếu.",
+            "provider": "none",
+            "repo_id": None,
+            "directory": None,
+            "size_hint_mb": 0,
+        },
+        {
+            "id": "clip-vit-base-patch32",
+            "kind": "visual_embedding",
+            "label": "CLIP ViT-B/32",
+            "description": "Visual retrieval baseline nhẹ hơn cho hình, chart và page render.",
+            "provider": "clip",
+            "repo_id": "openai/clip-vit-base-patch32",
+            "directory": "visual-clip",
+            "size_hint_mb": 605,
+        },
+        {
+            "id": "siglip-base-patch16-224",
+            "kind": "visual_embedding",
+            "label": "SigLIP Base 224",
+            "description": "Visual-text embedding mạnh hơn cho profile ưu tiên chất lượng.",
+            "provider": "siglip",
+            "repo_id": "google/siglip-base-patch16-224",
+            "directory": "visual-siglip-base",
+            "size_hint_mb": 850,
+        },
     )
 
     PROFILES = (
@@ -91,6 +121,7 @@ class ModelManager:
             "description": "Cho laptop RAM thấp hoặc GPU 4 GB trở xuống.",
             "embedding": "hashing-lite",
             "reranker": "heuristic-reranker",
+            "visual": "visual-disabled",
         },
         {
             "id": "balanced",
@@ -98,6 +129,7 @@ class ModelManager:
             "description": "Cân bằng chất lượng và tốc độ cho máy tầm trung.",
             "embedding": "multilingual-e5-small",
             "reranker": "mmarco-minilm-reranker",
+            "visual": "clip-vit-base-patch32",
         },
         {
             "id": "quality",
@@ -105,6 +137,7 @@ class ModelManager:
             "description": "Ưu tiên chất lượng cho desktop nhiều RAM/VRAM.",
             "embedding": "multilingual-e5-base",
             "reranker": "mmarco-minilm-reranker",
+            "visual": "siglip-base-patch16-224",
         },
     )
 
@@ -217,9 +250,10 @@ class ModelManager:
         profile = self._profile_definition(profile_id)
         embedding = self._model_definition(profile["embedding"])
         reranker = self._model_definition(profile["reranker"])
+        visual = self._model_definition(profile["visual"])
         missing = [
             model["id"]
-            for model in (embedding, reranker)
+            for model in (embedding, reranker, visual)
             if not self._is_installed(model)
         ]
         return {
@@ -228,7 +262,7 @@ class ModelManager:
             "missing_model_ids": missing,
             "download_size_mb": sum(
                 int(model.get("size_hint_mb", 0))
-                for model in (embedding, reranker)
+                for model in (embedding, reranker, visual)
                 if model["id"] in missing
             ),
         }
@@ -281,6 +315,7 @@ class ModelManager:
             **profile,
             "embedding": self._runtime_model(profile["embedding"]),
             "reranker": self._runtime_model(profile["reranker"]),
+            "visual": self._runtime_model(profile["visual"]),
         }
 
     def activate(self, profile_id: str) -> dict:
@@ -291,7 +326,7 @@ class ModelManager:
     def download_profile(self, profile_id: str) -> dict:
         profile = self._profile_definition(profile_id)
         downloaded = []
-        for model_id in (profile["embedding"], profile["reranker"]):
+        for model_id in (profile["embedding"], profile["reranker"], profile["visual"]):
             model = self._model_definition(model_id)
             if self._is_installed(model):
                 continue

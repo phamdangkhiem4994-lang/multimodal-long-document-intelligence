@@ -6,7 +6,8 @@ const PDFViewer = lazy(() => import('./PDFViewer'));
 function readingState(id: string): {page?: number; question?: string; queryId?: string} {
   try {return JSON.parse(localStorage.getItem(`mldi-reading:${id}`) || '{}');} catch {return {};}
 }
-const typeLabels: Record<string,string> = {text:'Văn bản',paragraph:'Đoạn văn',table:'Bảng',figure:'Hình',caption:'Chú thích',heading:'Tiêu đề',chart:'Biểu đồ',formula:'Công thức'};
+const typeLabels: Record<string,string> = {text:'Văn bản',paragraph:'Đoạn văn',table:'Bảng',figure:'Hình',caption:'Chú thích',heading:'Tiêu đề',chart:'Biểu đồ',formula:'Công thức',page_image:'Trang ảnh'};
+const visualTypes = new Set(['page_image','figure','chart','table','formula']);
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
@@ -183,6 +184,7 @@ export default function App() {
         {modelRuntime && <details className="model-manager">
           <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
           <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
+          <p className="subtle">Visual: <strong>{modelRuntime.visual_embedding_provider}</strong></p>
           {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
             <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
             <p>{profile.description}</p>
@@ -218,6 +220,7 @@ export default function App() {
         {error && <p role="alert" className="error">{error}</p>}
         {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
           <h3>Bằng chứng · {answer.evidence.length}</h3>{answer.evidence.map(e => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
+            {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
             <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}
         {highlight && <section className="evidence-detail"><h3>{typeLabels[highlight.type] || highlight.type} · trang {highlight.page}</h3>
           {highlight.caption && <strong>{highlight.caption}</strong>}<p>{highlight.content || 'Bằng chứng hình ảnh: xem vùng được tô trên PDF.'}</p>

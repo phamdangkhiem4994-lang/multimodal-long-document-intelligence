@@ -4,20 +4,26 @@ import json
 import re
 from pathlib import Path
 
+import pymupdf
+
 from .lexical import BM25Index
 from .vector_store import NumpyVectorStore
 
 
 class HierarchicalIndexer:
-    RETRIEVAL_SCHEMA_VERSION = 3
+    RETRIEVAL_SCHEMA_VERSION = 4
+    VISUAL_TYPES = {"figure", "chart", "table", "formula"}
 
-    def __init__(self, embedder=None):
+    def __init__(self, embedder=None, visual_embedder=None):
         self.documents: dict[str, dict] = {}
         self.elements: dict[str, dict] = {}
         self._element_keys: dict[tuple[str, str], str] = {}
         self.lexical = BM25Index()
         self.embedder = embedder
         self.vectors = NumpyVectorStore()
+        self.visual_embedder = visual_embedder
+        self.visual_elements: dict[str, dict] = {}
+        self.visual_vectors = NumpyVectorStore()
 
     def _encode_document(self, text: str) -> list[float]:
         if hasattr(self.embedder, "encode_document"):
@@ -31,6 +37,15 @@ class HierarchicalIndexer:
 
     def _embedding_identifier(self):
         return getattr(self.embedder, "identifier", None)
+
+    def _visual_embedding_identifier(self):
+        return getattr(self.visual_embedder, "identifier", None)
+
+    def _visual_enabled(self) -> bool:
+        return bool(
+            self.visual_embedder is not None
+            and getattr(self.visual_embedder, "enabled", True)
+        )
 
     @staticmethod
     def _is_context_label(element: dict) -> bool:
@@ -94,6 +109,9 @@ class HierarchicalIndexer:
         content = str(item.get("content", "")).strip()
         if content:
             parts.append(content)
+        caption = str(item.get("caption", "")).strip()
+        if caption and caption != content:
+            parts.append(caption)
         return "\n".join(parts)
 
     @staticmethod
@@ -143,6 +161,92 @@ class HierarchicalIndexer:
         if self.embedder is not None and retrieval_text.strip():
             self.vectors.add(key, self._encode_document(retrieval_text))
 
+    @staticmethod
+    def _page_bbox(page: dict) -> dict[str, float]:
+        return {
+            "x0": 0.0,
+            "y0": 0.0,
+            "x1": float(page.get("width", 0.0)),
+            "y1": float(page.get("height", 0.0)),
+        }
+
+    def _visual_candidates(self, document: dict) -> list[tuple[str, dict]]:
+        document_id = document["document_id"]
+        candidates: list[tuple[str, dict]] = []
+        for page in sorted(document.get("pages", []), key=lambda item: item.get("number", 0)):
+            page_number = int(page.get("number", 0))
+            page_evidence_id = f"{document_id}:page:{page_number}:visual"
+            candidates.append(
+                (
+                    f"{document_id}:{page_evidence_id}",
+                    {
+                        "evidence_id": page_evidence_id,
+                        "document_id": document_id,
+                        "page": page_number,
+                        "bbox": self._page_bbox(page),
+                        "type": "page_image",
+                        "content": str(page.get("raw_text", "")).strip(),
+                        "caption": f"Trang {page_number}",
+                        "level": "page",
+                        "provenance": ["visual:page_render"],
+                    },
+                )
+            )
+            for element in page.get("elements", []):
+                if element.get("type") not in self.VISUAL_TYPES or not element.get("bbox"):
+                    continue
+                evidence_id = element.get("element_id")
+                if not evidence_id:
+                    continue
+                key = f"{document_id}:{evidence_id}"
+                stored = dict(self.elements.get(key, element))
+                stored.update(
+                    {
+                        "evidence_id": evidence_id,
+                        "document_id": document_id,
+                        "page": page_number,
+                    }
+                )
+                provenance = list(stored.get("provenance", []))
+                if "visual" not in provenance:
+                    provenance.append("visual")
+                stored["provenance"] = provenance
+                candidates.append((key, stored))
+        return candidates
+
+    @staticmethod
+    def _render_region(page, bbox: dict) -> bytes | None:
+        rect = pymupdf.Rect(
+            float(bbox.get("x0", 0.0)),
+            float(bbox.get("y0", 0.0)),
+            float(bbox.get("x1", 0.0)),
+            float(bbox.get("y1", 0.0)),
+        ) & page.rect
+        if rect.is_empty or rect.width <= 0 or rect.height <= 0:
+            return None
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.0, 1.0), clip=rect, alpha=False)
+        return pixmap.tobytes("png")
+
+    def _index_visual_document(self, document: dict) -> int:
+        if not self._visual_enabled():
+            return 0
+        source_path = document.get("source_path")
+        if not source_path or not Path(source_path).exists():
+            return 0
+        indexed = 0
+        with pymupdf.open(source_path) as pdf:
+            for key, item in self._visual_candidates(document):
+                page_number = int(item.get("page", 0))
+                if page_number < 1 or page_number > len(pdf):
+                    continue
+                image = self._render_region(pdf[page_number - 1], item.get("bbox") or {})
+                if not image:
+                    continue
+                self.visual_elements[key] = item
+                self.visual_vectors.add(key, self.visual_embedder.encode_image(image))
+                indexed += 1
+        return indexed
+
     def index(self, document: dict) -> dict:
         document_id = document["document_id"]
         self.documents[document_id] = document
@@ -173,10 +277,12 @@ class HierarchicalIndexer:
             for child in self._item_level_evidence(stored):
                 child_key = f"{document_id}:{child['evidence_id']}"
                 self._add_index_item(child_key, child)
+        visual_elements = self._index_visual_document(document)
         return {
             "document_id": document_id,
             "indexed": True,
             "elements": len(elements_by_id),
+            "visual_elements": visual_elements,
         }
 
     def search_text(self, query: str, k: int = 5, document_id: str | None = None) -> list[dict]:
@@ -188,6 +294,30 @@ class HierarchicalIndexer:
             return []
         hits = self.vectors.search(self._encode_query(query), max(k, len(self.elements)))
         return self._hydrate(hits, k, document_id)
+
+    def search_visual(self, query: str, k: int = 5, document_id: str | None = None) -> list[dict]:
+        if not self._visual_enabled() or not self.visual_vectors.vectors:
+            return []
+        hits = self.visual_vectors.search(
+            self.visual_embedder.encode_query(query),
+            max(k, len(self.visual_elements)),
+        )
+        hydrated = []
+        for hit in hits:
+            item = self.visual_elements[hit["id"]]
+            if document_id is not None and item["document_id"] != document_id:
+                continue
+            hydrated.append(
+                {
+                    **item,
+                    "id": item["evidence_id"],
+                    "_index_key": hit["id"],
+                    "score": hit["score"],
+                }
+            )
+            if len(hydrated) == k:
+                break
+        return hydrated
 
     def related(self, evidence: list[dict]) -> list[dict]:
         related_items: list[dict] = []
@@ -202,6 +332,18 @@ class HierarchicalIndexer:
                     seen.add(identity)
         return related_items
 
+    def evidence(self, document_id: str, evidence_id: str) -> dict | None:
+        key = self._element_keys.get((document_id, evidence_id))
+        if key is not None and key in self.elements:
+            return dict(self.elements[key])
+        for item in self.visual_elements.values():
+            if (
+                item.get("document_id") == document_id
+                and item.get("evidence_id") == evidence_id
+            ):
+                return dict(item)
+        return None
+
     def save(self, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -209,10 +351,15 @@ class HierarchicalIndexer:
             "version": 1,
             "retrieval_schema_version": self.RETRIEVAL_SCHEMA_VERSION,
             "embedding_identifier": self._embedding_identifier(),
+            "visual_embedding_identifier": self._visual_embedding_identifier(),
             "documents": self.documents,
             "elements": self.elements,
+            "visual_elements": self.visual_elements,
             "vectors": {
                 key: vector.tolist() for key, vector in self.vectors.vectors.items()
+            },
+            "visual_vectors": {
+                key: vector.tolist() for key, vector in self.visual_vectors.vectors.items()
             },
         }
         temporary = target.with_suffix(target.suffix + ".tmp")
@@ -224,17 +371,17 @@ class HierarchicalIndexer:
         return target
 
     @classmethod
-    def load(cls, path: str | Path, embedder=None) -> "HierarchicalIndexer":
+    def load(cls, path: str | Path, embedder=None, visual_embedder=None) -> "HierarchicalIndexer":
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if payload.get("version") != 1:
             raise ValueError("Unsupported index version")
         saved_schema = payload.get("retrieval_schema_version", 0)
         if saved_schema != cls.RETRIEVAL_SCHEMA_VERSION and payload.get("documents"):
-            indexer = cls(embedder=embedder)
+            indexer = cls(embedder=embedder, visual_embedder=visual_embedder)
             for document in payload.get("documents", {}).values():
                 indexer.index(document)
             return indexer
-        indexer = cls(embedder=embedder)
+        indexer = cls(embedder=embedder, visual_embedder=visual_embedder)
         indexer.documents = payload.get("documents", {})
         indexer.elements = payload.get("elements", {})
         for key, item in indexer.elements.items():
@@ -261,6 +408,20 @@ class HierarchicalIndexer:
                 retrieval_text = indexer._retrieval_text(item)
                 if retrieval_text.strip():
                     indexer.vectors.add(key, indexer._encode_document(retrieval_text))
+        indexer.visual_elements = payload.get("visual_elements", {})
+        saved_visual_identifier = payload.get("visual_embedding_identifier")
+        current_visual_identifier = indexer._visual_embedding_identifier()
+        compatible_visual_vectors = (
+            saved_schema == indexer.RETRIEVAL_SCHEMA_VERSION
+            and saved_visual_identifier == current_visual_identifier
+        )
+        if compatible_visual_vectors:
+            for key, vector in payload.get("visual_vectors", {}).items():
+                indexer.visual_vectors.add(key, vector)
+        elif indexer._visual_enabled():
+            indexer.visual_elements = {}
+            for document in indexer.documents.values():
+                indexer._index_visual_document(document)
         return indexer
 
     def _hydrate(self, hits: list[dict], k: int, document_id: str | None) -> list[dict]:

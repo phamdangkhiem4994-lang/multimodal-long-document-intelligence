@@ -1,7 +1,10 @@
 """Heuristic structure and source-grounded links; never semantic support claims."""
 import re
 
-REFERENCE = re.compile(r"\b(table|bảng|figure|fig\.|hình)\s*(\d+)", re.I)
+REFERENCE = re.compile(
+    r"\b(table|bảng|figure|fig\.|hình|chart|plot|biểu\s+đồ)\s*(\d+)",
+    re.I,
+)
 
 
 def build_structure(document_id, elements, page_count):
@@ -46,7 +49,8 @@ def build_structure(document_id, elements, page_count):
         match = REFERENCE.search(caption["content"])
         if not match:
             continue
-        kind = "table" if match[1].lower() in {"table", "bảng"} else "figure"
+        label = match[1].lower()
+        kind = "table" if label in {"table", "bảng"} else "figure"
         candidates = [e for e in ordered if e["type"] == kind and e["page"] == caption["page"]
                       and min(e["bbox"]["x1"], caption["bbox"]["x1"])
                       > max(e["bbox"]["x0"], caption["bbox"]["x0"])]
@@ -57,6 +61,8 @@ def build_structure(document_id, elements, page_count):
         if candidates and gap(candidates[0]) <= 100:
             target = candidates[0]
             target["caption"] = caption["content"]
+            if label in {"chart", "plot", "biểu đồ"}:
+                target["type"] = "chart"
             link(caption, target, "caption_of")
             targets.setdefault((kind, match[2]), []).append(target)
 

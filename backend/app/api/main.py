@@ -15,6 +15,7 @@ from app.ingestion.pipeline import DocumentIngestionPipeline
 from app.ingestion.ocr import create_ocr
 from app.indexing.indexer import HierarchicalIndexer
 from app.indexing.text_embeddings import create_text_embedder
+from app.indexing.visual_embeddings import create_visual_embedder
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import create_reranker
@@ -45,6 +46,10 @@ reranker_config = startup_profile['reranker'] if startup_profile else {
     'provider': settings.reranker_provider,
     'model_path': settings.reranker_model_path,
 }
+visual_config = startup_profile['visual'] if startup_profile else {
+    'provider': settings.visual_embedding_provider,
+    'model_path': settings.visual_embedding_model_path,
+}
 configured_embedder = create_text_embedder(
     embedding_config['provider'],
     model_path=embedding_config['model_path'],
@@ -58,11 +63,23 @@ configured_reranker = create_reranker(
     device=settings.reranker_device,
     batch_size=settings.reranker_batch_size,
 )
+configured_visual_embedder = create_visual_embedder(
+    visual_config['provider'],
+    model_path=visual_config['model_path'],
+    device=settings.visual_embedding_device,
+)
 index_file: Path | None = settings.data_dir / "indexes" / "hierarchical-index.json"
 indexer = (
-    HierarchicalIndexer.load(index_file, embedder=configured_embedder)
+    HierarchicalIndexer.load(
+        index_file,
+        embedder=configured_embedder,
+        visual_embedder=configured_visual_embedder,
+    )
     if index_file.exists()
-    else HierarchicalIndexer(embedder=configured_embedder)
+    else HierarchicalIndexer(
+        embedder=configured_embedder,
+        visual_embedder=configured_visual_embedder,
+    )
 )
 upload_dir = Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
@@ -74,6 +91,7 @@ model_download_jobs: dict[str, dict] = {}
 
 def reset_index(
     embedder=None,
+    visual_embedder=None,
     *,
     persistence_path: str | Path | None = None,
     load_existing: bool = False,
@@ -83,9 +101,13 @@ def reset_index(
     if load_existing:
         if index_file is None or not index_file.exists():
             raise FileNotFoundError(index_file)
-        indexer = HierarchicalIndexer.load(index_file, embedder=embedder)
+        indexer = HierarchicalIndexer.load(
+            index_file,
+            embedder=embedder,
+            visual_embedder=visual_embedder,
+        )
     else:
-        indexer = HierarchicalIndexer(embedder=embedder)
+        indexer = HierarchicalIndexer(embedder=embedder, visual_embedder=visual_embedder)
 
 
 def _save_index() -> None:
@@ -103,6 +125,7 @@ def runtime_status():
     return {'contract_version': '1', 'mode': 'offline',
             'text_embedding_provider': settings.text_embedding_provider,
             'reranker_provider': settings.reranker_provider,
+            'visual_embedding_provider': settings.visual_embedding_provider,
             'ocr_provider': settings.ocr_provider, 'ocr_language': settings.ocr_language,
             'layout_provider': 'heuristic', 'reasoner': 'extractive',
             'indexed_documents': len(indexer.documents),
@@ -118,19 +141,29 @@ def model_runtime_status():
         reranker_name = getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__)
         if embedding_name == 'HashingTextEmbedder' and reranker_name in {'CandidateReranker', 'heuristic'}:
             payload['active_profile'] = 'lite'
-        elif embedding_name == 'SentenceTransformerTextEmbedder' and reranker_name == 'cross-encoder':
+        elif (
+            embedding_name == 'SentenceTransformerTextEmbedder'
+            and reranker_name == 'cross-encoder'
+            and getattr(configured_visual_embedder, 'enabled', False)
+        ):
             model_path = str(getattr(configured_embedder, 'model_path', ''))
             payload['active_profile'] = 'quality' if 'e5-base' in model_path else 'balanced'
     payload.update({
         'embedding_provider': configured_embedder.__class__.__name__ if configured_embedder is not None else 'none',
         'embedding_identifier': getattr(configured_embedder, 'identifier', None),
         'reranker_provider': getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__),
+        'visual_embedding_provider': (
+            'none'
+            if not getattr(configured_visual_embedder, 'enabled', True)
+            else getattr(configured_visual_embedder, 'provider', configured_visual_embedder.__class__.__name__)
+        ),
+        'visual_embedding_identifier': getattr(configured_visual_embedder, 'identifier', None),
     })
     return payload
 
 
 def _activate_model_profile(profile_id: str) -> dict:
-    global configured_embedder, configured_reranker, indexer, active_runtime_profile
+    global configured_embedder, configured_reranker, configured_visual_embedder, indexer, active_runtime_profile
     try:
         profile = model_manager.resolve(profile_id)
     except ModelNotInstalledError as exc:
@@ -147,6 +180,7 @@ def _activate_model_profile(profile_id: str) -> dict:
 
     embedding_config = profile['embedding']
     reranker_config = profile['reranker']
+    visual_config = profile['visual']
     new_embedder = create_text_embedder(
         embedding_config['provider'],
         model_path=embedding_config['model_path'],
@@ -158,13 +192,26 @@ def _activate_model_profile(profile_id: str) -> dict:
         device=settings.reranker_device,
         batch_size=settings.reranker_batch_size,
     )
+    new_visual_embedder = create_visual_embedder(
+        visual_config['provider'],
+        model_path=visual_config['model_path'],
+        device=settings.visual_embedding_device,
+    )
 
     previous_identifier = getattr(indexer.embedder, 'identifier', None)
     next_identifier = getattr(new_embedder, 'identifier', None)
+    previous_visual_identifier = getattr(indexer.visual_embedder, 'identifier', None)
+    next_visual_identifier = getattr(new_visual_embedder, 'identifier', None)
     reindexed_documents = 0
-    if previous_identifier != next_identifier:
+    if (
+        previous_identifier != next_identifier
+        or previous_visual_identifier != next_visual_identifier
+    ):
         documents = list(indexer.documents.values())
-        replacement = HierarchicalIndexer(embedder=new_embedder)
+        replacement = HierarchicalIndexer(
+            embedder=new_embedder,
+            visual_embedder=new_visual_embedder,
+        )
         for document in documents:
             replacement.index(document)
         indexer = replacement
@@ -172,15 +219,18 @@ def _activate_model_profile(profile_id: str) -> dict:
         _save_index()
     else:
         indexer.embedder = new_embedder
+        indexer.visual_embedder = new_visual_embedder
 
     configured_embedder = new_embedder
     configured_reranker = new_reranker
+    configured_visual_embedder = new_visual_embedder
     model_manager.activate(profile_id)
     active_runtime_profile = profile_id
     return {
         'active_profile': profile_id,
         'embedding_provider': embedding_config['provider'],
         'reranker_provider': reranker_config['provider'],
+        'visual_embedding_provider': visual_config['provider'],
         'reindexed_documents': reindexed_documents,
         'profile': model_manager.profile(profile_id),
     }
@@ -391,6 +441,34 @@ def page_image(document_id: str, page_number: int):
     document_page(document_id, page_number)
     with pymupdf.open(_source(document_id)) as pdf:
         pixels = pdf[page_number - 1].get_pixmap(dpi=110, alpha=False)
+        return Response(pixels.tobytes('png'), media_type='image/png')
+
+
+@app.get('/documents/{document_id}/evidence/{evidence_id}/image')
+def evidence_image(document_id: str, evidence_id: str):
+    _document(document_id)
+    evidence = indexer.evidence(document_id, evidence_id)
+    if evidence is None:
+        raise HTTPException(404, 'Không tìm thấy bằng chứng')
+    page_number = int(evidence.get('page') or 0)
+    if page_number < 1:
+        raise HTTPException(404, 'Bằng chứng không có trang nguồn')
+    with pymupdf.open(_source(document_id)) as pdf:
+        if page_number > len(pdf):
+            raise HTTPException(404, 'Không tìm thấy trang nguồn')
+        page = pdf[page_number - 1]
+        bbox = evidence.get('bbox')
+        clip = page.rect
+        if bbox:
+            clip = pymupdf.Rect(
+                float(bbox.get('x0', 0)),
+                float(bbox.get('y0', 0)),
+                float(bbox.get('x1', page.rect.x1)),
+                float(bbox.get('y1', page.rect.y1)),
+            ) & page.rect
+        if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+            raise HTTPException(404, 'Vùng bằng chứng không hợp lệ')
+        pixels = page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), clip=clip, alpha=False)
         return Response(pixels.tobytes('png'), media_type='image/png')
 
 

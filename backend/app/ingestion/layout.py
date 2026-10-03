@@ -25,7 +25,7 @@ def extract_native(page):
             continue
         maximum = max(s["size"] for line in block["lines"] for s in line["spans"])
         kind = "text"
-        if re.match(r"^(?:table|figure|fig\.|bảng|hình)\s*\d", text, re.I):
+        if re.match(r"^(?:table|figure|fig\.|chart|plot|bảng|hình|biểu\s+đồ)\s*\d", text, re.I):
             kind = "caption"
         elif maximum >= body_size * 1.3 and len(text) < 200:
             kind = "heading"

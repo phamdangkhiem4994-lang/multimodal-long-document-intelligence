@@ -96,7 +96,8 @@ class GroundedAnswerGenerator:
         matches: list[tuple[float, int, str]] = []
         for evidence_rank, item in enumerate(evidence):
             base_score = float(item.get("score", 0.0) or 0.0)
-            for span in self._candidate_spans(item.get("content", "")):
+            source_text = item.get("content", "") or item.get("caption", "")
+            for span in self._candidate_spans(source_text):
                 span_tokens = self._tokens(span)
                 overlap_count = len(query_tokens & span_tokens)
                 if overlap_count == 0:
@@ -147,7 +148,10 @@ class GroundedAnswerGenerator:
             answer = self._best_matching_span(query, evidence) or ""
 
         if not answer:
-            snippets = [item.get("content", "") for item in evidence[:3]]
+            snippets = [
+                item.get("content", "") or item.get("caption", "")
+                for item in evidence[:3]
+            ]
             answer = " ".join(snippets).strip()
 
         return {

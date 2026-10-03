@@ -17,6 +17,7 @@ export const api = {
   job: (id: string) => request<UploadJob>(`/document-jobs/${id}`),
   page: (id: string, number: number) => request<Page>(`/documents/${id}/pages/${number}`),
   image: (id: string, number: number) => `/api/documents/${id}/pages/${number}/image`,
+  evidenceImage: (id: string, evidenceId: string) => `/api/documents/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/image`,
   pdf: (id: string) => `/api/documents/${id}/file`,
   pdfData: (id: string) => `/api/documents/${id}/pdf-data`,
   upload: (file: File) => { const form = new FormData(); form.append('file', file); return request<UploadResult>('/documents', {method: 'POST', body: form}); },
