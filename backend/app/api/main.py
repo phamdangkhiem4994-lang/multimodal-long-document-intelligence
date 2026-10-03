@@ -234,6 +234,12 @@ def source_pdf(document_id: str):
     return FileResponse(_source(document_id), media_type='application/pdf')
 
 
+@app.get('/documents/{document_id}/pdf-data')
+def pdf_data(document_id: str):
+    """Binary transport for the in-app reader, separate from browser PDF navigation."""
+    return FileResponse(_source(document_id), media_type='application/octet-stream')
+
+
 @app.get('/documents/{document_id}/pages/{page_number}/image')
 def page_image(document_id: str, page_number: int):
     document_page(document_id, page_number)

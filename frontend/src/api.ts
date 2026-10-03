@@ -18,6 +18,7 @@ export const api = {
   page: (id: string, number: number) => request<Page>(`/documents/${id}/pages/${number}`),
   image: (id: string, number: number) => `/api/documents/${id}/pages/${number}/image`,
   pdf: (id: string) => `/api/documents/${id}/file`,
+  pdfData: (id: string) => `/api/documents/${id}/pdf-data`,
   upload: (file: File) => { const form = new FormData(); form.append('file', file); return request<UploadResult>('/documents', {method: 'POST', body: form}); },
   query: (question: string, document_id: string) => request<Answer>('/query', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({question, document_id, top_k: 5})

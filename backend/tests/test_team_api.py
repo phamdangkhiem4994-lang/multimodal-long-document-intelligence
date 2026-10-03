@@ -23,6 +23,9 @@ def test_library_page_and_pdf_are_available_after_upload(sample_native_pdf, tmp_
     assert client.get(f'/documents/{identity}/pages/1').json()['width'] > 0
     assert client.get(f'/documents/{identity}/pages/1/image').headers['content-type'] == 'image/png'
     assert client.get(f'/documents/{identity}/file').content.startswith(b'%PDF')
+    binary = client.get(f'/documents/{identity}/pdf-data')
+    assert binary.headers['content-type'] == 'application/octet-stream'
+    assert binary.content.startswith(b'%PDF')
     assert client.get(f'/documents/{identity}/pages/999').status_code == 404
 
 

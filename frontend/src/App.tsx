@@ -1,12 +1,17 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, Page, HistoryItem } from './contracts';
+import type { Answer, DocumentSummary, Evidence, HistoryItem } from './contracts';
+const PDFViewer = lazy(() => import('./PDFViewer'));
+
+function readingState(id: string): {page?: number; question?: string; queryId?: string} {
+  try {return JSON.parse(localStorage.getItem(`mldi-reading:${id}`) || '{}');} catch {return {};}
+}
+const typeLabels: Record<string,string> = {text:'Văn bản',paragraph:'Đoạn văn',table:'Bảng',figure:'Hình',caption:'Chú thích',heading:'Tiêu đề',chart:'Biểu đồ',formula:'Công thức'};
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
-  const [page, setPage] = useState<Page | null>(null);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [highlight, setHighlight] = useState<Evidence | null>(null);
@@ -18,6 +23,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
   const [warnings, setWarnings] = useState<number[]>([]);
+  const initialSelection = useRef(false);
 
   function stopTracking() {
     localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy('');
@@ -25,19 +31,32 @@ export default function App() {
   }
 
   function selectDocument(document: DocumentSummary) {
-    setSelected(document); setPageNumber(1); setAnswer(null); setHighlight(null); setError('');
-    setQuestion(''); setNotice(''); setWarnings([]);
+    const saved = readingState(document.document_id);
+    setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, saved.page || 1))); setAnswer(null); setHighlight(null); setError('');
+    setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
   }
   useEffect(() => {
     let active = true;
-    api.documents(archivedView).then(d => {if(active) setDocuments(d);}).catch(e => setError(e.message));
+    api.documents(archivedView).then(d => {if(active) {
+      setDocuments(d);
+      if(!initialSelection.current) {
+        initialSelection.current = true;
+        const last = d.find(doc => doc.document_id === localStorage.getItem('mldi-selected-document'));
+        if(last) selectDocument(last);
+      }
+    }}).catch(e => setError(e.message));
     setSelected(null); setHistory([]); setAnswer(null); setHighlight(null);
     return () => {active = false;};
   }, [archivedView]);
   useEffect(() => {
     let active = true;
     setHistory([]);
-    if(selected) api.history(selected.document_id).then(h => {if(active) setHistory(h);}).catch(e => {if(active) setError(e.message);});
+    if(selected) api.history(selected.document_id).then(h => {if(active) {
+      setHistory(h);
+      const saved = readingState(selected.document_id);
+      const previous = h.find(item => item.query_id === saved.queryId);
+      if(previous) {setAnswer(previous.answer); setQuestion(previous.question);}
+    }}).catch(e => {if(active) setError(e.message);});
     return () => {active = false;};
   }, [selected]);
   useEffect(() => {
@@ -72,12 +91,12 @@ export default function App() {
     return () => {active = false; clearTimeout(timer);};
   }, [jobId]);
   useEffect(() => {
-    let active = true;
-    setPage(null);
-    if (selected) api.page(selected.document_id, pageNumber)
-      .then(p => { if (active) setPage(p); }).catch(e => { if (active) setError(e.message); });
-    return () => { active = false; };
-  }, [selected, pageNumber]);
+    if(!selected) return;
+    const saved = readingState(selected.document_id);
+    localStorage.setItem('mldi-selected-document', selected.document_id);
+    localStorage.setItem(`mldi-reading:${selected.document_id}`, JSON.stringify({page:pageNumber, question,
+      queryId:answer?.query_id || saved.queryId}));
+  }, [selected, pageNumber, question, answer]);
 
   async function upload(file?: File) {
     if (!file) return;
@@ -107,7 +126,6 @@ export default function App() {
     if (!document) return;
     setSelected(document); setPageNumber(evidence.page); setHighlight(evidence);
   }
-  const bbox = highlight?.page === pageNumber && highlight.document_id === selected?.document_id ? highlight.bbox : null;
 
   return <>
     <header><div><strong>DACN</strong><span>Tài liệu & bằng chứng</span></div><span className="subtle">Không gian làm việc offline</span></header>
@@ -130,12 +148,7 @@ export default function App() {
       <section className="viewer" aria-label="Trang tài liệu">
         <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
         {selected ? <>
-          <div className="page-controls"><button disabled={pageNumber <= 1 || !!busy} onClick={() => {setPageNumber(n => n - 1); setHighlight(null);}}>←</button>
-            <span>Trang {pageNumber} / {selected.page_count}</span><button disabled={pageNumber >= selected.page_count || !!busy} onClick={() => {setPageNumber(n => n + 1); setHighlight(null);}}>→</button></div>
-          {page ? <div className="paper"><img alt={`Trang ${pageNumber}`} src={api.image(selected.document_id, pageNumber)}
-            onError={() => setError('Không tải được ảnh trang. Kiểm tra PDF gốc còn trên máy.')}/>
-            {bbox && <div data-testid="evidence-highlight" className="highlight" style={{left: `${bbox.x0/page.width*100}%`, top: `${bbox.y0/page.height*100}%`, width: `${(bbox.x1-bbox.x0)/page.width*100}%`, height: `${(bbox.y1-bbox.y0)/page.height*100}%`}}/>}
-          </div> : <p className="empty">Đang tải trang…</p>}
+          <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
         </> : <div className="empty viewer-empty"><h1>Đọc tài liệu cùng bằng chứng</h1><p>Chọn PDF bên trái. Khi có câu trả lời, bấm vào bằng chứng để xem vùng nguồn.</p></div>}
       </section>
       <section className="conversation">
@@ -148,7 +161,10 @@ export default function App() {
         {error && <p role="alert" className="error">{error}</p>}
         {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
           <h3>Bằng chứng · {answer.evidence.length}</h3>{answer.evidence.map(e => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
-            <small>Trang {e.page} · {e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}
+            <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}
+        {highlight && <section className="evidence-detail"><h3>{typeLabels[highlight.type] || highlight.type} · trang {highlight.page}</h3>
+          {highlight.caption && <strong>{highlight.caption}</strong>}<p>{highlight.content || 'Bằng chứng hình ảnh: xem vùng được tô trên PDF.'}</p>
+          <button onClick={() => setHighlight(null)}>Đóng chi tiết</button></section>}
         {selected && <section className="history"><h3>Lịch sử hỏi đáp · {history.length}</h3>{history.length === 0 && <p className="subtle">Chưa có câu hỏi cho tài liệu này.</p>}
           {history.map(h => <button disabled={!!busy} key={h.query_id} onClick={() => {setQuestion(h.question); setAnswer(h.answer); setHighlight(null);}}><strong>{h.question}</strong><small>{new Date(h.created_at).toLocaleString('vi-VN')}</small></button>)}</section>}
       </section>

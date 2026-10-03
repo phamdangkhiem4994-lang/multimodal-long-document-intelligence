@@ -5,7 +5,7 @@ export interface Evidence {
   type: string; content: string; section_id?: string | null; caption?: string;
   provenance: string[]; score?: number;
 }
-export interface Answer { answer: string; grounding_status: string; pages: number[]; evidence: Evidence[] }
+export interface Answer { answer: string; grounding_status: string; pages: number[]; evidence: Evidence[]; query_id?: string | null }
 export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
 export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }

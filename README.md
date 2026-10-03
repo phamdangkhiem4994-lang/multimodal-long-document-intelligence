@@ -7,6 +7,11 @@ App hiện có tìm kiếm thư viện, lưu trữ/khôi phục tài liệu, l�
 kèm bằng chứng và theo dõi xử lý upload nền. Lịch sử vẫn còn sau khi tải lại
 trang hoặc khởi động lại backend; dữ liệu được lưu local trong `data/`.
 
+PDF viewer dùng PDF.js chạy local: nhập số trang, zoom, tìm chữ qua nhiều trang,
+chọn text và bấm bằng chứng để cuộn tới vùng highlight. App nhớ trang đang đọc
+và câu trả lời đang xem. Tìm chữ trong viewer dùng lớp text gốc của PDF; tài liệu
+scan có thể tìm nội dung OCR qua phần hỏi đáp.
+
 Hệ thống truy xuất, định vị và suy luận đa phương thức trên tài liệu dài bằng
 kiến trúc **Hierarchical Multimodal RAG**, ưu tiên hoạt động hoàn toàn offline.
 

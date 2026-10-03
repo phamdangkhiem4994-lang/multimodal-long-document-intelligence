@@ -79,6 +79,7 @@ khi trả IR. Ghi provenance cho mọi quy tắc/model tạo nội dung hay quan
 | `GET /documents/{id}/pages/{n}` | Metadata + elements trang |
 | `GET /documents/{id}/pages/{n}/image` | PNG phục vụ viewer/highlight |
 | `GET /documents/{id}/file` | PDF gốc |
+| `GET /documents/{id}/pdf-data` | Dữ liệu binary cho PDF.js, không mở trình PDF mặc định của browser |
 | `POST /query` | question + document_id tùy chọn + top_k (1–50) → Answer |
 | `POST /ingest` | đường dẫn PDF local → DocumentIR |
 | `POST /ingest-and-index` | đường dẫn local → index |
@@ -134,7 +135,13 @@ Không commit PDF riêng, embeddings, model, `.env`, cache hoặc thư mục `da
 - Có reranker heuristic; chưa cross-encoder/visual reranker.
 - Có extractive answer; verifier hiện chỉ kiểm tra ID bằng chứng, chưa kiểm
   chứng nội dung claim. `grounded` chỉ có nghĩa có evidence truy xuất.
-- Viewer hiện render ảnh trang từ PDF, có highlight; chưa dùng PDF.js/text selection.
+- Viewer dùng PDF.js với canvas/text layer, zoom/nhập trang, tìm chữ qua nhiều
+  trang và highlight bằng chứng. Worker/font/CMap/WASM đóng gói local; cần `npm ci`
+  để script postinstall chuẩn bị assets. Tìm chữ chỉ đọc text layer gốc, chưa
+  tích hợp search trên OCR vào viewer. Kết quả search trả danh sách trang và tô
+  các text item chứa từ tìm; chưa có điều hướng từng lần xuất hiện như Adobe.
+- Trang đang đọc và ID câu trả lời được lưu trong localStorage theo document;
+  câu trả lời đầy đủ lấy lại từ history SQLite của backend.
 - Persistence index JSON là baseline; app có job nền trong tiến trình và khóa
   xử lý tuần tự. Chưa có queue/worker ngoài tiến trình, version tương thích
   embedding hay tối ưu corpus lớn.

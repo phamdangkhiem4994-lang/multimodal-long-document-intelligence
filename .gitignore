@@ -8,5 +8,6 @@ dist/
 data/
 workspace/
 /models/
+/frontend/public/pdfjs/
 .env
 
