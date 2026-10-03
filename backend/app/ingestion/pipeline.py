@@ -5,10 +5,16 @@ from pathlib import Path
 import pymupdf
 
 from app.ingestion.preflight import preflight_pdf
+from .layout import extract_native, extract_tables
+from .routing import text_quality
+from .structure import build_structure
 
 
 class DocumentIngestionPipeline:
     """Create a document representation while preserving page provenance."""
+
+    def __init__(self, ocr=None):
+        self.ocr = ocr
 
     def ingest(self, path: str | Path) -> dict:
         report = preflight_pdf(path)
@@ -19,19 +25,49 @@ class DocumentIngestionPipeline:
             for index, page in enumerate(document):
                 page_number = index + 1
                 page_elements: list[dict] = []
-                for block_index, block in enumerate(page.get_text("blocks")):
-                    x0, y0, x1, y1, text, *_ = block
-                    content = text.strip()
-                    if not content:
-                        continue
-                    element = {
-                        "element_id": f"{report.sha256}:page:{page_number}:block:{block_index}",
-                        "page": page_number,
-                        "bbox": {"x0": x0, "y0": y0, "x1": x1, "y1": y1},
-                        "content": content,
-                        "type": "text",
-                        "provenance": ["pdf_native:block"],
-                    }
+                raw_text = page.get_text("text")
+                quality = text_quality(raw_text)
+                needs_ocr = not raw_text.strip() or quality < 0.85
+                page_metadata = {"route": "scanned" if not raw_text.strip() else
+                                 ("text_corrupt" if needs_ocr else "native"),
+                                 "text_quality": quality,
+                                 "ocr_required": needs_ocr, "ocr_applied": False}
+                extracted = extract_native(page)
+                if needs_ocr:
+                    try:
+                        if self.ocr is None:
+                            raise RuntimeError("OCR provider is not configured")
+                        ocr_elements = self.ocr.extract(page)
+                        if ocr_elements:
+                            extracted = [e for e in extracted if e["type"] == "figure"]
+                            extracted.extend(ocr_elements)
+                        page_metadata["ocr_applied"] = bool(ocr_elements)
+                        if not ocr_elements:
+                            page_metadata["ocr_error"] = "OCR returned no text"
+                    except Exception as exc:
+                        page_metadata["ocr_error"] = str(exc)
+                else:
+                    figures = [e for e in extracted if e["type"] == "figure"]
+                    if figures:
+                        page_metadata["route"] = "complex"
+                        page_metadata["ocr_required"] = True
+                        for figure in figures:
+                            try:
+                                if self.ocr is None:
+                                    raise RuntimeError("OCR provider is not configured")
+                                region = tuple(figure["bbox"][k] for k in ("x0", "y0", "x1", "y1"))
+                                extracted.extend(self.ocr.extract(page, clip=region))
+                                page_metadata["ocr_applied"] = True
+                            except Exception as exc:
+                                page_metadata["ocr_error"] = str(exc)
+                    try:
+                        extracted.extend(extract_tables(page))
+                    except Exception as exc:
+                        page_metadata["layout_error"] = str(exc)
+                for block_index, item in enumerate(extracted):
+                    element = {**item,
+                               "element_id": f"{report.sha256}:page:{page_number}:block:{block_index}",
+                               "page": page_number}
                     page_elements.append(element)
                     elements.append(element)
                 pages.append(
@@ -39,16 +75,26 @@ class DocumentIngestionPipeline:
                         "number": page_number,
                         "width": page.rect.width,
                         "height": page.rect.height,
-                        "raw_text": page.get_text("text"),
+                        "raw_text": raw_text,
+                        "metadata": page_metadata,
                         "elements": page_elements,
                     }
                 )
 
+        sections, relations = build_structure(report.sha256, elements, report.page_count)
         return {
             "document_id": report.sha256,
             "title": report.title,
+            "page_count": report.page_count,
+            "source_path": str(Path(path).resolve()),
+            "sha256": report.sha256,
             "kind": report.document_kind,
-            "metadata": report.model_dump(),
+            "metadata": {**report.model_dump(), "processing_status":
+                         "partial" if any("ocr_error" in p["metadata"] or
+                                          "layout_error" in p["metadata"] for p in pages)
+                         else "ready"},
             "pages": pages,
             "elements": elements,
+            "sections": sections,
+            "relations": relations,
         }

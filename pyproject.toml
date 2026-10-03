@@ -15,6 +15,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ocr = [
+  "pytesseract>=0.3.13",
+  "Pillow>=10",
+]
 api = [
   "fastapi>=0.115",
   "python-multipart>=0.0.9",

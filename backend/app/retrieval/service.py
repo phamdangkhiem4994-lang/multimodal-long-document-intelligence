@@ -87,4 +87,5 @@ class HybridRetrievalService:
     def expand(self, evidence: list[dict]) -> list[dict]:
         if self.indexer is None:
             return evidence
-        return [*evidence, *self.indexer.related(evidence)]
+        first_hop = [*evidence, *self.indexer.related(evidence)]
+        return [*first_hop, *self.indexer.related(first_hop)]

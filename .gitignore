@@ -6,5 +6,7 @@ __pycache__/
 node_modules/
 dist/
 data/
+workspace/
+/models/
 .env
 

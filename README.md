@@ -1,5 +1,8 @@
 # Multimodal Long-Document Intelligence
 
+**Nhóm 5 người bắt đầu tại [hướng dẫn bàn giao](docs/team/HANDOFF.md)**:
+phân công module, contract v1, cách chạy backend/frontend, PDF mẫu và checklist PR.
+
 Hệ thống truy xuất, định vị và suy luận đa phương thức trên tài liệu dài bằng
 kiến trúc **Hierarchical Multimodal RAG**, ưu tiên hoạt động hoàn toàn offline.
 
@@ -41,8 +44,15 @@ Các chức năng đã có:
 - Lưu và phục hồi chỉ mục sau khi khởi động lại backend.
 - Trả trạng thái `unsupported` khi không tìm thấy bằng chứng phù hợp.
 
-PDF scan vẫn cần tầng OCR và phân tích bố cục đang được phát triển. Bộ sinh câu
-trả lời hiện tại là baseline trích xuất chạy offline.
+PDF scan được xử lý từng trang khi bật provider Tesseract. Phân tích bố cục
+hiện dùng font để nhận diện heading/caption, vùng ảnh embedded và bộ nhận diện
+bảng native của PyMuPDF. Bộ sinh câu trả lời hiện tại là baseline trích xuất
+chạy offline; OCR chưa tái dựng hàng/cột của bảng scan.
+
+Heading được dùng để tạo section/subsection và gán element vào section. Bảng
+và hình được ghép với caption theo loại và khoảng cách trên trang; tham chiếu
+như `Table 1` hoặc `Bảng 1` tạo relation để mở rộng evidence tối đa hai bước.
+Đây là quy tắc heuristic, chưa phải layout/semantic model hoàn chỉnh.
 
 ## Cài đặt và chạy backend
 
@@ -110,11 +120,48 @@ backend khởi động lại.
 python -m pytest -q
 ```
 
+## OCR cho PDF scan và hybrid
+
+Cài dependencies Python bằng `pip install -e ".[api,dev,ocr]"`. Máy chạy cần
+cài Tesseract riêng, cùng file ngôn ngữ `vie.traineddata` và `eng.traineddata`
+trong thư mục `tessdata`. Các file này phải có sẵn trước khi chạy offline.
+
+```powershell
+$env:MLDI_OCR_PROVIDER = "tesseract"
+$env:MLDI_OCR_LANGUAGE = "vie+eng"
+$env:MLDI_TESSERACT_EXECUTABLE = "C:\Program Files\Tesseract-OCR\tesseract.exe"
+$env:MLDI_TESSDATA_DIR = "E:\DACN\data\ocr\tessdata"
+uvicorn app.api.main:app --app-dir backend --reload
+```
+
+Kiểm tra ngôn ngữ trong thư mục local bằng:
+
+```powershell
+& "C:\Program Files\Tesseract-OCR\tesseract.exe" `
+  --tessdata-dir "E:\DACN\data\ocr\tessdata" --list-langs
+```
+
+Máy phát triển đã có `vie` từ repository chính thức `tesseract-ocr/tessdata_fast`
+và `eng` trong thư mục trên. Test integration đã đọc được chữ có dấu và số liệu
+trong ảnh tiếng Việt tạo từ font Arial. Điều này chưa xác nhận chất lượng trên
+bộ báo cáo/paper scan thực tế. Các file model nằm trong `data/`, không đưa lên Git;
+khi demo trên laptop cần chép thư mục `tessdata` sang máy đó.
+
+Router gọi OCR cho trang thiếu text hoặc lớp text chứa nhiều ký tự lỗi. Trang
+có text kèm ảnh embedded được OCR riêng vùng ảnh; văn bản native vẫn được giữ.
+Bảng native được lưu cả dữ liệu hàng/cột và chuỗi text để truy xuất.
+OCR chạy từng trang ở 180 DPI, có timeout 90 giây mỗi trang. Tọa độ OCR được
+quy đổi về PDF points để dùng chung với vùng bằng chứng từ native extraction.
+
+API upload/ingest trả `status: partial` và `warnings` nếu một trang không OCR
+được. Các trang còn lại vẫn có thể truy vấn. Nhận diện layout phức tạp bằng
+model và PaddleOCR/PP-Structure vẫn cần triển khai tiếp.
+
 ## Hướng phát triển tiếp theo
 
-- OCR theo từng trang cho PDF scan và hybrid.
-- Document Layout Analysis cho heading, paragraph, table, figure và caption.
-- Trích xuất và chuẩn hóa bảng biểu.
+- PaddleOCR/PP-Structure và phân tích layout bằng model.
+- Cải thiện router cho font mã hóa sai nhưng không có ký tự lỗi rõ ràng.
+- Tái dựng bảng scan và đánh giá độ chính xác ghép caption trên tài liệu thật.
 - CLIP/visual document retrieval.
 - Multimodal reranker và VLM reasoning.
 - Giao diện React, PDF viewer và click citation để highlight đúng vùng tài liệu.

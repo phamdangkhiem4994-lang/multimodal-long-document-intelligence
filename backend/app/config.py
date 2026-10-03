@@ -18,6 +18,9 @@ class Settings(BaseModel):
     visual_embedding_provider: str = "local"
     vector_store_provider: str = "numpy"
     ocr_provider: str = "noop"
+    ocr_language: str = "vie+eng"
+    tesseract_executable: Path | None = None
+    tessdata_dir: Path | None = None
     layout_provider: str = "heuristic"
     llm_provider: str = "extractive"
     max_retrieval_rounds: int = 2
@@ -42,6 +45,9 @@ class Settings(BaseModel):
             "MLDI_VISUAL_EMBEDDING_PROVIDER": ("visual_embedding_provider", str),
             "MLDI_VECTOR_STORE_PROVIDER": ("vector_store_provider", str),
             "MLDI_OCR_PROVIDER": ("ocr_provider", str),
+            "MLDI_OCR_LANGUAGE": ("ocr_language", str),
+            "MLDI_TESSERACT_EXECUTABLE": ("tesseract_executable", Path),
+            "MLDI_TESSDATA_DIR": ("tessdata_dir", Path),
             "MLDI_LAYOUT_PROVIDER": ("layout_provider", str),
             "MLDI_LLM_PROVIDER": ("llm_provider", str),
         }
