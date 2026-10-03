@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from app.config import Settings
 from app.reasoning.pipeline import ReasoningPipeline
 from app.reasoning.generator import GroundedAnswerGenerator
+from app.reasoning.multimodal_reasoner import create_multimodal_reasoner
 from app.ingestion.pipeline import DocumentIngestionPipeline
 from app.ingestion.ocr import create_ocr
 from app.indexing.indexer import HierarchicalIndexer
@@ -50,6 +51,10 @@ visual_config = startup_profile['visual'] if startup_profile else {
     'provider': settings.visual_embedding_provider,
     'model_path': settings.visual_embedding_model_path,
 }
+vlm_config = startup_profile['vlm'] if startup_profile else {
+    'provider': settings.vlm_provider,
+    'model_path': settings.vlm_model_path,
+}
 configured_embedder = create_text_embedder(
     embedding_config['provider'],
     model_path=embedding_config['model_path'],
@@ -80,6 +85,49 @@ indexer = (
         embedder=configured_embedder,
         visual_embedder=configured_visual_embedder,
     )
+)
+
+
+def _render_evidence_crop(evidence: dict) -> bytes | None:
+    document_id = evidence.get('document_id')
+    document = indexer.documents.get(document_id) if document_id else None
+    source = document.get('source_path') if document else None
+    page_number = int(evidence.get('page') or 0)
+    if source is None or page_number < 1 or not Path(source).is_file():
+        return None
+    try:
+        with pymupdf.open(source) as pdf:
+            if page_number > len(pdf):
+                return None
+            page = pdf[page_number - 1]
+            bbox = evidence.get('bbox')
+            clip = page.rect
+            if bbox:
+                clip = pymupdf.Rect(
+                    float(bbox.get('x0', 0)),
+                    float(bbox.get('y0', 0)),
+                    float(bbox.get('x1', page.rect.x1)),
+                    float(bbox.get('y1', page.rect.y1)),
+                ) & page.rect
+            if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                return None
+            pixels = page.get_pixmap(
+                matrix=pymupdf.Matrix(1.5, 1.5),
+                clip=clip,
+                alpha=False,
+            )
+            return pixels.tobytes('png')
+    except (OSError, pymupdf.FileDataError, ValueError):
+        return None
+
+
+configured_multimodal_reasoner = create_multimodal_reasoner(
+    vlm_config['provider'],
+    model_path=vlm_config['model_path'],
+    device=settings.vlm_device,
+    image_loader=_render_evidence_crop,
+    max_images=settings.vlm_max_images,
+    max_new_tokens=settings.vlm_max_new_tokens,
 )
 upload_dir = Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
@@ -126,8 +174,10 @@ def runtime_status():
             'text_embedding_provider': settings.text_embedding_provider,
             'reranker_provider': settings.reranker_provider,
             'visual_embedding_provider': settings.visual_embedding_provider,
+            'vlm_provider': settings.vlm_provider,
             'ocr_provider': settings.ocr_provider, 'ocr_language': settings.ocr_language,
-            'layout_provider': 'heuristic', 'reasoner': 'extractive',
+            'layout_provider': 'heuristic',
+            'reasoner': getattr(configured_multimodal_reasoner, 'provider', 'none'),
             'indexed_documents': len(indexer.documents),
             'persistence_enabled': index_file is not None}
 
@@ -158,12 +208,18 @@ def model_runtime_status():
             else getattr(configured_visual_embedder, 'provider', configured_visual_embedder.__class__.__name__)
         ),
         'visual_embedding_identifier': getattr(configured_visual_embedder, 'identifier', None),
+        'vlm_provider': (
+            'none'
+            if not getattr(configured_multimodal_reasoner, 'enabled', False)
+            else getattr(configured_multimodal_reasoner, 'provider', configured_multimodal_reasoner.__class__.__name__)
+        ),
+        'vlm_model': getattr(configured_multimodal_reasoner, 'model_name', None),
     })
     return payload
 
 
 def _activate_model_profile(profile_id: str) -> dict:
-    global configured_embedder, configured_reranker, configured_visual_embedder, indexer, active_runtime_profile
+    global configured_embedder, configured_reranker, configured_visual_embedder, configured_multimodal_reasoner, indexer, active_runtime_profile
     try:
         profile = model_manager.resolve(profile_id)
     except ModelNotInstalledError as exc:
@@ -181,6 +237,7 @@ def _activate_model_profile(profile_id: str) -> dict:
     embedding_config = profile['embedding']
     reranker_config = profile['reranker']
     visual_config = profile['visual']
+    vlm_config = profile['vlm']
     new_embedder = create_text_embedder(
         embedding_config['provider'],
         model_path=embedding_config['model_path'],
@@ -196,6 +253,14 @@ def _activate_model_profile(profile_id: str) -> dict:
         visual_config['provider'],
         model_path=visual_config['model_path'],
         device=settings.visual_embedding_device,
+    )
+    new_multimodal_reasoner = create_multimodal_reasoner(
+        vlm_config['provider'],
+        model_path=vlm_config['model_path'],
+        device=settings.vlm_device,
+        image_loader=_render_evidence_crop,
+        max_images=settings.vlm_max_images,
+        max_new_tokens=settings.vlm_max_new_tokens,
     )
 
     previous_identifier = getattr(indexer.embedder, 'identifier', None)
@@ -224,6 +289,7 @@ def _activate_model_profile(profile_id: str) -> dict:
     configured_embedder = new_embedder
     configured_reranker = new_reranker
     configured_visual_embedder = new_visual_embedder
+    configured_multimodal_reasoner = new_multimodal_reasoner
     model_manager.activate(profile_id)
     active_runtime_profile = profile_id
     return {
@@ -231,6 +297,7 @@ def _activate_model_profile(profile_id: str) -> dict:
         'embedding_provider': embedding_config['provider'],
         'reranker_provider': reranker_config['provider'],
         'visual_embedding_provider': visual_config['provider'],
+        'vlm_provider': vlm_config['provider'],
         'reindexed_documents': reindexed_documents,
         'profile': model_manager.profile(profile_id),
     }
@@ -514,7 +581,10 @@ def query(payload: QueryRequest) -> dict:
     elif application_state.archived():
         raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
     with processing_lock:
-        result = QueryPipeline(HybridRetrievalService(indexer, reranker=configured_reranker)).run(
+        result = QueryPipeline(
+            HybridRetrievalService(indexer, reranker=configured_reranker),
+            multimodal_reasoner=configured_multimodal_reasoner,
+        ).run(
             payload.question, document_id=payload.document_id,
             top_k=payload.top_k, claims=payload.claims,
         )

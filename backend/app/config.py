@@ -25,6 +25,11 @@ class Settings(BaseModel):
     visual_embedding_provider: str = "none"
     visual_embedding_model_path: Path | None = None
     visual_embedding_device: str = "cpu"
+    vlm_provider: str = "none"
+    vlm_model_path: Path | None = None
+    vlm_device: str = "cpu"
+    vlm_max_new_tokens: int = 256
+    vlm_max_images: int = 2
     vector_store_provider: str = "numpy"
     ocr_provider: str = "noop"
     ocr_language: str = "vie+eng"
@@ -61,6 +66,11 @@ class Settings(BaseModel):
             "MLDI_VISUAL_EMBEDDING_PROVIDER": ("visual_embedding_provider", str),
             "MLDI_VISUAL_EMBEDDING_MODEL": ("visual_embedding_model_path", Path),
             "MLDI_VISUAL_EMBEDDING_DEVICE": ("visual_embedding_device", str),
+            "MLDI_VLM_PROVIDER": ("vlm_provider", str),
+            "MLDI_VLM_MODEL": ("vlm_model_path", Path),
+            "MLDI_VLM_DEVICE": ("vlm_device", str),
+            "MLDI_VLM_MAX_NEW_TOKENS": ("vlm_max_new_tokens", int),
+            "MLDI_VLM_MAX_IMAGES": ("vlm_max_images", int),
             "MLDI_VECTOR_STORE_PROVIDER": ("vector_store_provider", str),
             "MLDI_OCR_PROVIDER": ("ocr_provider", str),
             "MLDI_OCR_LANGUAGE": ("ocr_language", str),

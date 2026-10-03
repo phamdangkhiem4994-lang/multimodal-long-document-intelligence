@@ -37,9 +37,10 @@ Backend hiện đã hỗ trợ một luồng xử lý cơ bản chạy xuyên su
 Tải PDF lên
 → Kiểm tra tài liệu
 → Trích xuất các khối văn bản và tọa độ
-→ Lập chỉ mục BM25 + dense vector
-→ Hybrid retrieval + reranking
+→ Lập chỉ mục BM25 + dense text + visual vector
+→ Hybrid multimodal retrieval + visual-aware reranking
 → Evidence Graph
+→ VLM local khi có bằng chứng hình/bảng/biểu đồ
 → Trả lời kèm tài liệu, trang và bounding box
 ```
 
@@ -48,15 +49,23 @@ Các chức năng đã có:
 - Nhận PDF có lớp văn bản bằng FastAPI.
 - Trích xuất text block và tọa độ bằng PyMuPDF.
 - Truy xuất BM25 và dense retrieval.
-- Hợp nhất kết quả, reranking và mở rộng bằng chứng.
+- Render trang/crop figure, chart, table và formula để lập visual index bằng
+  CLIP hoặc SigLIP khi profile cho phép.
+- Hợp nhất lexical + dense text + visual retrieval, sau đó rerank có giữ tín
+  hiệu visual cho câu hỏi về hình, bảng và biểu đồ.
 - Trả lời theo bằng chứng kèm `document_id`, số trang và `bbox`.
+- Adapter VLM local đọc trực tiếp crop evidence từ PDF nguồn, kết hợp cùng text
+  context và giữ nguyên provenance của bằng chứng trong câu trả lời.
+- Nếu VLM chưa cài, bị lỗi hoặc query chỉ cần text, hệ thống tự dùng lại bộ sinh
+  câu trả lời extractive offline.
 - Lưu và phục hồi chỉ mục sau khi khởi động lại backend.
 - Trả trạng thái `unsupported` khi không tìm thấy bằng chứng phù hợp.
 
 PDF scan được xử lý từng trang khi bật provider Tesseract. Phân tích bố cục
 hiện dùng font để nhận diện heading/caption, vùng ảnh embedded và bộ nhận diện
-bảng native của PyMuPDF. Bộ sinh câu trả lời hiện tại là baseline trích xuất
-chạy offline; OCR chưa tái dựng hàng/cột của bảng scan.
+bảng native của PyMuPDF. Profile nhẹ vẫn dùng baseline trích xuất; profile có
+VLM sẽ lazy-load model local khi thật sự gặp evidence thị giác. OCR chưa tái
+dựng hàng/cột của bảng scan.
 
 Heading được dùng để tạo section/subsection và gán element vào section. Bảng
 và hình được ghép với caption theo loại và khoảng cách trên trang; tham chiếu
@@ -119,6 +128,29 @@ nhẹ để tránh thiếu VRAM.
 Adapter luôn đặt `local_files_only=True`. Nếu thiếu model local, backend sẽ báo
 lỗi ngay khi khởi động thay vì tải dữ liệu mạng trong lúc demo.
 
+## Model Manager và VLM local
+
+App có Model Manager theo kiểu chọn profile phần cứng. Model được tải về theo
+yêu cầu và sau đó inference hoàn toàn từ thư mục local; model binary/cache không
+được đưa lên Git.
+
+- **Lite**: hashing embedding + heuristic reranker, tắt visual model và VLM.
+  Đây là profile được khuyên dùng mặc định cho laptop 8 GB RAM / RTX 3050 4 GB.
+- **Balanced**: Multilingual E5 Small + mMARCO reranker + CLIP ViT-B/32 +
+  SmolVLM2 2.2B Instruct.
+- **Quality**: Multilingual E5 Base + mMARCO reranker + SigLIP Base 224 +
+  Qwen2.5-VL 3B Instruct, phù hợp hơn với desktop RTX 3060 12 GB.
+
+Để chạy các model ML/VLM cần cài thêm dependencies:
+
+```powershell
+pip install -e ".[api,dev,ml]"
+```
+
+Việc bấm tải model trong Model Manager cần mạng ở lần tải đầu. Khi đã có đầy đủ
+thư mục model local, quá trình index/query/VLM không tự truy cập mạng. Hiện repo
+chỉ chứa adapter và cấu hình profile; chưa kèm trọng số CLIP/SigLIP/VLM.
+
 Chỉ mục lexical, vector embedding và metadata bằng chứng được lưu tại
 `$MLDI_DATA_DIR/indexes/hierarchical-index.json`, sau đó tự động phục hồi khi
 backend khởi động lại.
@@ -171,8 +203,10 @@ model và PaddleOCR/PP-Structure vẫn cần triển khai tiếp.
 - PaddleOCR/PP-Structure và phân tích layout bằng model.
 - Cải thiện router cho font mã hóa sai nhưng không có ký tự lỗi rõ ràng.
 - Tái dựng bảng scan và đánh giá độ chính xác ghép caption trên tài liệu thật.
-- CLIP/visual document retrieval.
-- Multimodal reranker và VLM reasoning.
+- Benchmark visual retrieval + VLM reasoning trên bộ tài liệu thật và làm
+  ablation giữa text-only, visual retrieval và VLM.
+- Nghiên cứu quantization/offload cho VLM để profile có vision chạy thực tế tốt
+  hơn trên laptop 8 GB RAM / RTX 3050 4 GB.
 - Giao diện React, PDF viewer và click citation để highlight đúng vùng tài liệu.
 - Benchmark, ablation study và đo RAM, VRAM, latency trên hai máy mục tiêu.
 

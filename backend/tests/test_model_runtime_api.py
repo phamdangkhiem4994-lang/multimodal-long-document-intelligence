@@ -27,6 +27,7 @@ def test_model_runtime_endpoint_reports_recommendation(tmp_path, monkeypatch):
     assert payload["recommended_profile"] == "lite"
     assert payload["hardware"]["ram_gb"] == 8
     assert any(profile["id"] == "balanced" for profile in payload["profiles"])
+    assert "vlm_provider" in payload
 
 
 def test_activate_lite_profile_switches_runtime_without_download(tmp_path, monkeypatch):
@@ -42,6 +43,7 @@ def test_activate_lite_profile_switches_runtime_without_download(tmp_path, monke
     assert payload["embedding_provider"] == "hashing"
     assert payload["reranker_provider"] == "heuristic"
     assert payload["visual_embedding_provider"] == "none"
+    assert payload["vlm_provider"] == "none"
 
 
 def test_activate_missing_profile_returns_download_requirement(tmp_path, monkeypatch):
@@ -55,6 +57,7 @@ def test_activate_missing_profile_returns_download_requirement(tmp_path, monkeyp
     assert detail["code"] == "models_not_installed"
     assert "multilingual-e5-small" in detail["missing_model_ids"]
     assert "clip-vit-base-patch32" in detail["missing_model_ids"]
+    assert "smolvlm2-2.2b-instruct" in detail["missing_model_ids"]
 
 
 def test_profile_download_job_installs_models(tmp_path, monkeypatch):

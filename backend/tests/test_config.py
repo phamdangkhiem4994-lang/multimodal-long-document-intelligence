@@ -44,3 +44,19 @@ def test_default_settings_auto_detect_local_models():
     assert settings.text_embedding_model_path.as_posix() == "models/text-embedding"
     assert settings.reranker_provider == "auto"
     assert settings.reranker_model_path.as_posix() == "models/reranker"
+
+
+def test_settings_read_local_vlm_configuration(monkeypatch, tmp_path):
+    monkeypatch.setenv("MLDI_VLM_PROVIDER", "transformers")
+    monkeypatch.setenv("MLDI_VLM_MODEL", str(tmp_path))
+    monkeypatch.setenv("MLDI_VLM_DEVICE", "cuda")
+    monkeypatch.setenv("MLDI_VLM_MAX_NEW_TOKENS", "192")
+    monkeypatch.setenv("MLDI_VLM_MAX_IMAGES", "2")
+
+    settings = Settings.from_env()
+
+    assert settings.vlm_provider == "transformers"
+    assert settings.vlm_model_path == tmp_path
+    assert settings.vlm_device == "cuda"
+    assert settings.vlm_max_new_tokens == 192
+    assert settings.vlm_max_images == 2

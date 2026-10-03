@@ -18,8 +18,10 @@ export interface ModelRuntime {
   hardware: {ram_gb: number; cpu_threads: number; gpu_name?: string | null; vram_gb?: number | null};
   recommended_profile: string; active_profile?: string | null; profiles: ModelProfile[];
   embedding_provider: string; reranker_provider: string; visual_embedding_provider: string;
+  vlm_provider: string; vlm_model?: string | null;
 }
 export interface ModelJob { job_id: string; profile_id: string; stage: string; error?: string }
 export interface ModelActivation {
-  active_profile: string; embedding_provider: string; reranker_provider: string; reindexed_documents: number;
+  active_profile: string; embedding_provider: string; reranker_provider: string;
+  visual_embedding_provider: string; vlm_provider: string; reindexed_documents: number;
 }

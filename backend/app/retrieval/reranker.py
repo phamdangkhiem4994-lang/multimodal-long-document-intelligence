@@ -83,6 +83,32 @@ class CandidateReranker:
             )
         )
 
+    @staticmethod
+    def _is_visual_query(query: str) -> bool:
+        lowered = query.lower()
+        return any(
+            phrase in lowered
+            for phrase in (
+                "hình",
+                "ảnh",
+                "biểu đồ",
+                "đồ thị",
+                "sơ đồ",
+                "bảng",
+                "figure",
+                "chart",
+                "plot",
+                "table",
+                "visual",
+            )
+        )
+
+    @staticmethod
+    def _visual_type(candidate: dict) -> float:
+        return 1.0 if str(candidate.get("type", "")).lower() in {
+            "chart", "figure", "image", "table", "formula", "diagram", "plot"
+        } else 0.0
+
     @classmethod
     def _requested_granularity(cls, query: str) -> str | None:
         lowered = query.lower()
@@ -110,6 +136,7 @@ class CandidateReranker:
     def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
         query_tokens = self._tokens(query)
         structural_query = self._is_structural_query(query)
+        visual_query = self._is_visual_query(query)
         requested_granularity = self._requested_granularity(query)
         ranked = []
         for candidate in candidates:
@@ -121,7 +148,9 @@ class CandidateReranker:
             content_exact_match = self._content_exact_match(query, candidate)
             granularity_match = self._granularity_match(query, candidate)
             item_level = 1.0 if candidate.get("level") == "item" else 0.0
+            visual_type = self._visual_type(candidate)
             components = dict(candidate.get("component_scores", {}))
+            visual_score = float(components.get("visual", 0.0))
             components.update(
                 {
                     "exact_match": exact,
@@ -131,6 +160,7 @@ class CandidateReranker:
                     "content_exact_match": content_exact_match,
                     "granularity_match": granularity_match,
                     "item_level": item_level,
+                    "visual_type": visual_type,
                 }
             )
             fusion = float(components.get("fusion", 0.0))
@@ -151,6 +181,14 @@ class CandidateReranker:
                     + 0.10 * exact
                     + 0.04 * number_match
                     + 0.01 * item_level
+                )
+            elif visual_query:
+                score = (
+                    0.45 * fusion
+                    + 0.25 * visual_score
+                    + 0.15 * content_exact_match
+                    + 0.10 * exact
+                    + 0.05 * visual_type
                 )
             else:
                 score = (
@@ -243,6 +281,9 @@ class CrossEncoderReranker:
             components["content_exact_match"] = content_exact_match
             components["granularity_match"] = granularity_match
             components["item_level"] = item_level
+            visual_type = self.fallback._visual_type(candidate)
+            visual_score = float(components.get("visual", 0.0))
+            components["visual_type"] = visual_type
             if structural_query:
                 context_weight = 0.24 if granularity_match or self.fallback._requested_granularity(query) else 0.30
                 score = (
@@ -253,6 +294,14 @@ class CrossEncoderReranker:
                     + 0.04 * number_match
                     + 0.01 * item_level
                     + 0.06 * granularity_match
+                )
+            elif self.fallback._is_visual_query(query):
+                score = (
+                    0.30 * float(model_score)
+                    + 0.25 * float(components.get("fusion", 0.0))
+                    + 0.30 * visual_score
+                    + 0.10 * content_exact_match
+                    + 0.05 * visual_type
                 )
             else:
                 score = (

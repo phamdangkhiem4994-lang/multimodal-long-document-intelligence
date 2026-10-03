@@ -185,6 +185,7 @@ export default function App() {
           <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
           <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
           <p className="subtle">Visual: <strong>{modelRuntime.visual_embedding_provider}</strong></p>
+          <p className="subtle">VLM: <strong>{modelRuntime.vlm_provider}</strong>{modelRuntime.vlm_model && modelRuntime.vlm_provider !== 'none' ? ` · ${modelRuntime.vlm_model}` : ''}</p>
           {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
             <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
             <p>{profile.description}</p>

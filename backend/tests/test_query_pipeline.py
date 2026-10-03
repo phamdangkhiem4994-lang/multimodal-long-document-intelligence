@@ -6,6 +6,7 @@ from app.indexing.indexer import HierarchicalIndexer
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import CandidateReranker
+from app.retrieval.service import RetrievalResult
 
 
 class KeywordEmbedder:
@@ -138,6 +139,40 @@ def test_query_api_uses_configured_reranker(monkeypatch):
 
     assert response.status_code == 200
     assert tracking.called is True
+
+
+def test_query_api_uses_configured_multimodal_reasoner(monkeypatch):
+    class TrackingMultimodalReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            return {
+                "answer": "VLM read the revenue table.",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "tracking-vlm"},
+            }
+
+    reset_index(embedder=KeywordEmbedder())
+    tracking = TrackingMultimodalReasoner()
+    monkeypatch.setattr(api_main, "configured_multimodal_reasoner", tracking, raising=False)
+    client = TestClient(app)
+    assert client.post("/index", json=sample_document()).status_code == 200
+
+    response = client.post(
+        "/query",
+        json={"question": "revenue 2025", "document_id": "annual-report", "top_k": 2},
+    )
+
+    assert response.status_code == 200
+    assert tracking.called is True
+    assert response.json()["metadata"]["generator"] == "tracking-vlm"
 
 
 def test_hierarchical_retrieval_prefers_numbered_item_under_matching_label():
@@ -295,3 +330,102 @@ def test_pdf_upload_is_ingested_and_indexed(sample_native_pdf, tmp_path, monkeyp
     )
     assert response.status_code == 200
     assert response.json()["grounding_status"] == "grounded"
+
+
+class StaticRetriever:
+    def __init__(self, evidence):
+        self._evidence = evidence
+
+    def search(self, query, top_k=5, document_id=None):
+        return RetrievalResult(
+            query=query,
+            evidence=list(self._evidence),
+            metadata={"visual_intent": True},
+        )
+
+    def expand(self, evidence):
+        return list(evidence)
+
+
+def _visual_evidence():
+    return {
+        "evidence_id": "chart-1",
+        "document_id": "annual-report",
+        "page": 11,
+        "type": "chart",
+        "content": "",
+        "caption": "Biểu đồ doanh thu 2024-2025",
+        "bbox": {"x0": 10, "y0": 20, "x1": 500, "y1": 300},
+        "score": 0.9,
+        "provenance": ["visual"],
+    }
+
+
+def test_query_pipeline_uses_multimodal_reasoner_for_visual_evidence():
+    class FakeMultimodalReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, question, evidence):
+            self.calls.append((question, evidence))
+            return {
+                "answer": "Doanh thu tăng từ 100 lên 130.",
+                "grounding_status": "grounded",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    reasoner = FakeMultimodalReasoner()
+    pipeline = QueryPipeline(StaticRetriever([_visual_evidence()]), multimodal_reasoner=reasoner)
+
+    result = pipeline.run("Biểu đồ cho thấy doanh thu thay đổi thế nào?")
+
+    assert result["answer"] == "Doanh thu tăng từ 100 lên 130."
+    assert result["metadata"]["generator"] == "fake-vlm"
+    assert result["evidence"][0]["evidence_id"] == "chart-1"
+    assert reasoner.calls[0][0].startswith("Biểu đồ")
+
+
+def test_query_pipeline_skips_multimodal_reasoner_for_text_only_evidence():
+    class ExplodingReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            raise AssertionError("VLM must not run for text-only evidence")
+
+    evidence = {
+        "evidence_id": "text-1",
+        "document_id": "annual-report",
+        "page": 11,
+        "type": "text",
+        "content": "Revenue increased because export demand recovered.",
+        "score": 0.9,
+        "provenance": ["lexical"],
+    }
+    pipeline = QueryPipeline(StaticRetriever([evidence]), multimodal_reasoner=ExplodingReasoner())
+
+    result = pipeline.run("Why did revenue increase?")
+
+    assert "export demand recovered" in result["answer"]
+    assert result["metadata"]["generator"] == "offline-template"
+
+
+def test_query_pipeline_falls_back_when_multimodal_reasoner_fails():
+    class FailingReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            raise RuntimeError("local VLM unavailable")
+
+    evidence = _visual_evidence()
+    evidence["caption"] = "Biểu đồ cho thấy doanh thu tăng 30%."
+    pipeline = QueryPipeline(StaticRetriever([evidence]), multimodal_reasoner=FailingReasoner())
+
+    result = pipeline.run("Biểu đồ cho thấy điều gì?")
+
+    assert "doanh thu tăng 30%" in result["answer"]
+    assert result["metadata"]["generator"] == "offline-template"
+    assert result["metadata"]["multimodal_fallback"] == "local VLM unavailable"

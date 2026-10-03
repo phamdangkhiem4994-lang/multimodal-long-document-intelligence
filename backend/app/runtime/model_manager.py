@@ -112,6 +112,36 @@ class ModelManager:
             "directory": "visual-siglip-base",
             "size_hint_mb": 850,
         },
+        {
+            "id": "vlm-disabled",
+            "kind": "multimodal_reasoner",
+            "label": "VLM Off",
+            "description": "Không nạp VLM để giữ mức dùng RAM/VRAM thấp nhất.",
+            "provider": "none",
+            "repo_id": None,
+            "directory": None,
+            "size_hint_mb": 0,
+        },
+        {
+            "id": "smolvlm2-2.2b-instruct",
+            "kind": "multimodal_reasoner",
+            "label": "SmolVLM2 2.2B Instruct",
+            "description": "VLM gọn cho hỏi đáp hình, bảng và biểu đồ với tài nguyên vừa phải.",
+            "provider": "transformers",
+            "repo_id": "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+            "directory": "vlm-smolvlm2-2.2b",
+            "size_hint_mb": 4500,
+        },
+        {
+            "id": "qwen2.5-vl-3b-instruct",
+            "kind": "multimodal_reasoner",
+            "label": "Qwen2.5-VL 3B Instruct",
+            "description": "VLM mạnh hơn cho suy luận chart, bảng và nội dung đa phương thức.",
+            "provider": "transformers",
+            "repo_id": "Qwen/Qwen2.5-VL-3B-Instruct",
+            "directory": "vlm-qwen2.5-vl-3b",
+            "size_hint_mb": 6500,
+        },
     )
 
     PROFILES = (
@@ -122,6 +152,7 @@ class ModelManager:
             "embedding": "hashing-lite",
             "reranker": "heuristic-reranker",
             "visual": "visual-disabled",
+            "vlm": "vlm-disabled",
         },
         {
             "id": "balanced",
@@ -130,6 +161,7 @@ class ModelManager:
             "embedding": "multilingual-e5-small",
             "reranker": "mmarco-minilm-reranker",
             "visual": "clip-vit-base-patch32",
+            "vlm": "smolvlm2-2.2b-instruct",
         },
         {
             "id": "quality",
@@ -138,6 +170,7 @@ class ModelManager:
             "embedding": "multilingual-e5-base",
             "reranker": "mmarco-minilm-reranker",
             "visual": "siglip-base-patch16-224",
+            "vlm": "qwen2.5-vl-3b-instruct",
         },
     )
 
@@ -251,9 +284,10 @@ class ModelManager:
         embedding = self._model_definition(profile["embedding"])
         reranker = self._model_definition(profile["reranker"])
         visual = self._model_definition(profile["visual"])
+        vlm = self._model_definition(profile["vlm"])
         missing = [
             model["id"]
-            for model in (embedding, reranker, visual)
+            for model in (embedding, reranker, visual, vlm)
             if not self._is_installed(model)
         ]
         return {
@@ -262,7 +296,7 @@ class ModelManager:
             "missing_model_ids": missing,
             "download_size_mb": sum(
                 int(model.get("size_hint_mb", 0))
-                for model in (embedding, reranker, visual)
+                for model in (embedding, reranker, visual, vlm)
                 if model["id"] in missing
             ),
         }
@@ -316,6 +350,7 @@ class ModelManager:
             "embedding": self._runtime_model(profile["embedding"]),
             "reranker": self._runtime_model(profile["reranker"]),
             "visual": self._runtime_model(profile["visual"]),
+            "vlm": self._runtime_model(profile["vlm"]),
         }
 
     def activate(self, profile_id: str) -> dict:
@@ -326,7 +361,12 @@ class ModelManager:
     def download_profile(self, profile_id: str) -> dict:
         profile = self._profile_definition(profile_id)
         downloaded = []
-        for model_id in (profile["embedding"], profile["reranker"], profile["visual"]):
+        for model_id in (
+            profile["embedding"],
+            profile["reranker"],
+            profile["visual"],
+            profile["vlm"],
+        ):
             model = self._model_definition(model_id)
             if self._is_installed(model):
                 continue

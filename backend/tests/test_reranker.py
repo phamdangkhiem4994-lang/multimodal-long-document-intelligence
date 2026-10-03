@@ -345,3 +345,50 @@ def test_heuristic_fallback_prefers_matching_item_for_locator_query():
 
     assert ranked[0]["evidence_id"] == "item-14"
     assert ranked[0]["component_scores"]["granularity_match"] == 1.0
+
+
+def test_cross_encoder_keeps_visual_similarity_signal_for_visual_queries(tmp_path):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            # Text semantics alone slightly prefer the prose candidate.
+            return np.asarray([-0.2, 0.4])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    visual = {
+        **_candidate("chart", "", 0.82),
+        "type": "chart",
+        "caption": "Biểu đồ doanh thu theo năm",
+        "component_scores": {"fusion": 0.82, "visual": 1.0},
+    }
+    prose = {
+        **_candidate("text", "Biểu đồ doanh thu theo năm được trình bày ở phần kết quả.", 0.72),
+        "type": "text",
+        "component_scores": {"fusion": 0.72, "visual": 0.0},
+    }
+
+    ranked = reranker.rerank("Biểu đồ doanh thu thay đổi thế nào?", [visual, prose], top_k=2)
+
+    assert ranked[0]["evidence_id"] == "chart"
+    assert ranked[0]["component_scores"]["visual"] == 1.0
+
+
+def test_heuristic_reranker_uses_visual_score_for_visual_queries():
+    reranker = CandidateReranker()
+    visual = {
+        **_candidate("figure", "", 0.80),
+        "type": "figure",
+        "caption": "Revenue chart",
+        "component_scores": {"fusion": 0.80, "visual": 1.0},
+    }
+    prose = {
+        **_candidate("text", "The revenue chart appears in the annual report.", 0.78),
+        "type": "text",
+        "component_scores": {"fusion": 0.78, "visual": 0.0},
+    }
+
+    ranked = reranker.rerank("show the revenue chart", [visual, prose], top_k=2)
+
+    assert ranked[0]["evidence_id"] == "figure"
