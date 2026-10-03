@@ -53,15 +53,18 @@ Các chức năng đã có:
   CLIP hoặc SigLIP khi profile cho phép.
 - Hợp nhất lexical + dense text + visual retrieval, sau đó rerank có giữ tín
   hiệu visual cho câu hỏi về hình, bảng và biểu đồ.
+- Câu hỏi ghi rõ `trang N`/`page N` được neo trực tiếp vào evidence của đúng
+  trang trước khi reasoning, tránh kéo nhầm slide có nội dung gần giống.
 - Trả lời theo bằng chứng kèm `document_id`, số trang và `bbox`.
 - Adapter VLM local đọc trực tiếp crop evidence từ PDF nguồn, kết hợp cùng text
   context và giữ nguyên provenance của bằng chứng trong câu trả lời.
-- Nếu VLM chưa cài, bị lỗi hoặc query chỉ cần text, hệ thống tự dùng lại bộ sinh
-  câu trả lời extractive offline.
+- Với câu hỏi không mang visual intent, nếu OCR/text evidence đã bao phủ tốt câu
+  hỏi thì hệ thống ưu tiên đường extractive nhanh; VLM chỉ được gọi khi text chưa
+  đủ hoặc người dùng hỏi trực tiếp về hình/bảng/biểu đồ.
 - Lưu và phục hồi chỉ mục sau khi khởi động lại backend.
 - Trả trạng thái `unsupported` khi không tìm thấy bằng chứng phù hợp.
 
-PDF scan được xử lý từng trang khi bật provider Tesseract. Phân tích bố cục
+PDF scan/hybrid được OCR tự động khi máy có Tesseract. Phân tích bố cục
 hiện dùng font để nhận diện heading/caption, vùng ảnh embedded và bộ nhận diện
 bảng native của PyMuPDF. Profile nhẹ vẫn dùng baseline trích xuất; profile có
 VLM sẽ lazy-load model local khi thật sự gặp evidence thị giác. OCR chưa tái
@@ -139,7 +142,8 @@ yêu cầu và sau đó inference hoàn toàn từ thư mục local; model binar
 - **Lite Vision**: hashing embedding + heuristic reranker, không giữ visual
   embedding model trong RAM nhưng vẫn dùng SmolVLM2 500M khi evidence có hình,
   bảng hoặc biểu đồ. Đây là profile được khuyên dùng cho laptop 8 GB RAM /
-  RTX 3050 4 GB.
+  RTX 3050 4 GB. Với slide nhiều chữ, OCR được ưu tiên trước vì ổn định và nhanh
+  hơn việc bắt VLM 500M tự đọc toàn bộ chữ nhỏ trong ảnh.
 - **Balanced**: Multilingual E5 Small + mMARCO reranker + CLIP ViT-B/32 +
   SmolVLM2 2.2B Instruct.
 - **Quality**: Multilingual E5 Base + mMARCO reranker + SigLIP Base 224 +
@@ -175,6 +179,12 @@ python -m pytest -q
 Cài dependencies Python bằng `pip install -e ".[api,dev,ocr]"`. Máy chạy cần
 cài Tesseract riêng, cùng file ngôn ngữ `vie.traineddata` và `eng.traineddata`
 trong thư mục `tessdata`. Các file này phải có sẵn trước khi chạy offline.
+
+Provider mặc định là `auto`. Backend sẽ tìm `tesseract` trong `PATH`, sau đó thử
+vị trí cài đặt Windows phổ biến `C:\Program Files\Tesseract-OCR\tesseract.exe`.
+Nếu repository có đủ ngôn ngữ trong `data/ocr/tessdata`, thư mục này được dùng
+tự động. Nếu không tìm thấy Tesseract thì OCR được bỏ qua và tài liệu vẫn được
+ingest ở trạng thái `partial` thay vì làm backend lỗi khởi động.
 
 ```powershell
 $env:MLDI_OCR_PROVIDER = "tesseract"

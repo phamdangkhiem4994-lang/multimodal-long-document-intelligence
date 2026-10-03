@@ -28,10 +28,10 @@ class Settings(BaseModel):
     vlm_provider: str = "none"
     vlm_model_path: Path | None = None
     vlm_device: str = "auto"
-    vlm_max_new_tokens: int = 256
+    vlm_max_new_tokens: int = 64
     vlm_max_images: int = 2
     vector_store_provider: str = "numpy"
-    ocr_provider: str = "noop"
+    ocr_provider: str = "auto"
     ocr_language: str = "vie+eng"
     tesseract_executable: Path | None = None
     tessdata_dir: Path | None = None

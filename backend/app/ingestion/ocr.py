@@ -1,6 +1,8 @@
 """Offline, page-at-a-time OCR providers."""
 import csv
 import io
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -64,9 +66,52 @@ class TesseractOCR:
         return elements
 
 
+def _known_tesseract_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+        root = os.getenv(variable)
+        if root:
+            candidates.append(Path(root) / "Tesseract-OCR" / "tesseract.exe")
+    default_windows = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    if default_windows not in candidates:
+        candidates.append(default_windows)
+    return candidates
+
+
+def _resolve_tesseract(executable=None) -> Path | None:
+    if executable:
+        explicit = Path(executable)
+        if explicit.is_file():
+            return explicit
+    discovered = shutil.which("tesseract")
+    if discovered:
+        return Path(discovered)
+    return next((path for path in _known_tesseract_candidates() if path.is_file()), None)
+
+
+def _local_tessdata(language: str) -> Path | None:
+    candidate = Path(__file__).resolve().parents[3] / "data" / "ocr" / "tessdata"
+    required = [candidate / f"{code}.traineddata" for code in language.split("+")]
+    return candidate if required and all(path.is_file() for path in required) else None
+
+
 def create_ocr(provider, language="vie+eng", executable=None, tessdata_dir=None):
-    if provider == "tesseract":
-        return TesseractOCR(language, executable, tessdata_dir=tessdata_dir)
-    if provider in {"noop", "none"}:
+    normalized = (provider or "none").strip().lower()
+    if normalized == "auto":
+        resolved = _resolve_tesseract(executable)
+        if resolved is None:
+            return None
+        return TesseractOCR(
+            language,
+            resolved,
+            tessdata_dir=Path(tessdata_dir) if tessdata_dir else _local_tessdata(language),
+        )
+    if normalized == "tesseract":
+        return TesseractOCR(
+            language,
+            _resolve_tesseract(executable) or executable,
+            tessdata_dir=Path(tessdata_dir) if tessdata_dir else _local_tessdata(language),
+        )
+    if normalized in {"noop", "none"}:
         return None
     raise ValueError(f"Unsupported OCR provider: {provider}")

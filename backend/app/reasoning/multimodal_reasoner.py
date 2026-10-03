@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 
 VISUAL_EVIDENCE_TYPES = {
+    "page_image",
     "chart",
     "figure",
     "image",
@@ -98,6 +99,11 @@ class TransformersVLMBackend:
             local_files_only=True,
             torch_dtype="auto",
         )
+        tokenizer = getattr(processor, "tokenizer", None)
+        generation_config = getattr(model, "generation_config", None)
+        if tokenizer is not None and generation_config is not None:
+            generation_config.pad_token_id = tokenizer.pad_token_id
+            generation_config.eos_token_id = tokenizer.eos_token_id
         if self.device and self.device != "cpu":
             try:
                 model = model.to(self.device)
@@ -140,22 +146,21 @@ class TransformersVLMBackend:
         processor, model = self._load()
         decoded_images = self._decode_images(images)
         instruction = (
-            "Bạn là bộ suy luận đa phương thức cho tài liệu dài. Chỉ trả lời dựa trên "
-            "các crop ảnh và bằng chứng văn bản được cung cấp. Nếu dữ liệu không đủ, hãy "
-            "nói rõ là chưa đủ bằng chứng. Không tự bịa số liệu.\n\n"
-            f"CÂU HỎI:\n{question}\n\nBẰNG CHỨNG:\n{context}"
+            "Hãy đọc ảnh tài liệu và bằng chứng văn bản bên dưới để trả lời câu hỏi. "
+            "Chỉ dùng thông tin được cung cấp, không tự bịa. Nếu thiếu dữ liệu, trả lời "
+            "'Chưa đủ bằng chứng'. Không chép lại hướng dẫn, mã bằng chứng hay toàn bộ nội dung tài liệu.\n\n"
+            f"BẰNG CHỨNG:\n{context}\n\n"
+            f"CÂU HỎI: {question}\n"
+            "Chỉ trả lời trực tiếp bằng một câu ngắn.\nTRẢ LỜI:"
         )
-        content = [{"type": "image"} for _ in decoded_images]
+        content = [{"type": "image", "image": image} for image in decoded_images]
         content.append({"type": "text", "text": instruction})
         messages = [{"role": "user", "content": content}]
-        prompt = processor.apply_chat_template(
+        inputs = processor.apply_chat_template(
             messages,
             add_generation_prompt=True,
-            tokenize=False,
-        )
-        inputs = processor(
-            text=[prompt],
-            images=decoded_images,
+            tokenize=True,
+            return_dict=True,
             return_tensors="pt",
         )
         inputs = self.move_inputs(
@@ -165,8 +170,17 @@ class TransformersVLMBackend:
         )
 
         input_length = int(inputs["input_ids"].shape[-1])
+        generation_kwargs = {
+            "do_sample": False,
+            "max_new_tokens": max_new_tokens,
+            "repetition_penalty": 1.05,
+        }
+        tokenizer = getattr(processor, "tokenizer", None)
+        if tokenizer is not None:
+            generation_kwargs["pad_token_id"] = tokenizer.pad_token_id
+            generation_kwargs["eos_token_id"] = tokenizer.eos_token_id
         with torch.inference_mode():
-            generated = model.generate(**inputs, max_new_tokens=max_new_tokens)
+            generated = model.generate(**inputs, **generation_kwargs)
         generated = generated[:, input_length:]
         return processor.batch_decode(generated, skip_special_tokens=True)[0].strip()
 
@@ -192,26 +206,31 @@ class LocalMultimodalReasoner:
     @staticmethod
     def _context(evidence: list[dict[str, Any]]) -> str:
         lines = []
-        for item in evidence:
-            evidence_id = item.get("evidence_id", "unknown")
+        for item in evidence[:8]:
             page = item.get("page", "?")
             evidence_type = item.get("type", "unknown")
             text = (item.get("content") or item.get("caption") or "").strip()
-            if len(text) > 1600:
-                text = text[:1600] + "…"
-            lines.append(f"[{evidence_id} | trang {page} | {evidence_type}] {text}")
+            if len(text) > 900:
+                text = text[:900] + "…"
+            if text:
+                lines.append(f"[Trang {page} - {evidence_type}] {text}")
         return "\n".join(lines)
 
     def generate(self, question: str, evidence: list[dict[str, Any]]) -> dict[str, Any] | None:
         images: list[bytes] = []
-        for item in evidence:
-            if str(item.get("type", "")).lower() not in VISUAL_EVIDENCE_TYPES:
-                continue
+        visual_items = [
+            item
+            for item in evidence
+            if str(item.get("type", "")).lower() in VISUAL_EVIDENCE_TYPES
+        ]
+        page_renders = [
+            item for item in visual_items if str(item.get("type", "")).lower() == "page_image"
+        ]
+        selected_items = page_renders[: self.max_images] if page_renders else visual_items[: self.max_images]
+        for item in selected_items:
             payload = self.image_loader(item)
             if payload:
                 images.append(payload)
-            if len(images) >= self.max_images:
-                break
 
         if not images:
             return None

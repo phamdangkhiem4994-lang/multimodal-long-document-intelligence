@@ -70,6 +70,160 @@ def test_hybrid_retrieval_fuses_sources_and_preserves_provenance():
     assert first["component_scores"]["fusion"] > 0
 
 
+def test_explicit_page_anchor_prioritizes_evidence_from_requested_page():
+    document = {
+        "document_id": "slides",
+        "pages": [
+            {
+                "number": 11,
+                "elements": [
+                    {
+                        "element_id": "generic-pairing",
+                        "type": "text",
+                        "page": 11,
+                        "content": "Pair programming pair programming with An and Binh.",
+                    }
+                ],
+            },
+            {
+                "number": 18,
+                "elements": [
+                    {
+                        "element_id": "page-18-dialogue",
+                        "type": "table",
+                        "page": 18,
+                        "content": "An says he does not want pair programming with Binh.",
+                    }
+                ],
+            },
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = HybridRetrievalService(indexer).search(
+        "Ở trang 18, An có đồng ý pair programming với Bình không?",
+        top_k=1,
+        document_id="slides",
+    )
+
+    assert result.evidence[0]["evidence_id"] == "page-18-dialogue"
+    assert result.evidence[0]["component_scores"]["page_anchor"] == 1.0
+    assert result.metadata["requested_pages"] == [18]
+
+
+def test_query_pipeline_keeps_requested_page_context_for_multimodal_reasoning():
+    document = {
+        "document_id": "slides",
+        "pages": [
+            {
+                "number": 11,
+                "elements": [
+                    {
+                        "element_id": "other-page",
+                        "type": "table",
+                        "page": 11,
+                        "content": "Another pairing discussion.",
+                    }
+                ],
+            },
+            {
+                "number": 18,
+                "elements": [
+                    {
+                        "element_id": "target-page",
+                        "type": "table",
+                        "page": 18,
+                        "content": "An refuses pair programming with Binh.",
+                    }
+                ],
+            },
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    class TrackingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.pages = []
+            self.types = []
+
+        def generate(self, question, evidence):
+            self.pages = [item["page"] for item in evidence]
+            self.types = [item["type"] for item in evidence]
+            return {
+                "answer": "No",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": sorted(set(self.pages)),
+                "evidence": evidence,
+                "metadata": {"generator": "test-vlm"},
+            }
+
+    reasoner = TrackingReasoner()
+    result = QueryPipeline(
+        HybridRetrievalService(indexer), multimodal_reasoner=reasoner
+    ).run(
+        "Ở trang 18, An có đồng ý pair programming với Bình không?",
+        document_id="slides",
+        top_k=3,
+    )
+
+    assert result["answer"] == "No"
+    assert set(reasoner.pages) == {18}
+    assert reasoner.types[0] == "page_image"
+
+
+def test_query_pipeline_skips_vlm_when_text_strongly_supports_nonvisual_question():
+    document = {
+        "document_id": "slides",
+        "pages": [
+            {
+                "number": 22,
+                "width": 800,
+                "height": 600,
+                "elements": [
+                    {
+                        "element_id": "answer-text",
+                        "type": "text",
+                        "page": 22,
+                        "content": "Sáng nay 5 sự việc xảy ra cùng lúc.",
+                    },
+                    {
+                        "element_id": "decorative-figure",
+                        "type": "figure",
+                        "page": 22,
+                        "bbox": {"x0": 0, "y0": 0, "x1": 100, "y1": 100},
+                        "content": "",
+                    },
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            raise AssertionError("VLM should not be used for strongly supported text answer")
+
+    result = QueryPipeline(
+        HybridRetrievalService(indexer), multimodal_reasoner=ExplodingReasoner()
+    ).run(
+        "Ở tình huống trang 22, có bao nhiêu sự việc xảy ra cùng lúc?",
+        document_id="slides",
+        top_k=4,
+    )
+
+    assert result["metadata"]["generator"] == "offline-template"
+    assert "5 sự việc xảy ra cùng lúc" in result["answer"]
+    assert result["metadata"]["multimodal_text_support"] >= 0.65
+
+
 def test_query_pipeline_returns_answer_with_graph_expanded_evidence():
     indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
     indexer.index(sample_document())
@@ -167,7 +321,11 @@ def test_query_api_uses_configured_multimodal_reasoner(monkeypatch):
 
     response = client.post(
         "/query",
-        json={"question": "revenue 2025", "document_id": "annual-report", "top_k": 2},
+        json={
+            "question": "What does the revenue table show for 2025?",
+            "document_id": "annual-report",
+            "top_k": 2,
+        },
     )
 
     assert response.status_code == 200

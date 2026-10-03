@@ -83,6 +83,56 @@ def test_local_multimodal_reasoner_sends_question_context_and_visual_bytes_to_ba
     call = backend.calls[0]
     assert call["question"] == "Doanh thu thay đổi thế nào?"
     assert call["images"] == [b"png:chart-1"]
-    assert "[chart-1 | trang 2 | chart]" in call["context"]
+    assert "[Trang 2 - chart]" in call["context"]
     assert "Management attributes growth" in call["context"]
     assert call["max_new_tokens"] == 160
+
+
+def test_local_multimodal_reasoner_prefers_page_render_over_same_page_crops():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.images = []
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.images = images
+            return "answer"
+
+    loaded = []
+
+    def image_loader(evidence):
+        loaded.append(evidence["evidence_id"])
+        return evidence["evidence_id"].encode()
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=2)
+    evidence = [
+        {
+            "evidence_id": "page-18",
+            "document_id": "d1",
+            "page": 18,
+            "type": "page_image",
+            "content": "full page text",
+        },
+        {
+            "evidence_id": "figure-18-a",
+            "document_id": "d1",
+            "page": 18,
+            "type": "figure",
+            "content": "",
+        },
+        {
+            "evidence_id": "figure-18-b",
+            "document_id": "d1",
+            "page": 18,
+            "type": "figure",
+            "content": "",
+        },
+    ]
+
+    result = reasoner.generate("question", evidence)
+
+    assert result["answer"] == "answer"
+    assert loaded == ["page-18"]
+    assert backend.images == [b"page-18"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from .reranker import CandidateReranker
@@ -18,6 +19,64 @@ class HybridRetrievalService:
         self.indexer = indexer
         self.reranker = reranker or CandidateReranker()
 
+    @staticmethod
+    def requested_pages(query: str) -> set[int]:
+        return {
+            int(value)
+            for value in re.findall(r"\b(?:trang|page)\s*(\d{1,4})\b", query.lower())
+        }
+
+    def _page_anchor_hits(self, pages: set[int], document_id: str | None) -> list[dict]:
+        if not pages or document_id is None or self.indexer is None:
+            return []
+        elements = getattr(self.indexer, "elements", {})
+        hits = []
+        for key, item in elements.items():
+            if item.get("document_id") != document_id:
+                continue
+            if int(item.get("page") or 0) not in pages:
+                continue
+            hits.append(
+                {
+                    **item,
+                    "id": item["evidence_id"],
+                    "_index_key": key,
+                    "score": 1.0,
+                }
+            )
+        return hits
+
+    def page_render_evidence(self, document_id: str, pages: set[int]) -> list[dict]:
+        if self.indexer is None or not pages:
+            return []
+        document = getattr(self.indexer, "documents", {}).get(document_id)
+        if not document:
+            return []
+        rendered = []
+        for page in document.get("pages", []):
+            page_number = int(page.get("number") or 0)
+            if page_number not in pages:
+                continue
+            rendered.append(
+                {
+                    "evidence_id": f"{document_id}:page:{page_number}:visual",
+                    "document_id": document_id,
+                    "page": page_number,
+                    "bbox": {
+                        "x0": 0.0,
+                        "y0": 0.0,
+                        "x1": float(page.get("width") or 0.0),
+                        "y1": float(page.get("height") or 0.0),
+                    },
+                    "type": "page_image",
+                    "content": str(page.get("raw_text", "")).strip(),
+                    "caption": f"Trang {page_number}",
+                    "level": "page",
+                    "provenance": ["visual:page_render", "page_anchor"],
+                }
+            )
+        return rendered
+
     def search(
         self,
         query: str,
@@ -27,6 +86,7 @@ class HybridRetrievalService:
         if self.indexer is None:
             return RetrievalResult(query=query, metadata={"mode": "empty"})
         candidate_k = max(top_k * 4, 10)
+        requested_pages = self.requested_pages(query)
         visual_intent = any(
             phrase in query.lower()
             for phrase in (
@@ -63,6 +123,7 @@ class HybridRetrievalService:
                 )
                 if float(hit["score"]) > 0
             ],
+            "page_anchor": self._page_anchor_hits(requested_pages, document_id),
         }
         fused: dict[str, dict[str, Any]] = {}
         for source, hits in sources.items():
@@ -97,10 +158,11 @@ class HybridRetrievalService:
                 weights["dense"] * components.get("dense", 0.0)
                 + weights["lexical"] * components.get("lexical", 0.0)
                 + weights["visual"] * components.get("visual", 0.0)
+                + 0.75 * components.get("page_anchor", 0.0)
                 + 0.05
                 * sum(
                     components.get(f"{source}_rrf", 0.0)
-                    for source in ("dense", "lexical", "visual")
+                    for source in ("dense", "lexical", "visual", "page_anchor")
                 )
             )
 
@@ -113,6 +175,7 @@ class HybridRetrievalService:
                 "candidate_count": len(fused),
                 "sources": [name for name, hits in sources.items() if hits],
                 "visual_intent": visual_intent,
+                "requested_pages": sorted(requested_pages),
                 "reranker": getattr(self.reranker, "mode", self.reranker.__class__.__name__),
             },
         )
