@@ -16,6 +16,6 @@ def build_evidence_graph(items: list[dict]) -> EvidenceGraph:
 
 def expand_and_rank_evidence(items: list[dict], seed_ids: list[str], hops: int = 1) -> list[dict]:
     graph = build_evidence_graph(items)
-    order = graph.rerank(graph.expand(seed_ids, hops))
+    order = graph.rerank(graph.expand(seed_ids, hops), seed_ids=seed_ids)
     lookup = {item["evidence_id"]: item for item in items}
     return [lookup[item] for item in order if item in lookup]
