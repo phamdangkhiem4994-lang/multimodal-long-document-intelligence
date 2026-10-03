@@ -44,6 +44,7 @@ def test_default_settings_auto_detect_local_models():
     assert settings.text_embedding_model_path.as_posix() == "models/text-embedding"
     assert settings.reranker_provider == "auto"
     assert settings.reranker_model_path.as_posix() == "models/reranker"
+    assert settings.vlm_device == "auto"
 
 
 def test_settings_read_local_vlm_configuration(monkeypatch, tmp_path):

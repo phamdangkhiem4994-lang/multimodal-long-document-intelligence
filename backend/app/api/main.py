@@ -190,7 +190,11 @@ def model_runtime_status():
         embedding_name = configured_embedder.__class__.__name__ if configured_embedder is not None else 'none'
         reranker_name = getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__)
         if embedding_name == 'HashingTextEmbedder' and reranker_name in {'CandidateReranker', 'heuristic'}:
-            payload['active_profile'] = 'lite'
+            payload['active_profile'] = (
+                'lite-vision'
+                if getattr(configured_multimodal_reasoner, 'enabled', False)
+                else 'lite'
+            )
         elif (
             embedding_name == 'SentenceTransformerTextEmbedder'
             and reranker_name == 'cross-encoder'

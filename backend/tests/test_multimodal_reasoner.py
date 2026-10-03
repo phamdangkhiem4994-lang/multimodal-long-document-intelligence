@@ -1,4 +1,26 @@
-from app.reasoning.multimodal_reasoner import LocalMultimodalReasoner
+from app.reasoning.multimodal_reasoner import LocalMultimodalReasoner, TransformersVLMBackend
+
+
+def test_vlm_auto_device_prefers_cuda_when_available():
+    assert TransformersVLMBackend.choose_device("auto", cuda_available=True) == "cuda"
+    assert TransformersVLMBackend.choose_device("auto", cuda_available=False) == "cpu"
+    assert TransformersVLMBackend.choose_device("cpu", cuda_available=True) == "cpu"
+
+
+def test_vlm_moves_floating_inputs_to_model_dtype_without_casting_token_ids():
+    import torch
+
+    moved = TransformersVLMBackend.move_inputs(
+        {
+            "input_ids": torch.tensor([[1, 2]], dtype=torch.int64),
+            "pixel_values": torch.tensor([[1.0, 2.0]], dtype=torch.float32),
+        },
+        device="cpu",
+        dtype=torch.float16,
+    )
+
+    assert moved["input_ids"].dtype == torch.int64
+    assert moved["pixel_values"].dtype == torch.float16
 
 
 def test_local_multimodal_reasoner_sends_question_context_and_visual_bytes_to_backend():

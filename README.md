@@ -135,7 +135,11 @@ yêu cầu và sau đó inference hoàn toàn từ thư mục local; model binar
 được đưa lên Git.
 
 - **Lite**: hashing embedding + heuristic reranker, tắt visual model và VLM.
-  Đây là profile được khuyên dùng mặc định cho laptop 8 GB RAM / RTX 3050 4 GB.
+  Dùng khi máy quá yếu hoặc cần chế độ fallback nhẹ nhất.
+- **Lite Vision**: hashing embedding + heuristic reranker, không giữ visual
+  embedding model trong RAM nhưng vẫn dùng SmolVLM2 500M khi evidence có hình,
+  bảng hoặc biểu đồ. Đây là profile được khuyên dùng cho laptop 8 GB RAM /
+  RTX 3050 4 GB.
 - **Balanced**: Multilingual E5 Small + mMARCO reranker + CLIP ViT-B/32 +
   SmolVLM2 2.2B Instruct.
 - **Quality**: Multilingual E5 Base + mMARCO reranker + SigLIP Base 224 +
@@ -150,6 +154,11 @@ pip install -e ".[api,dev,ml]"
 Việc bấm tải model trong Model Manager cần mạng ở lần tải đầu. Khi đã có đầy đủ
 thư mục model local, quá trình index/query/VLM không tự truy cập mạng. Hiện repo
 chỉ chứa adapter và cấu hình profile; chưa kèm trọng số CLIP/SigLIP/VLM.
+
+Thiết bị VLM mặc định là `auto`: nếu PyTorch thấy CUDA thì VLM dùng GPU; nếu
+không có CUDA thì chạy CPU. Khi chuyển model lên GPU bị CUDA out-of-memory,
+adapter tự rơi về CPU thay vì làm hỏng toàn bộ query. Có thể ép thiết bị bằng
+`MLDI_VLM_DEVICE=cpu` hoặc `MLDI_VLM_DEVICE=cuda`.
 
 Chỉ mục lexical, vector embedding và metadata bằng chứng được lưu tại
 `$MLDI_DATA_DIR/indexes/hierarchical-index.json`, sau đó tự động phục hồi khi

@@ -36,12 +36,40 @@ class TransformersVLMBackend:
     ``model_path`` (normally installed by ModelManager).
     """
 
-    def __init__(self, model_path: str | Path, *, device: str = "cpu") -> None:
+    def __init__(self, model_path: str | Path, *, device: str = "auto") -> None:
         self.model_path = Path(model_path)
+        self.requested_device = device
         self.device = device
         self.model_name = self.model_path.name
         self._processor = None
         self._model = None
+
+    @staticmethod
+    def choose_device(requested: str, *, cuda_available: bool) -> str:
+        normalized = (requested or "auto").strip().lower()
+        if normalized == "auto":
+            return "cuda" if cuda_available else "cpu"
+        return requested
+
+    @staticmethod
+    def move_inputs(inputs: Any, *, device: str, dtype: Any = None):
+        if hasattr(inputs, "items"):
+            moved = {}
+            for key, value in inputs.items():
+                if not hasattr(value, "to"):
+                    moved[key] = value
+                    continue
+                is_floating = bool(
+                    hasattr(value, "is_floating_point") and value.is_floating_point()
+                )
+                if dtype is not None and is_floating:
+                    moved[key] = value.to(device=device, dtype=dtype)
+                else:
+                    moved[key] = value.to(device=device)
+            return moved
+        if hasattr(inputs, "to"):
+            return inputs.to(device)
+        return inputs
 
     def _load(self):
         if self._processor is not None and self._model is not None:
@@ -57,6 +85,10 @@ class TransformersVLMBackend:
                 "Thiếu dependency VLM. Cài nhóm dependency ML trước khi dùng VLM local."
             ) from exc
 
+        self.device = self.choose_device(
+            self.requested_device,
+            cuda_available=bool(torch.cuda.is_available()),
+        )
         processor = AutoProcessor.from_pretrained(
             str(self.model_path),
             local_files_only=True,
@@ -67,7 +99,15 @@ class TransformersVLMBackend:
             torch_dtype="auto",
         )
         if self.device and self.device != "cpu":
-            model = model.to(self.device)
+            try:
+                model = model.to(self.device)
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                self.device = "cpu"
+                model = model.to("cpu")
+                if hasattr(torch.cuda, "empty_cache"):
+                    torch.cuda.empty_cache()
         model.eval()
         self._processor = processor
         self._model = model
@@ -118,13 +158,11 @@ class TransformersVLMBackend:
             images=decoded_images,
             return_tensors="pt",
         )
-        if hasattr(inputs, "to"):
-            inputs = inputs.to(self.device)
-        elif self.device and self.device != "cpu":
-            inputs = {
-                key: value.to(self.device) if hasattr(value, "to") else value
-                for key, value in inputs.items()
-            }
+        inputs = self.move_inputs(
+            inputs,
+            device=self.device,
+            dtype=getattr(model, "dtype", None),
+        )
 
         input_length = int(inputs["input_ids"].shape[-1])
         with torch.inference_mode():
@@ -198,6 +236,7 @@ class LocalMultimodalReasoner:
                 "query": question,
                 "generator": "local-vlm",
                 "vlm_model": self.model_name,
+                "vlm_device": getattr(self.backend, "device", None),
                 "image_count": len(images),
             },
         }

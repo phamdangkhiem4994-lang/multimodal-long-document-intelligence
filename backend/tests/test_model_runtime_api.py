@@ -24,7 +24,7 @@ def test_model_runtime_endpoint_reports_recommendation(tmp_path, monkeypatch):
 
     payload = client.get("/model-runtime").json()
 
-    assert payload["recommended_profile"] == "lite"
+    assert payload["recommended_profile"] == "lite-vision"
     assert payload["hardware"]["ram_gb"] == 8
     assert any(profile["id"] == "balanced" for profile in payload["profiles"])
     assert "vlm_provider" in payload

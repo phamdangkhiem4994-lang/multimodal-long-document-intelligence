@@ -27,7 +27,7 @@ class Settings(BaseModel):
     visual_embedding_device: str = "cpu"
     vlm_provider: str = "none"
     vlm_model_path: Path | None = None
-    vlm_device: str = "cpu"
+    vlm_device: str = "auto"
     vlm_max_new_tokens: int = 256
     vlm_max_images: int = 2
     vector_store_provider: str = "numpy"

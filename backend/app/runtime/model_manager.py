@@ -123,6 +123,16 @@ class ModelManager:
             "size_hint_mb": 0,
         },
         {
+            "id": "smolvlm2-500m-video-instruct",
+            "kind": "multimodal_reasoner",
+            "label": "SmolVLM2 500M Video Instruct",
+            "description": "VLM rất nhẹ để giữ suy luận hình ảnh trên laptop RAM/VRAM thấp.",
+            "provider": "transformers",
+            "repo_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            "directory": "vlm-smolvlm2-500m",
+            "size_hint_mb": 1100,
+        },
+        {
             "id": "smolvlm2-2.2b-instruct",
             "kind": "multimodal_reasoner",
             "label": "SmolVLM2 2.2B Instruct",
@@ -153,6 +163,15 @@ class ModelManager:
             "reranker": "heuristic-reranker",
             "visual": "visual-disabled",
             "vlm": "vlm-disabled",
+        },
+        {
+            "id": "lite-vision",
+            "label": "Lite Vision",
+            "description": "Cho laptop 8 GB RAM / GPU 4 GB: retrieval nhẹ nhưng vẫn có VLM local.",
+            "embedding": "hashing-lite",
+            "reranker": "heuristic-reranker",
+            "visual": "visual-disabled",
+            "vlm": "smolvlm2-500m-video-instruct",
         },
         {
             "id": "balanced",
@@ -239,10 +258,12 @@ class ModelManager:
 
     @staticmethod
     def recommend_profile(hardware: HardwareInfo) -> str:
+        if hardware.ram_gb and hardware.ram_gb <= 6:
+            return "lite"
         if hardware.ram_gb and hardware.ram_gb <= 10:
-            return "lite"
+            return "lite-vision"
         if hardware.vram_gb is not None and hardware.vram_gb <= 4:
-            return "lite"
+            return "lite-vision"
         if hardware.ram_gb >= 24 and (hardware.vram_gb or 0) >= 8:
             return "quality"
         return "balanced"
