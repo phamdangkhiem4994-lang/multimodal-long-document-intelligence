@@ -5,6 +5,11 @@ from typing import Any
 
 
 class GroundedAnswerGenerator:
+    _DIALOGUE_PATTERN = re.compile(
+        r"^\s*([A-ZĐÀ-Ỹ][A-ZĐÀ-Ỹ0-9_-]{1,20})\s+(.+?)\s*$",
+        flags=re.UNICODE,
+    )
+
     @staticmethod
     def _asks_for_locator(query: str) -> bool:
         lowered = query.lower()
@@ -24,6 +29,187 @@ class GroundedAnswerGenerator:
     @staticmethod
     def _tokens(text: str) -> set[str]:
         return set(re.findall(r"\w+", text.lower(), flags=re.UNICODE))
+
+    @staticmethod
+    def _is_ocr_evidence(item: dict[str, Any]) -> bool:
+        provenance = [
+            *(item.get("provenance", []) or []),
+            *(item.get("source_provenance", []) or []),
+        ]
+        return any("ocr" in str(source).lower() for source in provenance)
+
+    @staticmethod
+    def _asks_who(query: str) -> bool:
+        return bool(re.search(r"\bai\b", query.lower(), flags=re.UNICODE))
+
+    @staticmethod
+    def _asks_yes_no(query: str) -> bool:
+        lowered = query.lower()
+        if "bao nhiêu" in lowered:
+            return False
+        return bool(
+            re.search(
+                r"\bcó\b.+?(?:\bhay\s+không\b|\bkhông\b)",
+                lowered,
+                flags=re.UNICODE,
+            )
+        )
+
+    @classmethod
+    def _dialogue_turns(
+        cls,
+        evidence: list[dict[str, Any]],
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        turns: list[tuple[str, str, dict[str, Any]]] = []
+        for item in evidence:
+            if not cls._is_ocr_evidence(item) or item.get("type") not in {"text", "paragraph"}:
+                continue
+            source_text = str(item.get("content", "") or "")
+            for raw_line in source_text.splitlines():
+                line = re.sub(r"\s+", " ", raw_line).strip()
+                if not line:
+                    continue
+                match = cls._DIALOGUE_PATTERN.match(line)
+                if match is None:
+                    continue
+                turns.append((match.group(1), match.group(2).strip(), item))
+        return turns
+
+    @classmethod
+    def _mentioned_speaker(
+        cls,
+        query: str,
+        turns: list[tuple[str, str, dict[str, Any]]],
+    ) -> str | None:
+        query_tokens = cls._tokens(query)
+        speakers = {speaker for speaker, _, _ in turns}
+        for speaker in speakers:
+            if speaker.lower() in query_tokens:
+                return speaker
+        return None
+
+    @classmethod
+    def _yes_no_subject(
+        cls,
+        query: str,
+        evidence: list[dict[str, Any]],
+        turns: list[tuple[str, str, dict[str, Any]]],
+    ) -> str | None:
+        mentioned = cls._mentioned_speaker(query, turns)
+        if mentioned is not None:
+            return mentioned
+
+        match = re.search(
+            r"\b([A-ZĐÀ-Ỹ][\wÀ-ỹ'-]{1,30})\s+có\b",
+            query,
+            flags=re.UNICODE,
+        )
+        if match is not None:
+            return match.group(1)
+
+        query_tokens = cls._tokens(query)
+        for item in evidence:
+            if not cls._is_ocr_evidence(item):
+                continue
+            content = re.sub(r"\s+", " ", str(item.get("content", "") or "")).strip()
+            if re.fullmatch(r"[A-ZĐÀ-Ỹ][A-ZĐÀ-Ỹ0-9_-]{1,20}", content) and content.lower() in query_tokens:
+                return content
+        return None
+
+    @staticmethod
+    def _display_speaker(speaker: str) -> str:
+        return speaker[:1].upper() + speaker[1:].lower()
+
+    def _answer_who_from_dialogue(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+    ) -> str | None:
+        if not self._asks_who(query):
+            return None
+
+        query_tokens = self._tokens(query) - {"ai"}
+        matches: list[tuple[float, str, str]] = []
+        for speaker, body, item in self._dialogue_turns(evidence):
+            body_tokens = self._tokens(body)
+            overlap = len(query_tokens & body_tokens)
+            if overlap == 0:
+                continue
+            query_coverage = overlap / max(len(query_tokens), 1)
+            body_precision = overlap / max(len(body_tokens), 1)
+            base_score = float(item.get("score", 0.0) or 0.0)
+            score = 2.0 * query_coverage + body_precision + 0.1 * base_score
+            matches.append((score, speaker, body))
+
+        if not matches:
+            return None
+        _, speaker, body = max(matches, key=lambda value: value[0])
+        return f"{self._display_speaker(speaker)}: {body}"
+
+    def _answer_yes_no_from_dialogue(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+    ) -> str | None:
+        if not self._asks_yes_no(query):
+            return None
+
+        turns = self._dialogue_turns(evidence)
+        subject = self._yes_no_subject(query, evidence, turns)
+        if subject is None:
+            return None
+
+        subject_turns = [(body, item) for speaker, body, item in turns if speaker == subject]
+        negative_markers = (
+            "không đồng ý",
+            "không muốn",
+            "không thể",
+            "từ chối",
+            "không nên",
+            "làm thay",
+        )
+        positive_markers = (
+            "đồng ý",
+            "sẵn sàng",
+            "được thôi",
+            "ok",
+            "okay",
+        )
+
+        query_tokens = self._tokens(query)
+        candidates = list(subject_turns)
+        if not candidates:
+            for item in evidence:
+                if not self._is_ocr_evidence(item) or item.get("type") not in {"text", "paragraph"}:
+                    continue
+                body = re.sub(r"\s+", " ", str(item.get("content", "") or "")).strip()
+                if not body or body.endswith("?"):
+                    continue
+                if re.fullmatch(r"[A-ZĐÀ-Ỹ][A-ZĐÀ-Ỹ0-9_-]{1,20}", body):
+                    continue
+                lowered = body.lower()
+                if not any(marker in lowered for marker in negative_markers + positive_markers):
+                    continue
+                candidates.append((body, item))
+
+        if not candidates:
+            return None
+
+        body, _ = max(
+            candidates,
+            key=lambda value: (
+                len(query_tokens & self._tokens(value[0])),
+                float(value[1].get("score", 0.0) or 0.0),
+            ),
+        )
+        lowered = body.lower()
+
+        display = self._display_speaker(subject)
+        if any(marker in lowered for marker in negative_markers):
+            return f"Không. {display} không đồng ý; {display} nói: {body}"
+        if any(marker in lowered for marker in positive_markers):
+            return f"Có. {display} đồng ý; {display} nói: {body}"
+        return None
 
     @staticmethod
     def _requested_item_number(query: str) -> int | None:
@@ -130,8 +316,12 @@ class GroundedAnswerGenerator:
     def generate(self, query: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
         pages = sorted({item.get("page") for item in evidence if item.get("page") is not None})
         answer = ""
+        answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
+        if not answer:
+            answer = self._answer_who_from_dialogue(query, evidence) or ""
+
         item_number = self._requested_item_number(query)
-        if item_number is not None:
+        if not answer and item_number is not None:
             answer = self._extract_numbered_item(query, evidence, item_number) or ""
             if answer and self._asks_for_answer(query) and not self._contains_explicit_answer(answer):
                 answer = f"{answer} Tài liệu không cung cấp đáp án cho câu hỏi này trong bằng chứng đã truy xuất."

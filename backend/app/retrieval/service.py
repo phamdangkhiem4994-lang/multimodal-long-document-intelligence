@@ -77,6 +77,79 @@ class HybridRetrievalService:
             )
         return rendered
 
+    @staticmethod
+    def _is_ocr_text(item: dict[str, Any]) -> bool:
+        if str(item.get("type", "")).lower() not in {"text", "paragraph"}:
+            return False
+        provenance = [
+            *(item.get("provenance", []) or []),
+            *(item.get("source_provenance", []) or []),
+        ]
+        return any("ocr" in str(source).lower() for source in provenance)
+
+    def _ocr_neighbors(self, evidence: list[dict], radius: int = 2) -> list[dict]:
+        if self.indexer is None or radius < 1:
+            return []
+
+        seen = {
+            (item.get("document_id"), item.get("evidence_id"))
+            for item in evidence
+        }
+        neighbors: list[dict] = []
+        documents = getattr(self.indexer, "documents", {})
+        evidence_fn = getattr(self.indexer, "evidence", None)
+
+        for seed in evidence:
+            if not self._is_ocr_text(seed):
+                continue
+            document_id = seed.get("document_id")
+            page_number = int(seed.get("page") or 0)
+            evidence_id = seed.get("evidence_id")
+            document = documents.get(document_id)
+            if not document or not evidence_id or page_number < 1:
+                continue
+
+            page = next(
+                (
+                    item
+                    for item in document.get("pages", [])
+                    if int(item.get("number") or 0) == page_number
+                ),
+                None,
+            )
+            if page is None:
+                continue
+
+            page_elements = page.get("elements", [])
+            position = next(
+                (
+                    index
+                    for index, item in enumerate(page_elements)
+                    if item.get("element_id") == evidence_id
+                ),
+                None,
+            )
+            if position is None:
+                continue
+
+            start = max(0, position - radius)
+            stop = min(len(page_elements), position + radius + 1)
+            for sibling in page_elements[start:stop]:
+                sibling_id = sibling.get("element_id")
+                identity = (document_id, sibling_id)
+                if not sibling_id or identity in seen or not self._is_ocr_text(sibling):
+                    continue
+                hydrated = evidence_fn(document_id, sibling_id) if callable(evidence_fn) else None
+                neighbor = dict(hydrated or sibling)
+                neighbor.setdefault("evidence_id", sibling_id)
+                neighbor.setdefault("document_id", document_id)
+                neighbor.setdefault("page", page_number)
+                neighbor.setdefault("level", "element")
+                neighbors.append(neighbor)
+                seen.add(identity)
+
+        return neighbors
+
     def search(
         self,
         query: str,
@@ -139,6 +212,7 @@ class HybridRetrievalService:
                             if k not in {"id", "_index_key", "score"}
                         },
                         "provenance": [],
+                        "source_provenance": list(hit.get("provenance", []) or []),
                         "component_scores": {},
                     },
                 )
@@ -183,5 +257,31 @@ class HybridRetrievalService:
     def expand(self, evidence: list[dict]) -> list[dict]:
         if self.indexer is None:
             return evidence
-        first_hop = [*evidence, *self.indexer.related(evidence)]
+        seeds = [dict(item) for item in evidence]
+        ocr_neighbors = self._ocr_neighbors(seeds)
+        neighbors_by_page: dict[tuple[Any, int], list[str]] = {}
+        for neighbor in ocr_neighbors:
+            identity = (
+                neighbor.get("document_id"),
+                int(neighbor.get("page") or 0),
+            )
+            neighbors_by_page.setdefault(identity, []).append(neighbor["evidence_id"])
+
+        for seed in seeds:
+            if not self._is_ocr_text(seed):
+                continue
+            identity = (seed.get("document_id"), int(seed.get("page") or 0))
+            contextual_ids = neighbors_by_page.get(identity, [])
+            if not contextual_ids:
+                continue
+            related_ids = list(seed.get("related_evidence_ids", []) or [])
+            seed["related_evidence_ids"] = list(
+                dict.fromkeys([*related_ids, *contextual_ids])
+            )
+
+        first_hop = [
+            *seeds,
+            *ocr_neighbors,
+            *self.indexer.related(evidence),
+        ]
         return [*first_hop, *self.indexer.related(first_hop)]

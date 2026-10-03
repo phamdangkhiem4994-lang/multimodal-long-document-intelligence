@@ -224,6 +224,70 @@ def test_query_pipeline_skips_vlm_when_text_strongly_supports_nonvisual_question
     assert result["metadata"]["multimodal_text_support"] >= 0.65
 
 
+def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
+    document = {
+        "document_id": "ocr-dialogue",
+        "pages": [
+            {
+                "number": 18,
+                "elements": [
+                    {
+                        "element_id": "linh-question",
+                        "type": "paragraph",
+                        "page": 18,
+                        "provenance": ["ocr:tesseract"],
+                        "content": "LINH An, bạn có thể pair programming với Bình thay vì làm thay không?",
+                    },
+                    {
+                        "element_id": "an-label",
+                        "type": "paragraph",
+                        "page": 18,
+                        "provenance": ["ocr:tesseract"],
+                        "content": "AN",
+                    },
+                    {
+                        "element_id": "an-answer",
+                        "type": "paragraph",
+                        "page": 18,
+                        "provenance": ["ocr:tesseract"],
+                        "content": "Làm thay thì nhanh hơn, đảm bảo chất lượng hơn. SM không nên can thiệp quá sâu.",
+                    },
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+    retriever = HybridRetrievalService(indexer)
+    retrieval = retriever.search(
+        "Ở tình huống 3B trang 18, An có đồng ý pair programming với Bình hay không?",
+        document_id="ocr-dialogue",
+        top_k=1,
+    )
+    expanded = retriever.expand(retrieval.evidence)
+
+    assert retrieval.evidence[0]["evidence_id"] == "linh-question"
+    assert {item["evidence_id"] for item in expanded} >= {
+        "linh-question",
+        "an-label",
+        "an-answer",
+    }
+
+    result = QueryPipeline(retriever).run(
+        "Ở tình huống 3B trang 18, An có đồng ý pair programming với Bình hay không?",
+        document_id="ocr-dialogue",
+        top_k=1,
+    )
+
+    assert result["answer"].lower().startswith("không")
+    assert "làm thay" in result["answer"].lower()
+    assert {item["evidence_id"] for item in result["evidence"]} >= {
+        "linh-question",
+        "an-label",
+        "an-answer",
+    }
+
+
 def test_query_pipeline_returns_answer_with_graph_expanded_evidence():
     indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
     indexer.index(sample_document())

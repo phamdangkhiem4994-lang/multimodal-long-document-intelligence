@@ -119,3 +119,134 @@ def test_generator_trusts_top_item_level_evidence_after_reranking():
     )
 
     assert result["answer"].startswith("14. Biến static")
+
+
+def test_who_question_prefers_ocr_dialogue_speaker_who_issues_request():
+    evidence = [
+        {
+            "evidence_id": "page-6-summary-table",
+            "page": 6,
+            "type": "table",
+            "score": 0.98,
+            "provenance": ["pdf_native:table"],
+            "content": "Yêu cầu Huy code API endpoint cho Wishlist.",
+        },
+        {
+            "evidence_id": "page-6-ocr-dialogue",
+            "page": 6,
+            "type": "text",
+            "score": 0.72,
+            "provenance": ["ocr:tesseract"],
+            "content": (
+                "NAM Sáng nay tụi mình đã plan, mày làm UI trước, tao làm API.\n"
+                "MINH Huy, hôm nay bạn code phần API endpoint cho Wishlist trước nhé."
+            ),
+        },
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Ở trang 6, ai là người ra yêu cầu Huy code API endpoint cho Wishlist?",
+        evidence,
+    )
+
+    assert result["answer"].lower().startswith("minh")
+    assert "api endpoint" in result["answer"].lower()
+
+
+def test_yes_no_question_synthesizes_negative_stance_from_subject_dialogue():
+    evidence = [
+        {
+            "evidence_id": "page-18-question",
+            "page": 18,
+            "type": "text",
+            "score": 0.82,
+            "provenance": ["ocr:tesseract"],
+            "content": "LINH An, bạn có thể pair programming với Bình thay vì làm thay không?",
+        },
+        {
+            "evidence_id": "page-18-answer",
+            "page": 18,
+            "type": "text",
+            "score": 0.78,
+            "provenance": ["ocr:tesseract"],
+            "content": (
+                "AN Làm thay thì nhanh hơn, đảm bảo chất lượng hơn. "
+                "SM không nên can thiệp quá sâu."
+            ),
+        },
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Ở tình huống 3B trang 18, An có đồng ý pair programming với Bình hay không?",
+        evidence,
+    )
+
+    assert result["answer"].lower().startswith("không")
+    assert "an" in result["answer"].lower()
+    assert "làm thay" in result["answer"].lower()
+
+
+def test_yes_no_question_uses_ocr_stance_when_speaker_label_is_separate():
+    evidence = [
+        {
+            "evidence_id": "page-18-question",
+            "page": 18,
+            "type": "paragraph",
+            "score": 0.86,
+            "provenance": ["ocr:tesseract"],
+            "content": "LINH An, bạn có thể pair programming với Bình thay vì làm thay không?",
+        },
+        {
+            "evidence_id": "page-18-speaker",
+            "page": 18,
+            "type": "paragraph",
+            "score": 0.71,
+            "provenance": ["ocr:tesseract"],
+            "content": "AN",
+        },
+        {
+            "evidence_id": "page-18-answer",
+            "page": 18,
+            "type": "paragraph",
+            "score": 0.73,
+            "provenance": ["ocr:tesseract"],
+            "content": "Làm thay thì nhanh hơn, đảm bảo chất lượng hơn. SM không nên can thiệp quá sâu.",
+        },
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Ở tình huống 3B trang 18, An có đồng ý pair programming với Bình hay không?",
+        evidence,
+    )
+
+    assert result["answer"].lower().startswith("không")
+    assert "an" in result["answer"].lower()
+    assert "làm thay" in result["answer"].lower()
+
+
+def test_count_question_keeps_direct_ocr_fact_instead_of_generic_heading():
+    evidence = [
+        {
+            "evidence_id": "page-22-heading",
+            "page": 22,
+            "type": "heading",
+            "score": 0.96,
+            "provenance": ["pdf_native:block"],
+            "content": "TÌNH HUỐNG XỬ LÝ NHIỀU SỰ VIỆC",
+        },
+        {
+            "evidence_id": "page-22-ocr-fact",
+            "page": 22,
+            "type": "text",
+            "score": 0.70,
+            "provenance": ["ocr:tesseract"],
+            "content": "Sáng nay 5 sự việc\nxảy ra cùng lúc.",
+        },
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Ở tình huống trang 22, có bao nhiêu sự việc xảy ra cùng lúc?",
+        evidence,
+    )
+
+    assert result["answer"] == "Sáng nay 5 sự việc xảy ra cùng lúc."
