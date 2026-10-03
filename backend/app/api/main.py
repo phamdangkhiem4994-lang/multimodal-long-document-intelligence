@@ -3,8 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 import pymupdf
+from threading import RLock
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Response
+from fastapi import FastAPI, File, UploadFile, HTTPException, Response, BackgroundTasks
 from fastapi.responses import FileResponse
 
 from app.config import Settings
@@ -19,6 +20,7 @@ from app.retrieval.service import HybridRetrievalService
 from app.models.api import QueryRequest, IngestRequest
 from app.models.answer import Answer
 from app.models.document import DocumentIR
+from app.api.state import AppState
 
 app = FastAPI(title="Multimodal Long-Document Intelligence")
 settings = Settings.from_env()
@@ -34,6 +36,9 @@ indexer = (
     else HierarchicalIndexer(embedder=configured_embedder)
 )
 upload_dir = Path("workspace/uploads")
+application_state = AppState(settings.data_dir / 'application.sqlite')
+application_state.recover_interrupted_jobs()
+processing_lock = RLock()
 
 
 def reset_index(
@@ -88,10 +93,15 @@ def _parse(path):
         raise HTTPException(400, f'Không xử lý được PDF: {exc}')
 
 
-def _ingest_and_index(path: str | Path) -> dict:
+def _ingest_and_index(path: str | Path, stage=None) -> dict:
+    if stage:
+        stage('parsing')
     document = _parse(path)
-    indexed = indexer.index(document)
-    _save_index()
+    if stage:
+        stage('indexing')
+    with processing_lock:
+        indexed = indexer.index(document)
+        _save_index()
     return {
         "document_id": document["document_id"],
         "title": document["title"],
@@ -105,15 +115,53 @@ def _ingest_and_index(path: str | Path) -> dict:
     }
 
 
-@app.post("/documents")
-async def upload_document(file: UploadFile = File(...)) -> dict:
-    """Save, parse and index an uploaded PDF for immediate querying."""
+async def _save_upload(file):
     upload_dir.mkdir(parents=True, exist_ok=True)
     destination = upload_dir / uuid4().hex
     destination.mkdir()
     target = destination / Path(file.filename or "document.pdf").name
-    target.write_bytes(await file.read())
+    with target.open('wb') as stream:
+        while chunk := await file.read(1024 * 1024):
+            stream.write(chunk)
+    return target
+
+
+@app.post("/documents")
+async def upload_document(file: UploadFile = File(...)) -> dict:
+    target = await _save_upload(file)
     return {"filename": target.name, "path": str(target), **_ingest_and_index(target)}
+
+
+def _process_upload(job_id, target):
+    job = application_state.job(job_id)
+    def stage(value):
+        job['stage'] = value
+        application_state.save_job(job)
+    try:
+        # Serialize processing to bound RAM usage on the demo laptop.
+        with processing_lock:
+            result = _ingest_and_index(target, stage)
+        job.update(stage=result['status'], result=result)
+    except Exception as exc:
+        job.update(stage='failed', error=exc.detail if isinstance(exc, HTTPException) else str(exc))
+    application_state.save_job(job)
+
+
+@app.post('/document-jobs', status_code=202)
+async def submit_document(background: BackgroundTasks, file: UploadFile = File(...)):
+    target = await _save_upload(file)
+    job = {'job_id': uuid4().hex, 'filename': target.name, 'stage': 'queued'}
+    application_state.save_job(job)
+    background.add_task(_process_upload, job['job_id'], target)
+    return job
+
+
+@app.get('/document-jobs/{job_id}')
+def upload_job(job_id: str):
+    job = application_state.job(job_id)
+    if job is None:
+        raise HTTPException(404, 'Không tìm thấy lượt xử lý')
+    return job
 
 
 def _document(document_id):
@@ -124,11 +172,33 @@ def _document(document_id):
 
 
 @app.get('/documents')
-def list_documents():
+def list_documents(archived: bool = False):
+    archived_ids = application_state.archived()
     return [{'document_id': d['document_id'], 'title': d.get('title', d['document_id']),
              'page_count': d.get('page_count', len(d.get('pages', []))),
              'status': d.get('metadata', {}).get('processing_status', 'ready')}
-            for d in indexer.documents.values()]
+            for d in indexer.documents.values()
+            if (d['document_id'] in archived_ids) == archived]
+
+
+@app.get('/documents/{document_id}/history')
+def document_history(document_id: str):
+    _document(document_id)
+    return application_state.history(document_id)
+
+
+@app.post('/documents/{document_id}/archive')
+def archive_document(document_id: str):
+    _document(document_id)
+    application_state.archive(document_id)
+    return {'status': 'archived'}
+
+
+@app.post('/documents/{document_id}/restore')
+def restore_document(document_id: str):
+    _document(document_id)
+    application_state.archive(document_id, restore=True)
+    return {'status': 'restored'}
 
 
 @app.get('/documents/{document_id}')
@@ -199,8 +269,9 @@ def answer(payload: dict) -> dict:
 
 @app.post("/index")
 def index_document(payload: dict) -> dict:
-    result = indexer.index(payload)
-    _save_index()
+    with processing_lock:
+        result = indexer.index(payload)
+        _save_index()
     return result
 
 
@@ -208,12 +279,18 @@ def index_document(payload: dict) -> dict:
 def query(payload: QueryRequest) -> dict:
     if payload.document_id:
         _document(payload.document_id)
-    return QueryPipeline(HybridRetrievalService(indexer)).run(
-        payload.question,
-        document_id=payload.document_id,
-        top_k=payload.top_k,
-        claims=payload.claims,
-    )
+        if payload.document_id in application_state.archived():
+            raise HTTPException(409, 'Khôi phục tài liệu trước khi đặt câu hỏi')
+    elif application_state.archived():
+        raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
+    with processing_lock:
+        result = QueryPipeline(HybridRetrievalService(indexer)).run(
+            payload.question, document_id=payload.document_id,
+            top_k=payload.top_k, claims=payload.claims,
+        )
+    if payload.document_id:
+        application_state.add_answer(payload.document_id, payload.question, result)
+    return result
 
 
 @app.post("/ingest-and-index")

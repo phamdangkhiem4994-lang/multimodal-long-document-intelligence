@@ -1,4 +1,4 @@
-import type { Answer, DocumentSummary, Page, UploadResult } from './contracts';
+import type { Answer, DocumentSummary, Page, UploadResult, HistoryItem, UploadJob } from './contracts';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, options);
@@ -9,7 +9,12 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return response.json();
 }
 export const api = {
-  documents: () => request<DocumentSummary[]>('/documents'),
+  documents: (archived = false) => request<DocumentSummary[]>(`/documents?archived=${archived}`),
+  history: (id: string) => request<HistoryItem[]>(`/documents/${id}/history`),
+  archive: (id: string) => request(`/documents/${id}/archive`, {method: 'POST'}),
+  restore: (id: string) => request(`/documents/${id}/restore`, {method: 'POST'}),
+  submit: (file: File) => { const form = new FormData(); form.append('file', file); return request<UploadJob>('/document-jobs', {method: 'POST', body: form}); },
+  job: (id: string) => request<UploadJob>(`/document-jobs/${id}`),
   page: (id: string, number: number) => request<Page>(`/documents/${id}/pages/${number}`),
   image: (id: string, number: number) => `/api/documents/${id}/pages/${number}/image`,
   pdf: (id: string) => `/api/documents/${id}/file`,

@@ -4,6 +4,13 @@ import pymupdf
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolated_application_state(tmp_path, monkeypatch):
+    from app.api import main
+    from app.api.state import AppState
+    monkeypatch.setattr(main, 'application_state', AppState(tmp_path / 'application.sqlite'))
+
+
 @pytest.fixture
 def sample_native_pdf(tmp_path):
     path = tmp_path / "native.pdf"

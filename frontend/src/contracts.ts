@@ -8,3 +8,5 @@ export interface Evidence {
 export interface Answer { answer: string; grounding_status: string; pages: number[]; evidence: Evidence[] }
 export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
+export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }
+export interface UploadJob { job_id: string; filename: string; stage: string; result?: UploadResult; error?: string }

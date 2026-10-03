@@ -3,6 +3,10 @@
 **Nhóm 5 người bắt đầu tại [hướng dẫn bàn giao](docs/team/HANDOFF.md)**:
 phân công module, contract v1, cách chạy backend/frontend, PDF mẫu và checklist PR.
 
+App hiện có tìm kiếm thư viện, lưu trữ/khôi phục tài liệu, lịch sử hỏi đáp
+kèm bằng chứng và theo dõi xử lý upload nền. Lịch sử vẫn còn sau khi tải lại
+trang hoặc khởi động lại backend; dữ liệu được lưu local trong `data/`.
+
 Hệ thống truy xuất, định vị và suy luận đa phương thức trên tài liệu dài bằng
 kiến trúc **Hierarchical Multimodal RAG**, ưu tiên hoạt động hoàn toàn offline.
 

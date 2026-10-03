@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, Page } from './contracts';
+import type { Answer, DocumentSummary, Evidence, Page, HistoryItem } from './contracts';
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
@@ -13,11 +13,64 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [search, setSearch] = useState('');
+  const [archivedView, setArchivedView] = useState(false);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
+  const [warnings, setWarnings] = useState<number[]>([]);
+
+  function stopTracking() {
+    localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy('');
+    setNotice('Đã đóng theo dõi. Tác vụ trên backend có thể vẫn đang xử lý.');
+  }
 
   function selectDocument(document: DocumentSummary) {
     setSelected(document); setPageNumber(1); setAnswer(null); setHighlight(null); setError('');
+    setQuestion(''); setNotice(''); setWarnings([]);
   }
-  useEffect(() => { api.documents().then(setDocuments).catch(e => setError(String(e.message))); }, []);
+  useEffect(() => {
+    let active = true;
+    api.documents(archivedView).then(d => {if(active) setDocuments(d);}).catch(e => setError(e.message));
+    setSelected(null); setHistory([]); setAnswer(null); setHighlight(null);
+    return () => {active = false;};
+  }, [archivedView]);
+  useEffect(() => {
+    let active = true;
+    setHistory([]);
+    if(selected) api.history(selected.document_id).then(h => {if(active) setHistory(h);}).catch(e => {if(active) setError(e.message);});
+    return () => {active = false;};
+  }, [selected]);
+  useEffect(() => {
+    if(!jobId) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const labels: Record<string,string> = {queued:'Đang chờ xử lý…', parsing:'Đang phân tích tài liệu…', indexing:'Đang lập chỉ mục…'};
+    async function poll() {
+      try {
+        const job = await api.job(jobId!);
+        if(!active) return;
+        if(['ready','partial','failed'].includes(job.stage)) {
+          if(job.stage === 'failed') {
+            localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy('');
+            setError(job.error || 'Không xử lý được tài liệu.'); return;
+          }
+          if(job.result) {
+            const docs = await api.documents();
+            if(!active) return;
+            localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy(''); setError('');
+            setArchivedView(false); setDocuments(docs); selectDocument(job.result);
+            setWarnings(job.result.warnings.map(w => w.page));
+            setNotice(job.stage === 'partial' ? 'Tài liệu xử lý một phần. Kiểm tra các trang bên dưới.' : 'Tài liệu đã sẵn sàng.');
+          }
+          return;
+        }
+        setBusy(labels[job.stage] || 'Đang xử lý…');
+      } catch(e) {if(active) {setBusy(''); setError(`Không đọc được trạng thái: ${(e as Error).message}. Đang thử lại…`);}}
+      if(active) timer = setTimeout(poll, 1000);
+    }
+    void poll();
+    return () => {active = false; clearTimeout(timer);};
+  }, [jobId]);
   useEffect(() => {
     let active = true;
     setPage(null);
@@ -30,18 +83,24 @@ export default function App() {
     if (!file) return;
     setBusy('Đang phân tích và lập chỉ mục…'); setError(''); setNotice('');
     try {
-      const document = await api.upload(file);
-      setDocuments(await api.documents()); selectDocument(document);
-      setNotice(document.status === 'partial'
-        ? `Tài liệu xử lý một phần. Trang cần kiểm tra: ${document.warnings.map(w => w.page).join(', ')}.`
-        : 'Tài liệu đã sẵn sàng.');
-    } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+      const job = await api.submit(file);
+      localStorage.setItem('mldi-upload-job', job.job_id); setJobId(job.job_id);
+    } catch (e) { setError((e as Error).message); setBusy(''); }
   }
   async function ask() {
     if (!selected || !question.trim()) return;
     setBusy('Đang truy xuất bằng chứng…'); setError(''); setHighlight(null);
-    try { setAnswer(await api.query(question, selected.document_id)); }
+    try { setAnswer(await api.query(question, selected.document_id)); setHistory(await api.history(selected.document_id)); }
     catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+  }
+  async function moveDocument() {
+    if(!selected) return;
+    setBusy(archivedView ? 'Đang khôi phục…' : 'Đang chuyển vào lưu trữ…'); setError('');
+    try {
+      if(archivedView) await api.restore(selected.document_id); else await api.archive(selected.document_id);
+      setDocuments(await api.documents(archivedView)); setSelected(null); setAnswer(null); setHistory([]); setHighlight(null);
+      setNotice(archivedView ? 'Đã khôi phục tài liệu.' : 'Đã chuyển tài liệu vào lưu trữ. Có thể khôi phục bất kỳ lúc nào.');
+    } catch(e) {setError((e as Error).message);} finally {setBusy('');}
   }
   function locate(evidence: Evidence) {
     const document = documents.find(d => d.document_id === evidence.document_id);
@@ -56,13 +115,17 @@ export default function App() {
       <aside className="library">
         <h2>Tài liệu</h2>
         <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
-          <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy}
+          <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy || !!jobId || archivedView}
             onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
         </label>
         <p className="subtle">Báo cáo, paper, luận văn và tài liệu kỹ thuật.</p>
-        {documents.map(d => <button disabled={!!busy} key={d.document_id} className={`document ${selected?.document_id === d.document_id ? 'selected' : ''}`}
+        <input className="search" aria-label="Tìm tài liệu" placeholder="Tìm tên tài liệu…" value={search} onChange={e => setSearch(e.target.value)}/>
+        <div className="library-tabs"><button disabled={!!busy || !!jobId} aria-pressed={!archivedView} onClick={() => setArchivedView(false)}>Thư viện</button><button disabled={!!busy || !!jobId} aria-pressed={archivedView} onClick={() => setArchivedView(true)}>Lưu trữ</button></div>
+        {documents.filter(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))).map(d => <button disabled={!!busy} key={d.document_id} className={`document ${selected?.document_id === d.document_id ? 'selected' : ''}`}
           onClick={() => selectDocument(d)}><strong>{d.title}</strong><small>{d.page_count} trang · {d.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</small></button>)}
-        {!documents.length && <p className="empty">Tải tài liệu đầu tiên để bắt đầu.</p>}
+        {!documents.length && <p className="empty">{archivedView ? 'Chưa có tài liệu lưu trữ.' : 'Tải tài liệu đầu tiên để bắt đầu.'}</p>}
+        {documents.length > 0 && !documents.some(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))) && <p className="empty">Không có tài liệu khớp tên.</p>}
+        {selected && <button className="archive-action" disabled={!!busy || !!jobId} onClick={() => void moveDocument()}>{archivedView ? 'Khôi phục tài liệu' : 'Chuyển vào lưu trữ'}</button>}
       </aside>
       <section className="viewer" aria-label="Trang tài liệu">
         <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
@@ -78,12 +141,16 @@ export default function App() {
       <section className="conversation">
         <h2>Hỏi tài liệu</h2><p className="subtle">Câu trả lời hiện trích xuất từ tài liệu và kèm nguồn.</p>
         <form onSubmit={e => {e.preventDefault(); void ask();}}><textarea aria-label="Câu hỏi" placeholder="Bạn muốn tìm điều gì trong tài liệu?" value={question} onChange={e => setQuestion(e.target.value)} disabled={!!busy}/>
-          <button className="primary" disabled={!selected || !question.trim() || !!busy}>Tìm câu trả lời</button></form>
+          <button className="primary" disabled={!selected || !question.trim() || !!busy || !!jobId || archivedView}>Tìm câu trả lời</button></form>
         <div role="status" aria-live="polite">{busy || notice}</div>
+        {jobId && <button disabled={!!busy && !error} onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
+        {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null);}}>{n}</button>)}</div>}
         {error && <p role="alert" className="error">{error}</p>}
         {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
           <h3>Bằng chứng · {answer.evidence.length}</h3>{answer.evidence.map(e => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
             <small>Trang {e.page} · {e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}
+        {selected && <section className="history"><h3>Lịch sử hỏi đáp · {history.length}</h3>{history.length === 0 && <p className="subtle">Chưa có câu hỏi cho tài liệu này.</p>}
+          {history.map(h => <button disabled={!!busy} key={h.query_id} onClick={() => {setQuestion(h.question); setAnswer(h.answer); setHighlight(null);}}><strong>{h.question}</strong><small>{new Date(h.created_at).toLocaleString('vi-VN')}</small></button>)}</section>}
       </section>
     </main>
   </>;

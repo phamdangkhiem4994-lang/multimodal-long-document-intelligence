@@ -83,11 +83,21 @@ khi trả IR. Ghi provenance cho mọi quy tắc/model tạo nội dung hay quan
 | `POST /ingest` | đường dẫn PDF local → DocumentIR |
 | `POST /ingest-and-index` | đường dẫn local → index |
 | `GET /runtime/status` | Provider thực tế, contract version, số tài liệu |
+| `POST /document-jobs` (multipart `file`) | Trả 202 và job_id; xử lý nền trong tiến trình backend |
+| `GET /document-jobs/{id}` | queued/parsing/indexing/ready/partial/failed và kết quả/lỗi |
+| `GET /documents/{id}/history` | Lịch sử hỏi đáp và bằng chứng đã lưu |
+| `POST /documents/{id}/archive` | Ẩn khỏi thư viện hoạt động, giữ dữ liệu |
+| `POST /documents/{id}/restore` | Khôi phục vào thư viện |
 
 Xem `/docs` hoặc `/openapi.json` của backend để biết schema.
 Lỗi: 400 PDF không hợp lệ, 404 tài liệu/trang/source không có, 422 input sai.
 OCR lỗi riêng trang trả `partial`, không âm thầm coi tài liệu là hoàn chỉnh.
-Ingest hiện chạy đồng bộ; giao diện chỉ báo đang xử lý, chưa có phần trăm giả.
+`POST /documents` vẫn chạy đồng bộ để tương thích; giao diện dùng `/document-jobs`
+và polling trạng thái thật. Chưa có phần trăm tiến trình từng trang.
+Lịch sử hỏi đáp, trạng thái job và lưu trữ được lưu tại
+`MLDI_DATA_DIR/application.sqlite`. Job xử lý tuần tự để giới hạn RAM, chỉ hỗ trợ
+một tiến trình backend. Khi backend restart, job đang dở chuyển thành failed;
+cần upload lại, chưa có cơ chế resume OCR từng trang.
 
 ## Git và làm song song
 
@@ -125,8 +135,9 @@ Không commit PDF riêng, embeddings, model, `.env`, cache hoặc thư mục `da
 - Có extractive answer; verifier hiện chỉ kiểm tra ID bằng chứng, chưa kiểm
   chứng nội dung claim. `grounded` chỉ có nghĩa có evidence truy xuất.
 - Viewer hiện render ảnh trang từ PDF, có highlight; chưa dùng PDF.js/text selection.
-- Persistence JSON là baseline; chưa có worker/queue, khóa đồng thời, version
-  tương thích embedding, hay tối ưu corpus lớn.
+- Persistence index JSON là baseline; app có job nền trong tiến trình và khóa
+  xử lý tuần tự. Chưa có queue/worker ngoài tiến trình, version tương thích
+  embedding hay tối ưu corpus lớn.
 - Chưa PaddleOCR/PP-Structure, CLIP/ColPali/ColQwen, VLM, agentic retrieval,
   conversational memory và benchmark laptop.
 
