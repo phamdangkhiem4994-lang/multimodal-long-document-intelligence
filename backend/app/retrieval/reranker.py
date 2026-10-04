@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
+from app.reasoning.answer_selection import selection_bonus
 
 
 class CandidateReranker:
@@ -32,7 +33,7 @@ class CandidateReranker:
     @staticmethod
     def _requested_numbers(query: str) -> set[int]:
         matches = re.findall(
-            r"\b(?:số|câu(?:\s+hỏi)?|mục|bài)\s*(\d{1,3})\b",
+            r"\b(?:số|câu(?:\s+hỏi)?|mục|bài)\s*(\d{1,3})\b(?![-‑–‐]\s*hop)",
             query.lower(),
         )
         return {int(value) for value in matches}
@@ -198,6 +199,9 @@ class CandidateReranker:
                     + 0.04 * number_match
                     + 0.01 * item_level
                 )
+            answer_selection = selection_bonus(query, candidate, retrieval=True)
+            components['answer_selection'] = answer_selection
+            score += answer_selection
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]
@@ -312,6 +316,9 @@ class CrossEncoderReranker:
                     + 0.04 * number_match
                     + 0.01 * item_level
                 )
+            answer_selection = selection_bonus(query, candidate, retrieval=True)
+            components['answer_selection'] = answer_selection
+            score += answer_selection
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]

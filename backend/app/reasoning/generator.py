@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from .answer_selection import focus_tokens, selection_bonus, select_year_cells, select_metric_row, span_matches_constraints
 
 
 class GroundedAnswerGenerator:
@@ -217,7 +218,7 @@ class GroundedAnswerGenerator:
         match = re.search(r"\bsố\s*(\d{1,3})\b", lowered)
         if match is None:
             match = re.search(
-                r"\b(?:câu(?:\s+hỏi)?|mục|bài)\s*(?:lý\s+thuyết\s*)?(\d{1,3})\b",
+                r"\b(?:câu(?:\s+hỏi)?|mục|bài)\s*(?:lý\s+thuyết\s*)?(\d{1,3})\b(?![-‑–‐]\s*hop)",
                 lowered,
             )
         return int(match.group(1)) if match else None
@@ -275,7 +276,7 @@ class GroundedAnswerGenerator:
         query: str,
         evidence: list[dict[str, Any]],
     ) -> str | None:
-        query_tokens = self._tokens(query)
+        query_tokens = focus_tokens(query)
         if not query_tokens:
             return None
 
@@ -284,6 +285,8 @@ class GroundedAnswerGenerator:
             base_score = float(item.get("score", 0.0) or 0.0)
             source_text = item.get("content", "") or item.get("caption", "")
             for span in self._candidate_spans(source_text):
+                if not span_matches_constraints(query, span, item):
+                    continue
                 span_tokens = self._tokens(span)
                 overlap_count = len(query_tokens & span_tokens)
                 if overlap_count == 0:
@@ -291,6 +294,7 @@ class GroundedAnswerGenerator:
                 query_coverage = overlap_count / len(query_tokens)
                 span_precision = overlap_count / max(len(span_tokens), 1)
                 score = 2.0 * query_coverage + 0.5 * span_precision + 0.1 * base_score
+                score += 2.0 * selection_bonus(query, {**item, 'content': span})
                 matches.append((score, -evidence_rank, span))
 
         if not matches:
@@ -316,6 +320,8 @@ class GroundedAnswerGenerator:
     def generate(self, query: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
         pages = sorted({item.get("page") for item in evidence if item.get("page") is not None})
         answer = ""
+        answer_ids = []
+        selected_cells = []
         answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
         if not answer:
             answer = self._answer_who_from_dialogue(query, evidence) or ""
@@ -335,19 +341,30 @@ class GroundedAnswerGenerator:
             answer = str(evidence[0].get("content", "")).strip()
 
         if not answer:
+            table_answer = select_year_cells(query, evidence) or select_metric_row(query, evidence)
+            if table_answer:
+                answer, evidence_id, selected_cells = table_answer
+                answer_ids = [evidence_id]
+
+        if not answer:
             answer = self._best_matching_span(query, evidence) or ""
+            if answer:
+                answer_ids = [item['evidence_id'] for item in evidence
+                              if answer in self._candidate_spans(item.get('content', '') or item.get('caption', ''))][:1]
 
         if not answer:
             snippets = [
                 item.get("content", "") or item.get("caption", "")
                 for item in evidence[:3]
+                if span_matches_constraints(query, item.get('content', '') or item.get('caption', ''), item)
             ]
             answer = " ".join(snippets).strip()
 
         return {
             "answer": answer or "Chưa tìm thấy bằng chứng phù hợp trong tài liệu.",
-            "grounding_status": "grounded" if evidence else "unsupported",
+            "grounding_status": "grounded" if answer else "unsupported",
             "pages": pages,
             "evidence": evidence,
-            "metadata": {"query": query, "generator": "offline-template"},
+            "metadata": {"query": query, "generator": "offline-template",
+                         "answer_evidence_ids": answer_ids, "selected_cells": selected_cells},
         }

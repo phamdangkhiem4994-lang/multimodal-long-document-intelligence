@@ -1,6 +1,7 @@
 """Native PDF layout baseline. Coordinates are PDF points, not image pixels."""
 import re
 import statistics
+from .aligned_tables import extract_aligned_tables
 
 
 def box(rect):
@@ -42,4 +43,7 @@ def extract_tables(page):
                          "content": "\n".join(" | ".join(row) for row in rows),
                          "metadata": {"rows": rows, "format": "row_serialization"},
                          "provenance": ["pdf_native:table"]})
+    for aligned in extract_aligned_tables(page):
+        if not any(aligned['content'] == item['content'] for item in elements):
+            elements.append(aligned)
     return elements

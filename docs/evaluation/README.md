@@ -1,5 +1,8 @@
 # Benchmark offline
 
+Xem [chọn đoạn và ô bảng chứa đáp án](ANSWER-SELECTION.md) để hiểu yêu cầu ingest
+lại PDF và các giới hạn của reader hiện tại.
+
 Chạy từ E:\DACN bằng PowerShell. Mỗi cấu hình chạy trong một process riêng;
 runner tạo index trong RAM và không ghi đè dữ liệu của app.
 Dependency đo RAM: `python -m pip install -e ".[evaluation]"` (cài khi chuẩn bị môi trường).
