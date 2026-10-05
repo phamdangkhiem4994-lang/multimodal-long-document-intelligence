@@ -17,8 +17,7 @@ class ReasoningPipeline:
         claims: list[dict],
     ) -> dict:
         ranked = expand_and_rank_evidence(evidence, seed_ids, hops=2)
-        available_ids = {item["evidence_id"] for item in ranked}
         return {
             "evidence": ranked,
-            "claims": self.verifier.verify(claims, available_ids),
+            "claims": self.verifier.verify(claims, ranked),
         }

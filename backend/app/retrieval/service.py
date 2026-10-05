@@ -158,24 +158,9 @@ class HybridRetrievalService:
     ) -> RetrievalResult:
         if self.indexer is None:
             return RetrievalResult(query=query, metadata={"mode": "empty"})
-        candidate_k = max(top_k * 4, 10)
+        candidate_k = max(top_k * 8, 40)
         requested_pages = self.requested_pages(query)
-        visual_intent = any(
-            phrase in query.lower()
-            for phrase in (
-                "hình",
-                "ảnh",
-                "biểu đồ",
-                "đồ thị",
-                "sơ đồ",
-                "bảng",
-                "figure",
-                "chart",
-                "plot",
-                "table",
-                "visual",
-            )
-        )
+        visual_intent = CandidateReranker._is_visual_query(query)
         sources = {
             "lexical": [
                 hit

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 
+from app.reasoning.answer_selection import select_metric_row, select_year_cells
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.multimodal_reasoner import (
     DisabledMultimodalReasoner,
@@ -9,6 +11,10 @@ from app.reasoning.multimodal_reasoner import (
     has_visual_evidence,
 )
 from app.reasoning.pipeline import ReasoningPipeline
+from app.reasoning.sufficiency import (
+    assess_evidence_sufficiency,
+    unsupported_answer,
+)
 from app.retrieval.service import HybridRetrievalService
 
 
@@ -18,6 +24,15 @@ class QueryPipeline:
         "ai", "bao", "nhiêu", "theo", "trong", "với", "là", "và", "của",
         "the", "is", "are", "what", "who", "which", "where", "how",
     }
+    _MULTIMODAL_PROMPT_ECHO_FRAGMENTS = (
+        "hãy đọc ảnh tài liệu và bằng chứng",
+        "chỉ dùng thông tin được cung cấp",
+        "không chép lại hướng dẫn",
+        "trả lời trực tiếp bằng một câu ngắn",
+    )
+    _PERCENTAGE_QUERY_HINTS = ("phần trăm", "percent", "%")
+    _BILLION_VND_QUERY_HINTS = ("tỷ vnđ", "tỷ vnd", "tỷ đồng")
+    _FORMULA_QUERY_HINTS = ("công thức", "formula", "phương trình", "equation")
 
     def __init__(self, retriever: HybridRetrievalService, *, multimodal_reasoner=None) -> None:
         self.retriever = retriever
@@ -42,6 +57,135 @@ class QueryPipeline:
             text_tokens.update(re.findall(r"\w+", source, flags=re.UNICODE))
         return len(query_tokens & text_tokens) / len(query_tokens)
 
+    @staticmethod
+    def _normalized_words(text: str) -> list[str]:
+        return re.findall(r"\w+", text.casefold(), flags=re.UNICODE)
+
+    @classmethod
+    def _meaningful_words(cls, text: str) -> set[str]:
+        return {
+            token
+            for token in cls._normalized_words(text)
+            if len(token) > 1 and token not in cls._TEXT_SUPPORT_STOPWORDS
+        }
+
+    @staticmethod
+    def _top_evidence_pages(evidence: list[dict], limit: int = 2) -> set[int]:
+        pages: list[int] = []
+        for item in evidence:
+            page = int(item.get("page") or 0)
+            if page <= 0 or page in pages:
+                continue
+            pages.append(page)
+            if len(pages) >= limit:
+                break
+        return set(pages)
+
+    @classmethod
+    def _multimodal_rejection_reason(
+        cls,
+        question: str,
+        candidate: dict,
+        evidence: list[dict],
+    ) -> str | None:
+        answer = str(candidate.get("answer", "") or "").strip()
+        if not answer:
+            return "unsupported_output"
+        if re.search(r"\d{12,}", answer):
+            return "unsupported_output"
+
+        normalized_answer = " ".join(answer.casefold().split())
+        if len(re.findall(r"\[\s*trả\s*lời\s*\]", answer, flags=re.IGNORECASE | re.UNICODE)) >= 2:
+            return "prompt_echo"
+        if any(
+            fragment in normalized_answer
+            for fragment in cls._MULTIMODAL_PROMPT_ECHO_FRAGMENTS
+        ):
+            return "prompt_echo"
+        if re.search(
+            r"\[\s*trang\s+\d+\s*-\s*[\w-]+\s*\]",
+            answer,
+            flags=re.IGNORECASE | re.UNICODE,
+        ):
+            return "prompt_echo"
+
+        question_words = cls._normalized_words(question)
+        answer_words = cls._normalized_words(answer)
+        if answer_words and question_words:
+            normalized_question = " ".join(question_words)
+            normalized_answer_words = " ".join(answer_words)
+            if (
+                len(answer_words) >= 6
+                and len(answer_words) < len(question_words)
+                and normalized_question.startswith(normalized_answer_words)
+            ):
+                return "prompt_echo"
+
+        normalized_question = " ".join(question.casefold().split())
+        if has_visual_evidence(evidence):
+            asks_formula = any(
+                hint in normalized_question for hint in cls._FORMULA_QUERY_HINTS
+            )
+            if asks_formula and not (
+                re.search(r"[=≈≃]", answer)
+                and re.search(r"[+\-*/×÷]", answer)
+            ):
+                return "unsupported_output"
+
+            asks_percentage = any(
+                hint in normalized_question for hint in cls._PERCENTAGE_QUERY_HINTS
+            )
+            if asks_percentage and not (
+                re.search(r"\d(?:[\d.,]*\d)?\s*%", answer)
+                or "phần trăm" in normalized_answer
+                or "percent" in normalized_answer
+            ):
+                return "unsupported_output"
+
+            asks_billion_vnd = any(
+                hint in normalized_question for hint in cls._BILLION_VND_QUERY_HINTS
+            )
+            if asks_billion_vnd and not (
+                re.search(r"\d", answer)
+                and any(unit in normalized_answer for unit in ("tỷ", "vnđ", "vnd"))
+            ):
+                return "unsupported_output"
+            sequence_similarity = SequenceMatcher(
+                None,
+                normalized_question,
+                normalized_answer_words,
+            ).ratio()
+            question_set = set(question_words)
+            answer_set = set(answer_words)
+            answer_overlap = len(answer_set & question_set) / max(1, len(answer_set))
+            novel_words = answer_set - question_set
+            if sequence_similarity >= 0.90 or (
+                answer_overlap >= 0.90
+                and len(novel_words) <= 1
+                and len(answer_words) >= max(3, int(len(question_words) * 0.75))
+            ):
+                return "prompt_echo"
+
+        answer_meaningful = cls._meaningful_words(answer)
+        if len(answer_meaningful) < 3:
+            return None
+
+        support_text = " ".join(
+            str(part)
+            for item in evidence
+            for part in (
+                item.get("content", ""),
+                item.get("caption", ""),
+                " ".join(str(value) for value in item.get("context_path", []) or []),
+            )
+            if part
+        )
+        support_words = cls._meaningful_words(question) | cls._meaningful_words(support_text)
+        overlap = len(answer_meaningful & support_words) / len(answer_meaningful)
+        if overlap < 0.20:
+            return "unsupported_output"
+        return None
+
     def run(
         self,
         question: str,
@@ -51,6 +195,24 @@ class QueryPipeline:
         claims: list[dict] | None = None,
     ) -> dict:
         retrieval = self.retriever.search(question, top_k=top_k, document_id=document_id)
+        # Explicit conjunctions separate independently answerable clauses.
+        # Retain the original seeds (including selected tables) and add a bounded
+        # number of clause hits before evidence-graph expansion.
+        subqueries = [
+            part.strip()
+            for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", question, flags=re.IGNORECASE)
+            if len(part.split()) >= 4
+        ]
+        if 1 < len(subqueries) <= 3:
+            combined = {item["evidence_id"]: item for item in retrieval.evidence}
+            for subquery in subqueries:
+                clause_result = self.retriever.search(
+                    subquery, top_k=min(top_k, 3), document_id=document_id
+                )
+                for item in clause_result.evidence:
+                    combined.setdefault(item["evidence_id"], item)
+            retrieval.evidence = list(combined.values())
+            retrieval.metadata["subqueries"] = subqueries
         expanded = self.retriever.expand(retrieval.evidence)
         seed_ids = [item["evidence_id"] for item in retrieval.evidence]
         requested_pages = set()
@@ -68,16 +230,73 @@ class QueryPipeline:
                 page_ids = {item["evidence_id"] for item in page_evidence}
                 seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
         context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
+        sufficiency = assess_evidence_sufficiency(question, context["evidence"])
+        supplemental_retrieval = False
+        if not sufficiency["sufficient"]:
+            supplemental = self.retriever.search(
+                question,
+                top_k=max(top_k * 2, 10),
+                document_id=document_id,
+            )
+            combined = {
+                item["evidence_id"]: item
+                for item in [*retrieval.evidence, *supplemental.evidence]
+            }
+            expanded = self.retriever.expand(list(combined.values()))
+            seed_ids = list(combined)
+            if requested_pages and document_id is not None:
+                page_evidence = [
+                    item
+                    for item in expanded
+                    if int(item.get("page") or 0) in requested_pages
+                ]
+                if page_evidence:
+                    expanded = page_evidence
+                    page_ids = {item["evidence_id"] for item in page_evidence}
+                    seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
+            context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
+            sufficiency = assess_evidence_sufficiency(question, context["evidence"])
+            supplemental_retrieval = True
+            retrieval.metadata["supplemental_top_k"] = max(top_k * 2, 10)
+
+        sufficiency["supplemental_retrieval"] = supplemental_retrieval
+        visual_can_resolve = (
+            getattr(self.multimodal_reasoner, "enabled", False)
+            and has_visual_evidence(context["evidence"])
+        )
+        if not sufficiency["sufficient"] and not visual_can_resolve:
+            answer = unsupported_answer(question, sufficiency)
+            answer["claims"] = context["claims"]
+            answer["metadata"].update({"retrieval": retrieval.metadata})
+            return answer
+        if not sufficiency["sufficient"]:
+            sufficiency["deferred_to_visual_reasoner"] = True
+
         answer = None
         multimodal_error = None
+        multimodal_validation_rejection = None
         text_support = self._text_support_coverage(question, context["evidence"])
         visual_intent = bool(retrieval.metadata.get("visual_intent"))
-        needs_visual_reasoning = visual_intent or text_support < 0.65
+        structured_table_answer = (
+            select_year_cells(question, context["evidence"])
+            or select_metric_row(question, context["evidence"])
+        )
+        needs_visual_reasoning = (
+            visual_intent or text_support < 0.65
+        ) and structured_table_answer is None
         multimodal_evidence = context["evidence"]
-        if needs_visual_reasoning and requested_pages and document_id is not None:
+        visual_pages = set(requested_pages)
+        if (
+            needs_visual_reasoning
+            and not visual_pages
+            and visual_intent
+            and not has_visual_evidence(multimodal_evidence)
+        ):
+            visual_pages = self._top_evidence_pages(multimodal_evidence)
+        if needs_visual_reasoning and visual_pages and document_id is not None:
             render_fn = getattr(self.retriever, "page_render_evidence", None)
             if callable(render_fn):
-                page_renders = render_fn(document_id, requested_pages)
+                page_renders = render_fn(document_id, visual_pages)
                 existing = {item["evidence_id"] for item in multimodal_evidence}
                 multimodal_evidence = [
                     *[item for item in page_renders if item["evidence_id"] not in existing],
@@ -89,15 +308,41 @@ class QueryPipeline:
             and has_visual_evidence(multimodal_evidence)
         ):
             try:
-                answer = self.multimodal_reasoner.generate(question, multimodal_evidence)
+                candidate = self.multimodal_reasoner.generate(question, multimodal_evidence)
+                if candidate:
+                    multimodal_validation_rejection = self._multimodal_rejection_reason(
+                        question,
+                        candidate,
+                        multimodal_evidence,
+                    )
+                    if multimodal_validation_rejection is None:
+                        answer = candidate
             except Exception as exc:
                 multimodal_error = str(exc)
+
+        if not answer and not sufficiency["sufficient"]:
+            answer = unsupported_answer(question, sufficiency)
+            if multimodal_error:
+                answer["metadata"]["multimodal_fallback"] = multimodal_error
+            if multimodal_validation_rejection:
+                answer["metadata"]["multimodal_validation_rejection"] = (
+                    multimodal_validation_rejection
+                )
+            answer["metadata"]["multimodal_text_support"] = round(text_support, 3)
+            answer["claims"] = context["claims"]
+            answer["metadata"].update({"retrieval": retrieval.metadata})
+            return answer
 
         if not answer:
             answer = self.generator.generate(question, context["evidence"])
         if multimodal_error:
             answer["metadata"]["multimodal_fallback"] = multimodal_error
+        if multimodal_validation_rejection:
+            answer["metadata"]["multimodal_validation_rejection"] = (
+                multimodal_validation_rejection
+            )
         answer["metadata"]["multimodal_text_support"] = round(text_support, 3)
+        answer["metadata"]["evidence_sufficiency"] = sufficiency
         answer["claims"] = context["claims"]
         answer["metadata"].update({"retrieval": retrieval.metadata})
         return answer

@@ -87,6 +87,11 @@ class CandidateReranker:
     @staticmethod
     def _is_visual_query(query: str) -> bool:
         lowered = query.lower()
+        # A knowledge graph is a retrieval method, not necessarily an image.
+        # Keep explicit figure/chart requests even when they discuss a KG.
+        lowered = re.sub(r"\bđồ thị\s+tri thức\b|\bknowledge\s+graph\b", "", lowered)
+        if any(term in lowered for term in ("tra cứu", "truy xuất", "keyword search", "retrieval")):
+            lowered = lowered.replace("đồ thị", "")
         return any(
             phrase in lowered
             for phrase in (
@@ -101,6 +106,10 @@ class CandidateReranker:
                 "plot",
                 "table",
                 "visual",
+                "công thức",
+                "formula",
+                "phương trình",
+                "equation",
             )
         )
 

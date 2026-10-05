@@ -72,6 +72,96 @@ class TransformersVLMBackend:
             return inputs.to(device)
         return inputs
 
+    @staticmethod
+    def normalize_generation_token_ids(processor: Any, model: Any) -> dict[str, int]:
+        """Use tokenizer ids for generation and mirror them onto model configs.
+
+        Some SmolVLM checkpoints carry a stale top-level ``pad_token_id`` even
+        though the tokenizer/text config use the correct value. Generation must
+        follow the tokenizer because that is the vocabulary actually decoded.
+        """
+        tokenizer = getattr(processor, "tokenizer", None)
+        if tokenizer is None:
+            return {}
+
+        try:
+            vocab_size = len(tokenizer)
+        except TypeError:
+            vocab_size = None
+
+        token_ids: dict[str, int] = {}
+        for name in ("pad_token_id", "eos_token_id"):
+            value = getattr(tokenizer, name, None)
+            if not isinstance(value, int):
+                continue
+            if vocab_size is not None and not 0 <= value < vocab_size:
+                continue
+            token_ids[name] = value
+
+        configs = [
+            getattr(model, "config", None),
+            getattr(getattr(model, "config", None), "text_config", None),
+            getattr(model, "generation_config", None),
+        ]
+        for config in configs:
+            if config is None:
+                continue
+            for name, value in token_ids.items():
+                setattr(config, name, value)
+        return token_ids
+
+    @staticmethod
+    def focused_instruction(question: str) -> str:
+        normalized = question.casefold()
+        if any(term in normalized for term in ("công thức", "formula", "phương trình", "equation")):
+            return (
+                "Read the document image carefully. Return only the exact mathematical "
+                "formula requested. Do not copy headings, instructions, or surrounding text."
+            )
+        if any(
+            term in normalized
+            for term in (
+                "bao nhiêu",
+                "phần trăm",
+                "percent",
+                "%",
+                "tỷ vnđ",
+                "tỷ vnd",
+                "tỷ đồng",
+                "biểu đồ",
+                "chart",
+            )
+        ):
+            return (
+                "Read the chart or table in the image carefully. Find the exact label asked "
+                "in the question and return only its requested numeric value(s), including "
+                "the unit or %. Ignore page titles and headers."
+            )
+        return (
+            "Read the document image carefully and answer the question directly in Vietnamese. "
+            "Use only the supplied evidence and do not copy page headings or instructions."
+        )
+
+    @staticmethod
+    def generation_budget(question: str, max_new_tokens: int) -> int:
+        normalized = question.casefold()
+        focused = any(
+            term in normalized
+            for term in (
+                "công thức",
+                "formula",
+                "phương trình",
+                "equation",
+                "bao nhiêu",
+                "phần trăm",
+                "percent",
+                "%",
+                "biểu đồ",
+                "chart",
+            )
+        )
+        return min(max_new_tokens, 64) if focused else max_new_tokens
+
     def _load(self):
         if self._processor is not None and self._model is not None:
             return self._processor, self._model
@@ -99,11 +189,7 @@ class TransformersVLMBackend:
             local_files_only=True,
             torch_dtype="auto",
         )
-        tokenizer = getattr(processor, "tokenizer", None)
-        generation_config = getattr(model, "generation_config", None)
-        if tokenizer is not None and generation_config is not None:
-            generation_config.pad_token_id = tokenizer.pad_token_id
-            generation_config.eos_token_id = tokenizer.eos_token_id
+        self.normalize_generation_token_ids(processor, model)
         if self.device and self.device != "cpu":
             try:
                 model = model.to(self.device)
@@ -145,13 +231,14 @@ class TransformersVLMBackend:
 
         processor, model = self._load()
         decoded_images = self._decode_images(images)
+        task_instruction = self.focused_instruction(question)
+        compact_context = context[:2400]
         instruction = (
-            "Hãy đọc ảnh tài liệu và bằng chứng văn bản bên dưới để trả lời câu hỏi. "
-            "Chỉ dùng thông tin được cung cấp, không tự bịa. Nếu thiếu dữ liệu, trả lời "
-            "'Chưa đủ bằng chứng'. Không chép lại hướng dẫn, mã bằng chứng hay toàn bộ nội dung tài liệu.\n\n"
-            f"BẰNG CHỨNG:\n{context}\n\n"
-            f"CÂU HỎI: {question}\n"
-            "Chỉ trả lời trực tiếp bằng một câu ngắn.\nTRẢ LỜI:"
+            f"{task_instruction}\n"
+            "If the image does not contain the answer, reply exactly: Chưa đủ bằng chứng.\n"
+            f"Question: {question}\n"
+            f"Optional OCR/text evidence:\n{compact_context}\n"
+            "Answer:"
         )
         content = [{"type": "image", "image": image} for image in decoded_images]
         content.append({"type": "text", "text": instruction})
@@ -162,6 +249,7 @@ class TransformersVLMBackend:
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
+            processor_kwargs={"text_kwargs": {"padding": False}},
         )
         inputs = self.move_inputs(
             inputs,
@@ -172,13 +260,10 @@ class TransformersVLMBackend:
         input_length = int(inputs["input_ids"].shape[-1])
         generation_kwargs = {
             "do_sample": False,
-            "max_new_tokens": max_new_tokens,
+            "max_new_tokens": self.generation_budget(question, max_new_tokens),
             "repetition_penalty": 1.05,
         }
-        tokenizer = getattr(processor, "tokenizer", None)
-        if tokenizer is not None:
-            generation_kwargs["pad_token_id"] = tokenizer.pad_token_id
-            generation_kwargs["eos_token_id"] = tokenizer.eos_token_id
+        generation_kwargs.update(self.normalize_generation_token_ids(processor, model))
         with torch.inference_mode():
             generated = model.generate(**inputs, **generation_kwargs)
         generated = generated[:, input_length:]

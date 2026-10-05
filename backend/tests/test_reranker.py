@@ -12,6 +12,16 @@ def _candidate(evidence_id, content, fusion):
     }
 
 
+def test_knowledge_graph_reasoning_is_not_chart_intent():
+    query = "Đóng góp dùng đồ thị để khắc phục tra cứu từ khóa được kết quả thực nghiệm hỗ trợ không?"
+    assert not CandidateReranker._is_visual_query(query)
+    assert not CandidateReranker._is_visual_query("Knowledge graph reasoning results")
+    assert not CandidateReranker._is_visual_query("Hiệu năng của đồ thị tri thức ra sao?")
+    assert CandidateReranker._is_visual_query("Đọc đồ thị biểu diễn hiệu năng theo thời gian")
+    assert CandidateReranker._is_visual_query("Trong hình minh họa đồ thị tri thức có những nút nào?")
+
+
+
 def test_cross_encoder_reranker_loads_local_model_and_reorders_candidates(tmp_path):
     calls = []
 
@@ -392,3 +402,30 @@ def test_heuristic_reranker_uses_visual_score_for_visual_queries():
     ranked = reranker.rerank("show the revenue chart", [visual, prose], top_k=2)
 
     assert ranked[0]["evidence_id"] == "figure"
+
+
+def test_heuristic_reranker_treats_formula_question_as_visual():
+    reranker = CandidateReranker()
+    formula = {
+        **_candidate("formula", "", 0.74),
+        "type": "formula",
+        "caption": "F1-score",
+        "component_scores": {"fusion": 0.74, "visual": 1.0},
+    }
+    prose = {
+        **_candidate(
+            "prose",
+            "Precision, Recall và F1-score là các chỉ số dùng để đánh giá mô hình.",
+            0.82,
+        ),
+        "type": "text",
+        "component_scores": {"fusion": 0.82, "visual": 0.0},
+    }
+
+    ranked = reranker.rerank(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        [formula, prose],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "formula"

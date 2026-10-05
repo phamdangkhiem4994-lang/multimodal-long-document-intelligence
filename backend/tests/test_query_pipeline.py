@@ -4,6 +4,7 @@ from app.api.main import app, reset_index
 from app.api import main as api_main
 from app.indexing.indexer import HierarchicalIndexer
 from app.query.pipeline import QueryPipeline
+from app.reasoning.sufficiency import assess_evidence_sufficiency
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import CandidateReranker
 from app.retrieval.service import RetrievalResult
@@ -68,6 +69,85 @@ def test_hybrid_retrieval_fuses_sources_and_preserves_provenance():
     assert first["page"] == 11
     assert first["bbox"]["x0"] == 10
     assert first["component_scores"]["fusion"] > 0
+
+
+def test_knowledge_graph_query_keeps_text_retrieval_intent():
+    indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
+    indexer.index(sample_document())
+    result = HybridRetrievalService(indexer).search(
+        "Dùng đồ thị để khắc phục tra cứu từ khóa có được kết quả thực nghiệm hỗ trợ không?"
+    )
+    assert result.metadata["visual_intent"] is False
+
+
+def test_compound_question_recovers_evidence_for_second_clause():
+    introduction = {"evidence_id": "intro", "page": 2, "type": "text",
+                    "content": "Đồ thị hỗ trợ tra cứu từ khóa.", "score": 0.8}
+    results = {"evidence_id": "results", "page": 7, "type": "text",
+               "content": "Hiệu năng suy luận giảm từ 97% xuống 81% khi độ sâu tăng.", "score": 0.7}
+
+    class ClauseRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            hits = [results] if query.startswith("khi suy luận") else [introduction]
+            return RetrievalResult(query=query, evidence=hits)
+
+        def expand(self, evidence):
+            return evidence
+
+    answer = QueryPipeline(ClauseRetriever()).run(
+        "Đồ thị hỗ trợ tra cứu từ khóa thế nào, và khi suy luận sâu hơn thì hiệu năng ra sao?"
+    )
+    assert 7 in answer["pages"]
+    assert "results" in [item["evidence_id"] for item in answer["evidence"]]
+    assert len(answer["metadata"]["retrieval"]["subqueries"]) == 2
+
+
+def test_hybrid_retrieval_keeps_deep_table_candidate_eligible_for_reranking():
+    class DeepTableIndexer:
+        def __init__(self):
+            self.lexical_hits = [
+                {
+                    "id": f"distractor-{index}",
+                    "evidence_id": f"distractor-{index}",
+                    "document_id": "annual-report",
+                    "page": 30 + index,
+                    "type": "text",
+                    "content": "Doanh thu tổng quan.",
+                    "score": 1.0 - index * 0.01,
+                }
+                for index in range(23)
+            ]
+            self.lexical_hits.append(
+                {
+                    "id": "revenue-table",
+                    "evidence_id": "revenue-table",
+                    "document_id": "annual-report",
+                    "page": 11,
+                    "type": "table",
+                    "content": "Doanh thu 2023 100; doanh thu 2024 130.",
+                    "metadata": {
+                        "rows": [
+                            ["Chỉ tiêu", "2023", "2024"],
+                            ["Doanh thu", "100", "130"],
+                        ]
+                    },
+                    "score": 0.70,
+                }
+            )
+
+        def search_text(self, query, top_k, document_id=None):
+            return self.lexical_hits[:top_k]
+
+        def search_vector(self, query, top_k, document_id=None):
+            return []
+
+    result = HybridRetrievalService(DeepTableIndexer()).search(
+        "Dựa vào bảng, doanh thu năm 2024 tăng bao nhiêu so với 2023?",
+        top_k=5,
+        document_id="annual-report",
+    )
+
+    assert any(item["evidence_id"] == "revenue-table" for item in result.evidence)
 
 
 def test_explicit_page_anchor_prioritizes_evidence_from_requested_page():
@@ -224,6 +304,119 @@ def test_query_pipeline_skips_vlm_when_text_strongly_supports_nonvisual_question
     assert result["metadata"]["multimodal_text_support"] >= 0.65
 
 
+def test_query_pipeline_skips_vlm_when_structured_table_can_select_requested_year_cells():
+    document = {
+        "document_id": "annual-report-table",
+        "pages": [
+            {
+                "number": 56,
+                "width": 1000,
+                "height": 1400,
+                "elements": [
+                    {
+                        "element_id": "revenue-table",
+                        "type": "table",
+                        "page": 56,
+                        "caption": "Bảng kết quả kinh doanh",
+                        "content": "Tổng doanh thu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+                        "metadata": {
+                            "unit": "tỷ VNĐ",
+                            "rows": [
+                                ["Chỉ tiêu", "2023", "2024"],
+                                ["Tổng doanh thu", "52.618", "62.849"],
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM should not replace deterministic structured-table selection")
+
+    reasoner = ExplodingReasoner()
+    result = QueryPipeline(
+        HybridRetrievalService(indexer), multimodal_reasoner=reasoner
+    ).run(
+        "Trong bảng, tổng doanh thu năm 2023 và 2024 là bao nhiêu?",
+        document_id="annual-report-table",
+        top_k=4,
+    )
+
+    assert result["metadata"]["generator"] == "offline-template"
+    assert "2023: 52.618 tỷ VNĐ" in result["answer"]
+    assert "2024: 62.849 tỷ VNĐ" in result["answer"]
+    assert len(result["metadata"]["selected_cells"]) == 2
+    assert reasoner.called is False
+
+
+def test_query_pipeline_skips_vlm_when_structured_table_can_select_metric_row():
+    document = {
+        "document_id": "paper-table",
+        "pages": [
+            {
+                "number": 7,
+                "width": 1000,
+                "height": 1400,
+                "elements": [
+                    {
+                        "element_id": "depth-table",
+                        "type": "table",
+                        "page": 7,
+                        "caption": "Bảng 3. Thực nghiệm theo độ sâu suy luận",
+                        "content": "1-hop | 93 | 110\n2-hop | 87 | 150\n3-hop | 81 | 190",
+                        "metadata": {
+                            "rows": [
+                                ["Loại câu hỏi", "F1-score (%)", "Thời gian TB (ms)"],
+                                ["1-hop", "93", "110"],
+                                ["2-hop", "87", "150"],
+                                ["3-hop", "81", "190"],
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM should not replace deterministic structured-table selection")
+
+    reasoner = ExplodingReasoner()
+    result = QueryPipeline(
+        HybridRetrievalService(indexer), multimodal_reasoner=reasoner
+    ).run(
+        "Ở Bảng 3, câu hỏi 3-hop có F1-score và thời gian là bao nhiêu?",
+        document_id="paper-table",
+        top_k=4,
+    )
+
+    assert result["metadata"]["generator"] == "offline-template"
+    assert "F1-score (%): 81" in result["answer"]
+    assert "Thời gian TB (ms): 190" in result["answer"]
+    assert len(result["metadata"]["selected_cells"]) == 2
+    assert reasoner.called is False
+
+
 def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
     document = {
         "document_id": "ocr-dialogue",
@@ -313,6 +506,145 @@ def test_query_pipeline_reports_unsupported_when_nothing_matches():
 
     assert result["grounding_status"] == "unsupported"
     assert result["evidence"] == []
+
+
+def test_query_pipeline_refuses_metric_when_requested_year_is_missing():
+    document = {
+        "document_id": "annual-report",
+        "pages": [
+            {
+                "number": 11,
+                "elements": [
+                    {
+                        "element_id": "audited-revenue",
+                        "type": "text",
+                        "page": 11,
+                        "content": (
+                            "Báo cáo tài chính hợp nhất đã được kiểm toán. "
+                            "Doanh thu FPT năm 2024 đạt 62.849 tỷ VNĐ."
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        "Báo cáo thường niên 2024 công bố doanh thu thực hiện, "
+        "đã kiểm toán của FPT năm 2027 là bao nhiêu?",
+        document_id="annual-report",
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert "2027" in result["answer"]
+    assert result["metadata"]["evidence_sufficiency"]["missing"]
+
+
+def test_sufficiency_does_not_treat_page_numbers_or_another_year_as_the_requested_value():
+    assessment = assess_evidence_sufficiency(
+        (
+            "Báo cáo thường niên 2024 công bố doanh thu thực hiện, đã kiểm toán "
+            "của FPT năm 2027 là bao nhiêu?"
+        ),
+        [
+            {
+                "type": "text",
+                "content": (
+                    "02 37 BÁO CÁO THƯỜNG NIÊN 2024. "
+                    "Ban Kiểm soát nhiệm kỳ 2022-2027."
+                ),
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+    assert "năm 2027" in assessment["missing"]
+
+
+def test_query_pipeline_refuses_quantitative_unit_when_measurement_is_missing():
+    document = {
+        "document_id": "paper",
+        "pages": [
+            {
+                "number": 6,
+                "elements": [
+                    {
+                        "element_id": "training-note",
+                        "type": "text",
+                        "page": 6,
+                        "content": (
+                            "Mô hình được huấn luyện trên GPU trong 20 epoch "
+                            "và được đánh giá trên tập dữ liệu 8 GB tiếng Việt. "
+                            "Tài liệu không nêu mức bộ nhớ khi huấn luyện."
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        "Nghiên cứu công bố mức VRAM GPU cao nhất khi huấn luyện mô hình "
+        "là bao nhiêu GB?",
+        document_id="paper",
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert "GB" in result["answer"] or "VRAM" in result["answer"]
+
+
+def test_query_pipeline_retries_with_more_evidence_before_refusing():
+    class ProgressiveRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            evidence = [
+                {
+                    "evidence_id": "generic-revenue",
+                    "document_id": "annual-report",
+                    "page": 40,
+                    "type": "text",
+                    "content": "Doanh thu là chỉ tiêu tài chính quan trọng.",
+                    "score": 0.9,
+                }
+            ]
+            if top_k > 5:
+                evidence.append(
+                    {
+                        "evidence_id": "revenue-table",
+                        "document_id": "annual-report",
+                        "page": 11,
+                        "type": "table",
+                        "content": "Doanh thu 2023 100; doanh thu 2024 130.",
+                        "metadata": {
+                            "rows": [
+                                ["Chỉ tiêu", "2023", "2024"],
+                                ["Doanh thu", "100", "130"],
+                            ]
+                        },
+                        "score": 0.8,
+                    }
+                )
+            return RetrievalResult(
+                query=query,
+                evidence=evidence[:top_k],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    result = QueryPipeline(ProgressiveRetriever()).run(
+        "Doanh thu năm 2024 là bao nhiêu so với 2023?",
+        document_id="annual-report",
+        top_k=5,
+    )
+
+    assert result["grounding_status"] == "grounded"
+    assert "2024: 130" in result["answer"]
+    assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
 
 
 def test_index_and_query_api_run_end_to_end():
@@ -569,6 +901,103 @@ class StaticRetriever:
         return list(evidence)
 
 
+def test_hybrid_retrieval_marks_formula_question_as_visual_intent():
+    class EmptyIndexer:
+        def search_text(self, query, top_k, document_id=None):
+            return []
+
+        def search_vector(self, query, top_k, document_id=None):
+            return []
+
+        def search_visual(self, query, top_k, document_id=None):
+            return []
+
+    result = HybridRetrievalService(EmptyIndexer()).search(
+        "Công thức F1 được viết thế nào theo Precision P và Recall R?",
+        top_k=3,
+        document_id="paper",
+    )
+
+    assert result.metadata["visual_intent"] is True
+
+
+def test_query_pipeline_renders_retrieved_page_for_visual_question_without_explicit_page():
+    class PageRenderingRetriever:
+        def __init__(self):
+            self.rendered_pages = []
+
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[
+                    {
+                        "evidence_id": "chart-title",
+                        "document_id": "annual-report",
+                        "page": 53,
+                        "type": "text",
+                        "content": (
+                            "Tỷ trọng doanh thu theo ngành của Dịch vụ CNTT "
+                            "cho thị trường nước ngoài - Logistic"
+                        ),
+                        "score": 0.95,
+                        "provenance": ["lexical"],
+                    }
+                ],
+                metadata={"visual_intent": True},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+        @staticmethod
+        def requested_pages(query):
+            return set()
+
+        def page_render_evidence(self, document_id, pages):
+            self.rendered_pages.append(set(pages))
+            return [
+                {
+                    "evidence_id": "annual-report:page:53:visual",
+                    "document_id": document_id,
+                    "page": 53,
+                    "type": "page_image",
+                    "content": "Tỷ trọng doanh thu theo ngành",
+                    "caption": "Trang 53",
+                    "bbox": {"x0": 0, "y0": 0, "x1": 1000, "y1": 1400},
+                    "provenance": ["visual:page_render"],
+                }
+            ]
+
+    class FakeMultimodalReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, question, evidence):
+            self.calls.append((question, evidence))
+            return {
+                "answer": "Logistic chiếm 15,7%.",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [53],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    retriever = PageRenderingRetriever()
+    reasoner = FakeMultimodalReasoner()
+    result = QueryPipeline(retriever, multimodal_reasoner=reasoner).run(
+        "Trong biểu đồ tỷ trọng doanh thu theo ngành, Logistic chiếm bao nhiêu phần trăm?",
+        document_id="annual-report",
+    )
+
+    assert result["answer"] == "Logistic chiếm 15,7%."
+    assert retriever.rendered_pages == [{53}]
+    assert reasoner.calls
+    assert reasoner.calls[0][1][0]["type"] == "page_image"
+
+
 def _visual_evidence():
     return {
         "evidence_id": "chart-1",
@@ -609,6 +1038,181 @@ def test_query_pipeline_uses_multimodal_reasoner_for_visual_evidence():
     assert result["metadata"]["generator"] == "fake-vlm"
     assert result["evidence"][0]["evidence_id"] == "chart-1"
     assert reasoner.calls[0][0].startswith("Biểu đồ")
+
+
+def test_query_pipeline_does_not_refuse_before_enabled_vlm_can_read_visual_measurement():
+    class FakeMultimodalReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": "VRAM cao nhất là 24 GB.",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    visual = {
+        **_visual_evidence(),
+        "caption": "Biểu đồ mức VRAM GPU khi huấn luyện",
+    }
+    result = QueryPipeline(
+        StaticRetriever([visual]),
+        multimodal_reasoner=FakeMultimodalReasoner(),
+    ).run("Biểu đồ cho biết mức VRAM GPU cao nhất là bao nhiêu GB?")
+
+    assert result["grounding_status"] == "grounded"
+    assert result["answer"] == "VRAM cao nhất là 24 GB."
+    assert result["metadata"]["generator"] == "fake-vlm"
+
+
+def test_query_pipeline_rejects_vlm_prompt_echo_for_visual_measurement():
+    question = "Biểu đồ cho biết mức VRAM GPU cao nhất là bao nhiêu GB?"
+
+    class EchoingMultimodalReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": question,
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "echo-vlm"},
+            }
+
+    visual = {
+        **_visual_evidence(),
+        "caption": "Biểu đồ mức VRAM GPU khi huấn luyện",
+    }
+    result = QueryPipeline(
+        StaticRetriever([visual]),
+        multimodal_reasoner=EchoingMultimodalReasoner(),
+    ).run(question)
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["metadata"]["multimodal_validation_rejection"] == "prompt_echo"
+
+
+def test_multimodal_validation_rejects_real_instruction_context_and_truncated_question_echoes():
+    question = (
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả "
+        "đến đâu trước khi hiển thị cho người dùng?"
+    )
+    evidence = [
+        {
+            **_visual_evidence(),
+            "content": "Neo4j trả kết quả truy vấn cho module xử lý kết quả.",
+        }
+    ]
+    echoed_answers = [
+        "Trả lời trực tiếp bằng một câu ngắn.",
+        "Hãy đọc ảnh tài liệu và bằng chứng vài định dạng câu hỏi.\n\n[Trang 1 - text] Hãy",
+        "[Trang 56 - text] Năm 2024, nhờ những nỗ lực không ngừng của đội ngũ nghiên cứu và",
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả",
+    ]
+
+    for answer in echoed_answers:
+        reason = QueryPipeline._multimodal_rejection_reason(
+            question,
+            {"answer": answer},
+            evidence,
+        )
+        assert reason == "prompt_echo", answer
+
+
+def test_multimodal_validation_rejects_repeated_answer_template_spam():
+    reason = QueryPipeline._multimodal_rejection_reason(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        {"answer": "[Trả lời]\n[Trả lời]\n[Trả lời]"},
+        [{**_visual_evidence(), "type": "page_image"}],
+    )
+
+    assert reason == "prompt_echo"
+
+
+def test_multimodal_validation_rejects_chart_header_without_requested_units():
+    evidence = [{**_visual_evidence(), "type": "page_image"}]
+
+    percentage_reason = QueryPipeline._multimodal_rejection_reason(
+        "Ngành Logistic chiếm bao nhiêu phần trăm trong biểu đồ?",
+        {"answer": "Báo cáo của Ban Điều hành về kết quả kinh doanh 2024"},
+        evidence,
+    )
+    mixed_reason = QueryPipeline._multimodal_rejection_reason(
+        "Khối Viễn thông đóng góp bao nhiêu tỷ VNĐ và bao nhiêu phần trăm doanh thu 2024?",
+        {"answer": "Báo cáo Tài chính hợp nhất 2024"},
+        evidence,
+    )
+
+    assert percentage_reason == "unsupported_output"
+    assert mixed_reason == "unsupported_output"
+
+
+def test_multimodal_validation_rejects_formula_answer_without_expression():
+    reason = QueryPipeline._multimodal_rejection_reason(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        {"answer": "Phần chỉ số đánh giá gồm Precision, Recall và F1-score."},
+        [{**_visual_evidence(), "type": "page_image"}],
+    )
+
+    assert reason == "unsupported_output"
+
+
+def test_multimodal_validation_accepts_formula_expression_with_requested_variables():
+    reason = QueryPipeline._multimodal_rejection_reason(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        {"answer": "F1 = 2 * P * R / (P + R)"},
+        [{**_visual_evidence(), "type": "page_image"}],
+    )
+
+    assert reason is None
+
+
+def test_multimodal_validation_rejects_pathological_long_digit_spam():
+    reason = QueryPipeline._multimodal_rejection_reason(
+        "Kết quả thực nghiệm KG và baseline được mô tả thế nào?",
+        {"answer": "Kết quả thực nghiệm KG baseline là 20190000000000000000000000000000000000000000"},
+        [
+            {
+                **_visual_evidence(),
+                "type": "page_image",
+                "content": "Kết quả thực nghiệm KG baseline",
+            }
+        ],
+    )
+
+    assert reason == "unsupported_output"
+
+
+def test_query_pipeline_rejects_obviously_unrelated_vlm_output():
+    class UnsupportedMultimodalReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": "Thời tiết hôm nay có mưa lớn.",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "unsupported-vlm"},
+            }
+
+    visual = {
+        **_visual_evidence(),
+        "caption": "Biểu đồ mức VRAM GPU khi huấn luyện",
+    }
+    result = QueryPipeline(
+        StaticRetriever([visual]),
+        multimodal_reasoner=UnsupportedMultimodalReasoner(),
+    ).run("Biểu đồ cho biết mức VRAM GPU cao nhất là bao nhiêu GB?")
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["metadata"]["multimodal_validation_rejection"] == "unsupported_output"
 
 
 def test_query_pipeline_skips_multimodal_reasoner_for_text_only_evidence():

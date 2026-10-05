@@ -317,6 +317,41 @@ class GroundedAnswerGenerator:
             )
         )
 
+    @staticmethod
+    def _answer_matches_requested_shape(query: str, answer: str) -> bool:
+        lowered_query = query.casefold()
+        lowered_answer = answer.casefold()
+
+        asks_formula = any(
+            hint in lowered_query
+            for hint in ("công thức", "formula", "phương trình", "equation")
+        )
+        if asks_formula and not (
+            re.search(r"[=≈≃]", answer)
+            and re.search(r"[+\-*/×÷]", answer)
+        ):
+            return False
+
+        asks_percentage = any(
+            hint in lowered_query for hint in ("phần trăm", "percent", "%")
+        )
+        if asks_percentage and not (
+            re.search(r"\d(?:[\d.,]*\d)?\s*%", answer)
+            or re.search(r"\d(?:[\d.,]*\d)?\s*(?:phần\s*trăm|percent)", lowered_answer)
+        ):
+            return False
+
+        asks_billion_vnd = any(
+            hint in lowered_query for hint in ("tỷ vnđ", "tỷ vnd", "tỷ đồng")
+        )
+        if asks_billion_vnd and not (
+            re.search(r"\d", answer)
+            and any(unit in lowered_answer for unit in ("tỷ", "vnđ", "vnd"))
+        ):
+            return False
+
+        return True
+
     def generate(self, query: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
         pages = sorted({item.get("page") for item in evidence if item.get("page") is not None})
         answer = ""
@@ -359,6 +394,11 @@ class GroundedAnswerGenerator:
                 if span_matches_constraints(query, item.get('content', '') or item.get('caption', ''), item)
             ]
             answer = " ".join(snippets).strip()
+
+        if answer and not self._answer_matches_requested_shape(query, answer):
+            answer = ""
+            answer_ids = []
+            selected_cells = []
 
         return {
             "answer": answer or "Chưa tìm thấy bằng chứng phù hợp trong tài liệu.",

@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from app.reasoning.multimodal_reasoner import LocalMultimodalReasoner, TransformersVLMBackend
 
 
@@ -21,6 +23,49 @@ def test_vlm_moves_floating_inputs_to_model_dtype_without_casting_token_ids():
 
     assert moved["input_ids"].dtype == torch.int64
     assert moved["pixel_values"].dtype == torch.float16
+
+
+def test_vlm_normalizes_model_generation_tokens_from_tokenizer():
+    class FakeTokenizer:
+        pad_token_id = 2
+        eos_token_id = 49279
+
+        def __len__(self):
+            return 49280
+
+    tokenizer = FakeTokenizer()
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            pad_token_id=128002,
+            eos_token_id=None,
+            text_config=SimpleNamespace(pad_token_id=2, eos_token_id=None),
+        ),
+        generation_config=SimpleNamespace(pad_token_id=128002, eos_token_id=None),
+    )
+
+    token_ids = TransformersVLMBackend.normalize_generation_token_ids(processor, model)
+
+    assert token_ids == {"pad_token_id": 2, "eos_token_id": 49279}
+    assert model.config.pad_token_id == 2
+    assert model.config.eos_token_id == 49279
+    assert model.config.text_config.eos_token_id == 49279
+    assert model.generation_config.pad_token_id == 2
+    assert model.generation_config.eos_token_id == 49279
+
+
+def test_vlm_uses_short_focused_prompts_for_chart_values_and_formulas():
+    chart = TransformersVLMBackend.focused_instruction(
+        "Ngành Logistic chiếm bao nhiêu phần trăm trong biểu đồ?"
+    )
+    formula = TransformersVLMBackend.focused_instruction(
+        "Công thức F1 theo Precision P và Recall R là gì?"
+    )
+
+    assert "numeric value" in chart
+    assert "Ignore page titles and headers" in chart
+    assert "exact mathematical formula" in formula
+    assert TransformersVLMBackend.generation_budget("Biểu đồ này là bao nhiêu?", 256) == 64
 
 
 def test_local_multimodal_reasoner_sends_question_context_and_visual_bytes_to_backend():

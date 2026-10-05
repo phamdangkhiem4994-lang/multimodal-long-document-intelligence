@@ -250,3 +250,60 @@ def test_count_question_keeps_direct_ocr_fact_instead_of_generic_heading():
     )
 
     assert result["answer"] == "Sáng nay 5 sự việc xảy ra cùng lúc."
+
+
+def test_visual_percentage_question_does_not_ground_chart_heading_without_value():
+    evidence = [
+        {
+            "evidence_id": "chart-heading",
+            "page": 53,
+            "type": "text",
+            "score": 0.95,
+            "content": "Tỷ trọng doanh thu theo ngành của Dịch vụ CNTT cho thị trường nước ngoài",
+        }
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Trong biểu đồ tỷ trọng doanh thu theo ngành, Logistic chiếm bao nhiêu phần trăm?",
+        evidence,
+    )
+
+    assert result["grounding_status"] == "unsupported"
+
+
+def test_visual_billion_vnd_question_does_not_ground_chart_heading_without_value():
+    evidence = [
+        {
+            "evidence_id": "chart-heading",
+            "page": 51,
+            "type": "text",
+            "score": 0.95,
+            "content": "Cơ cấu doanh thu theo khối Cơ cấu lợi nhuận trước thuế theo khối",
+        }
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Khối Viễn thông đóng góp bao nhiêu tỷ VNĐ và bao nhiêu phần trăm doanh thu 2024?",
+        evidence,
+    )
+
+    assert result["grounding_status"] == "unsupported"
+
+
+def test_formula_question_does_not_ground_section_heading_without_expression():
+    evidence = [
+        {
+            "evidence_id": "metric-heading",
+            "page": 7,
+            "type": "text",
+            "score": 0.9,
+            "content": "Phần chỉ số đánh giá gồm Precision, Recall và F1-score.",
+        }
+    ]
+
+    result = GroundedAnswerGenerator().generate(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        evidence,
+    )
+
+    assert result["grounding_status"] == "unsupported"
