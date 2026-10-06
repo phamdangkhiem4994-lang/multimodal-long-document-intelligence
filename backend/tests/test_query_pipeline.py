@@ -874,6 +874,102 @@ def test_query_pipeline_reports_unsupported_when_nothing_matches():
     assert result["evidence"] == []
 
 
+def test_query_pipeline_refuses_when_claim_remains_unsupported_after_supplemental_retrieval():
+    evidence = {
+        "evidence_id": "growth-analysis",
+        "document_id": "generic-report",
+        "page": 8,
+        "type": "text",
+        "content": (
+            "Nhóm Hạ tầng được xác định trong phân tích tăng trưởng nhưng không phải "
+            "tác nhân dẫn đầu."
+        ),
+        "score": 0.9,
+    }
+
+    class ContradictingRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[evidence],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, items):
+            return list(items)
+
+    result = QueryPipeline(ContradictingRetriever()).run(
+        "Nhóm Hạ tầng có phải là tác nhân dẫn đầu của tăng trưởng không?",
+        document_id="generic-report",
+        claims=[
+            {
+                "claim_id": "growth-driver",
+                "text": "Nhóm Hạ tầng là tác nhân dẫn đầu của tăng trưởng.",
+                "evidence_ids": ["growth-analysis"],
+            }
+        ],
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["claims"][0]["status"] == "unsupported"
+    assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
+    assert "claim growth-driver" in result["metadata"]["evidence_sufficiency"]["missing"]
+
+
+def test_query_pipeline_recovers_claim_grounding_with_supplemental_evidence():
+    distractor = {
+        "evidence_id": "growth-analysis",
+        "document_id": "generic-report",
+        "page": 8,
+        "type": "text",
+        "content": (
+            "Nhóm Hạ tầng được xem xét trong phân tích tăng trưởng nhưng không phải "
+            "tác nhân dẫn đầu."
+        ),
+        "score": 0.9,
+    }
+    support = {
+        "evidence_id": "management-conclusion",
+        "document_id": "generic-report",
+        "page": 9,
+        "type": "text",
+        "content": "Nhóm Hạ tầng là tác nhân dẫn đầu của tăng trưởng.",
+        "score": 0.8,
+    }
+
+    class ProgressiveClaimRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            evidence = [distractor]
+            if top_k > 5:
+                evidence.append(support)
+            return RetrievalResult(
+                query=query,
+                evidence=evidence,
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, items):
+            return list(items)
+
+    result = QueryPipeline(ProgressiveClaimRetriever()).run(
+        "Nhóm Hạ tầng có phải là tác nhân dẫn đầu của tăng trưởng không?",
+        document_id="generic-report",
+        claims=[
+            {
+                "claim_id": "growth-driver",
+                "text": "Nhóm Hạ tầng là tác nhân dẫn đầu của tăng trưởng.",
+                "evidence_ids": ["growth-analysis", "management-conclusion"],
+            }
+        ],
+    )
+
+    assert result["grounding_status"] == "grounded"
+    assert result["claims"][0]["status"] == "supported"
+    assert result["claims"][0]["evidence_ids"] == ["management-conclusion"]
+    assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
+    assert "Nhóm Hạ tầng là tác nhân dẫn đầu" in result["answer"]
+
+
 def test_query_pipeline_refuses_metric_when_requested_year_is_missing():
     document = {
         "document_id": "annual-report",

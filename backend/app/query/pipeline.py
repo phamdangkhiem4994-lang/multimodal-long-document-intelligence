@@ -86,6 +86,59 @@ class QueryPipeline:
                 break
         return set(pages)
 
+    @staticmethod
+    def _with_claim_grounding(
+        sufficiency: dict,
+        verified_claims: list[dict],
+    ) -> dict:
+        unsupported = [
+            claim
+            for claim in verified_claims
+            if claim.get("status") != "supported"
+        ]
+        if not unsupported:
+            return sufficiency
+
+        merged = dict(sufficiency)
+        missing = list(merged.get("missing", []) or [])
+        unsupported_ids = []
+        for claim in unsupported:
+            claim_id = str(claim.get("claim_id") or "").strip()
+            label = f"claim {claim_id}" if claim_id else "claim chưa được hỗ trợ"
+            if label not in missing:
+                missing.append(label)
+            if claim_id:
+                unsupported_ids.append(claim_id)
+
+        merged["sufficient"] = False
+        merged["missing"] = missing
+        merged["unsupported_claim_ids"] = unsupported_ids
+        return merged
+
+    @staticmethod
+    def _verified_answer_evidence(
+        evidence: list[dict],
+        verified_claims: list[dict],
+    ) -> list[dict]:
+        if not verified_claims:
+            return evidence
+
+        supported_ids = {
+            evidence_id
+            for claim in verified_claims
+            if claim.get("status") == "supported"
+            for evidence_id in claim.get("evidence_ids", []) or []
+        }
+        if not supported_ids:
+            return evidence
+
+        filtered = [
+            item
+            for item in evidence
+            if item.get("evidence_id") in supported_ids
+        ]
+        return filtered or evidence
+
     @classmethod
     def _multimodal_rejection_reason(
         cls,
@@ -242,6 +295,7 @@ class QueryPipeline:
                 seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
         context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
         sufficiency = assess_evidence_sufficiency(question, context["evidence"])
+        sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
         supplemental_retrieval = False
         if not sufficiency["sufficient"]:
             supplemental_top_k = max(top_k * 2, 10)
@@ -282,6 +336,7 @@ class QueryPipeline:
                     seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
             sufficiency = assess_evidence_sufficiency(question, context["evidence"])
+            sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
             supplemental_retrieval = True
             retrieval.metadata["supplemental_top_k"] = supplemental_top_k
 
@@ -301,28 +356,32 @@ class QueryPipeline:
         answer = None
         multimodal_error = None
         multimodal_validation_rejection = None
-        text_support = self._text_support_coverage(question, context["evidence"])
+        answer_evidence = self._verified_answer_evidence(
+            context["evidence"],
+            context["claims"],
+        )
+        text_support = self._text_support_coverage(question, answer_evidence)
         visual_intent = bool(retrieval.metadata.get("visual_intent"))
         structured_table_answer = (
-            select_percentage_point_difference(question, context["evidence"])
-            or select_table_growth(question, context["evidence"])
-            or select_year_cells(question, context["evidence"])
-            or select_metric_row(question, context["evidence"])
+            select_percentage_point_difference(question, answer_evidence)
+            or select_table_growth(question, answer_evidence)
+            or select_year_cells(question, answer_evidence)
+            or select_metric_row(question, answer_evidence)
         )
         if structured_table_answer is None:
             for subquery in subqueries:
                 structured_table_answer = (
-                    select_percentage_point_difference(subquery, context["evidence"])
-                    or select_table_growth(subquery, context["evidence"])
-                    or select_year_cells(subquery, context["evidence"])
-                    or select_metric_row(subquery, context["evidence"])
+                    select_percentage_point_difference(subquery, answer_evidence)
+                    or select_table_growth(subquery, answer_evidence)
+                    or select_year_cells(subquery, answer_evidence)
+                    or select_metric_row(subquery, answer_evidence)
                 )
                 if structured_table_answer is not None:
                     break
         needs_visual_reasoning = (
             visual_intent or text_support < 0.65
         ) and structured_table_answer is None
-        multimodal_evidence = context["evidence"]
+        multimodal_evidence = answer_evidence
         visual_pages = set(requested_pages)
         if (
             needs_visual_reasoning
@@ -372,7 +431,7 @@ class QueryPipeline:
             return answer
 
         if not answer:
-            answer = self.generator.generate(question, context["evidence"])
+            answer = self.generator.generate(question, answer_evidence)
         if multimodal_error:
             answer["metadata"]["multimodal_fallback"] = multimodal_error
         if multimodal_validation_rejection:

@@ -1,6 +1,8 @@
 import pytest
 
 from app.evaluation.benchmark import evaluate_cases
+from app.query.pipeline import QueryPipeline
+from app.retrieval.service import RetrievalResult
 
 
 def test_benchmark_scores_alternate_answers_and_keeps_failures_in_denominator():
@@ -58,3 +60,79 @@ def test_multihop_case_requires_all_evidence_pages_for_full_coverage():
     }])
     assert report['rows'][0]['all_pages_covered'] == 0.0
     assert report['by_category']['multihop']['page_recall'] == 0.5
+
+
+def test_generic_answerability_benchmark_covers_answerable_partial_and_unanswerable():
+    answerable_evidence = {
+        'evidence_id': 'revenue-2025',
+        'document_id': 'generic-report',
+        'page': 3,
+        'type': 'text',
+        'content': 'Revenue in 2025 reached 130 million USD.',
+        'score': 0.9,
+    }
+    partial_evidence = {
+        'evidence_id': 'revenue-2024',
+        'document_id': 'generic-report',
+        'page': 4,
+        'type': 'text',
+        'content': 'Revenue in 2024 reached 100 million USD.',
+        'score': 0.9,
+    }
+
+    class ScenarioRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            lowered = query.casefold()
+            if '2025 revenue' in lowered:
+                evidence = [answerable_evidence]
+            elif '2024 revenue' in lowered:
+                evidence = [partial_evidence]
+            else:
+                evidence = []
+            return RetrievalResult(
+                query=query,
+                evidence=evidence,
+                metadata={'visual_intent': False},
+            )
+
+        def expand(self, items):
+            return list(items)
+
+    report = evaluate_cases(
+        QueryPipeline(ScenarioRetriever()),
+        [
+            {
+                'id': 'answerable',
+                'document_id': 'generic-report',
+                'question': 'What was the 2025 revenue?',
+                'answers': ['Revenue in 2025 reached 130 million USD.'],
+                'pages': [3],
+                'category': 'answerable',
+            },
+            {
+                'id': 'partial',
+                'document_id': 'generic-report',
+                'question': 'What was the 2024 revenue, and what was the 2025 profit?',
+                'answers': ['Not enough evidence for the 2025 profit.'],
+                'pages': [],
+                'answerable': False,
+                'category': 'partially_answerable',
+            },
+            {
+                'id': 'unanswerable',
+                'document_id': 'generic-report',
+                'question': 'What was the 2030 operating margin?',
+                'answers': ['Not enough evidence.'],
+                'pages': [],
+                'answerable': False,
+                'category': 'unanswerable',
+            },
+        ],
+    )
+
+    rows = {row['id']: row for row in report['rows']}
+    assert rows['answerable']['grounding_status'] == 'grounded'
+    assert rows['partial']['grounding_status'] == 'unsupported'
+    assert rows['unanswerable']['grounding_status'] == 'unsupported'
+    assert report['by_category']['partially_answerable']['abstention_accuracy'] == 1.0
+    assert report['by_category']['unanswerable']['abstention_accuracy'] == 1.0

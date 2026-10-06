@@ -11,6 +11,17 @@ _STOPWORDS = {
     "do", "được", "đã", "có", "một", "những", "các", "sau", "khi",
 }
 
+_CLAUSE_BOUNDARIES = {"and", "but", "however", "yet", "và", "nhưng"}
+_NEGATION_SEQUENCES = (
+    ("không", "phải"),
+    ("không", "còn"),
+    ("no", "longer"),
+    ("không",),
+    ("not",),
+    ("never",),
+)
+_NEGATION_FILLERS = {"phải", "còn", "be", "being", "been", "a", "an", "the"}
+
 
 def _evidence_text(item: dict[str, Any]) -> str:
     metadata = item.get("metadata", {}) or {}
@@ -41,6 +52,69 @@ def _tokens(text: str) -> set[str]:
     }
 
 
+def _term_sequence(text: str) -> list[str]:
+    return [
+        token
+        for token in re.findall(r"\w+", text.casefold(), flags=re.UNICODE)
+        if len(token) > 1 and not token.isdigit() and token not in _STOPWORDS
+    ]
+
+
+def _bigrams(tokens: list[str]) -> set[tuple[str, str]]:
+    return set(zip(tokens, tokens[1:]))
+
+
+def _claim_phrases(tokens: list[str]) -> set[tuple[str, ...]]:
+    return {(token,) for token in tokens} | set(_bigrams(tokens))
+
+
+def _negated_phrases(text: str) -> set[tuple[str, ...]]:
+    words = re.findall(r"\w+|[.;,:!?]", text.casefold(), flags=re.UNICODE)
+    negated: set[tuple[str, ...]] = set()
+
+    for index in range(len(words)):
+        matched_length = 0
+        for sequence in _NEGATION_SEQUENCES:
+            if tuple(words[index:index + len(sequence)]) == sequence:
+                matched_length = len(sequence)
+                break
+        if not matched_length:
+            continue
+
+        scope: list[str] = []
+        for token in words[index + matched_length:index + matched_length + 10]:
+            if token in _CLAUSE_BOUNDARIES or token in ".;,:!?":
+                break
+            if (
+                len(token) > 1
+                and not token.isdigit()
+                and token not in _STOPWORDS
+                and token not in _NEGATION_FILLERS
+            ):
+                scope.append(token)
+
+        if scope:
+            negated.add((scope[0],))
+        negated.update(_bigrams(scope[:5]))
+
+    return negated
+
+
+def _has_polarity_conflict(claim_text: str, source: str) -> bool:
+    shared_phrases = _claim_phrases(_term_sequence(claim_text)) & _claim_phrases(
+        _term_sequence(source)
+    )
+    if not shared_phrases:
+        return False
+
+    claim_negated = _negated_phrases(claim_text)
+    source_negated = _negated_phrases(source)
+    return any(
+        (phrase in claim_negated) != (phrase in source_negated)
+        for phrase in shared_phrases
+    )
+
+
 def _numbers(text: str) -> set[str]:
     return {
         token.replace(",", ".")
@@ -51,6 +125,9 @@ def _numbers(text: str) -> set[str]:
 def _content_supports(claim_text: str, item: dict[str, Any]) -> bool:
     source = _evidence_text(item)
     if not source.strip():
+        return False
+
+    if _has_polarity_conflict(claim_text, source):
         return False
 
     claim_numbers = _numbers(claim_text)

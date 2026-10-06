@@ -60,6 +60,81 @@ def test_claim_verification_rejects_linked_evidence_that_contradicts_claim_conte
     assert result["evidence_ids"] == []
 
 
+def test_claim_verification_rejects_explicitly_negated_relation_with_high_token_overlap():
+    evidence = [
+        {
+            "evidence_id": "x",
+            "content": (
+                "Nhóm Hạ tầng được xác định trong phân tích tăng trưởng nhưng không phải "
+                "tác nhân dẫn đầu."
+            ),
+        }
+    ]
+
+    result = ClaimVerifier().verify(
+        [
+            {
+                "claim_id": "c1",
+                "text": "Nhóm Hạ tầng được xác định là tác nhân dẫn đầu của tăng trưởng.",
+                "evidence_ids": ["x"],
+            }
+        ],
+        evidence,
+    )[0]
+
+    assert result["status"] == "unsupported"
+    assert result["evidence_ids"] == []
+
+
+def test_claim_verification_keeps_support_when_negation_targets_an_unrelated_clause():
+    evidence = [
+        {
+            "evidence_id": "x",
+            "content": (
+                "Nhóm Hạ tầng không bị gián đoạn và được xác định là tác nhân dẫn đầu "
+                "của tăng trưởng."
+            ),
+        }
+    ]
+
+    result = ClaimVerifier().verify(
+        [
+            {
+                "claim_id": "c1",
+                "text": "Nhóm Hạ tầng được xác định là tác nhân dẫn đầu của tăng trưởng.",
+                "evidence_ids": ["x"],
+            }
+        ],
+        evidence,
+    )[0]
+
+    assert result["status"] == "supported"
+    assert result["evidence_ids"] == ["x"]
+
+
+def test_claim_verification_rejects_negated_single_term_predicate():
+    evidence = [
+        {
+            "evidence_id": "x",
+            "content": "Doanh thu không tăng.",
+        }
+    ]
+
+    result = ClaimVerifier().verify(
+        [
+            {
+                "claim_id": "c1",
+                "text": "Doanh thu tăng.",
+                "evidence_ids": ["x"],
+            }
+        ],
+        evidence,
+    )[0]
+
+    assert result["status"] == "unsupported"
+    assert result["evidence_ids"] == []
+
+
 def test_claim_verification_accepts_content_grounded_by_linked_evidence():
     evidence = [
         {
