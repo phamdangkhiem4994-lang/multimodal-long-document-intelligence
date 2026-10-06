@@ -19,6 +19,69 @@ _DIRECT_UNITS = {
     "ms": r"\bms\b",
 }
 
+_QUANTITATIVE_COMPARISON_MARKERS = (
+    "cao hơn",
+    "thấp hơn",
+    "higher than",
+    "lower than",
+    "more than",
+    "less than",
+)
+
+_DIFFERENCE_MARKERS = (
+    "chênh lệch",
+    "difference",
+)
+
+_COMPARISON_SPLIT_PATTERN = re.compile(
+    r"\b(?:cao\s+hơn|thấp\s+hơn|higher\s+than|lower\s+than|more\s+than|less\s+than|"
+    r"so\s+với|compared\s+with|versus|vs\.?)\b",
+    flags=re.IGNORECASE,
+)
+
+_COMPARISON_TRAILING_QUESTION_PATTERN = re.compile(
+    r"\b(?:bao\s+nhiêu|how\s+much|how\s+many|by\s+how\s+many|"
+    r"chênh\s+lệch|difference)\b",
+    flags=re.IGNORECASE,
+)
+
+_METRIC_ALIAS_GROUPS = (
+    ("f1", "f1-score", "f1 score"),
+    ("precision",),
+    ("recall",),
+    ("accuracy", "độ chính xác"),
+    ("latency", "độ trễ"),
+    ("throughput", "thông lượng"),
+    ("doanh thu", "revenue"),
+    ("lợi nhuận", "profit"),
+)
+
+_COMPARISON_GENERIC_TOKENS = {
+    "phương",
+    "pháp",
+    "method",
+    "model",
+    "mô",
+    "hình",
+    "bảng",
+    "table",
+    "cho",
+    "thấy",
+}
+
+_METRIC_DESCRIPTOR_TOKENS = {
+    "score",
+    "metric",
+    "value",
+    "giá",
+    "trị",
+    "mức",
+    "kết",
+    "quả",
+}
+
+_OPERAND_NUMBER_PATTERN = re.compile(r"(?<!\w)[-+]?\d[\d.,]*(?:\s*%)?")
+
 _YEAR_TOPIC_STOPWORDS = {
     "ở", "trang", "page", "trong", "của", "là", "và", "với", "các", "một",
     "những", "cho", "từ", "theo", "về", "có", "hay", "không", "năm", "bao",
@@ -188,6 +251,275 @@ def _source_has_performance_signal(source: str) -> bool:
     return any(marker in lowered for marker in metric_markers) or bool(re.search(r"\d[\d.,]*\s*%", source))
 
 
+def _requires_quantitative_comparison(query: str) -> bool:
+    lowered = query.casefold()
+    asks_quantity = any(
+        marker in lowered
+        for marker in ("bao nhiêu", "how much", "how many", "by how many")
+    )
+    asks_calculation = bool(
+        re.search(r"\b(?:tính|calculate|compute)\b", lowered, flags=re.UNICODE)
+    )
+    if not (asks_quantity or asks_calculation):
+        return False
+    has_comparative = any(
+        marker in lowered for marker in _QUANTITATIVE_COMPARISON_MARKERS
+    )
+    has_difference = any(marker in lowered for marker in _DIFFERENCE_MARKERS)
+    has_between = bool(
+        re.search(r"\b(?:giữa|between)\b", lowered, flags=re.UNICODE)
+    )
+    return has_comparative or has_difference or has_between
+
+
+def _comparison_side_texts(query: str) -> tuple[str, str] | None:
+    split = _COMPARISON_SPLIT_PATTERN.search(query)
+    if split:
+        left = query[: split.start()].strip(" ,:;?")
+        right = query[split.end() :].strip(" ,:;?")
+        trailing = _COMPARISON_TRAILING_QUESTION_PATTERN.search(right)
+        if trailing:
+            right = right[: trailing.start()].strip(" ,:;?")
+
+        ownership = re.search(
+            r"\b(?:của|of)\s+([^,;?]+)$",
+            left,
+            flags=re.IGNORECASE | re.UNICODE,
+        )
+        if ownership:
+            left = ownership.group(1).strip()
+        else:
+            right_words = re.findall(r"\w+", right, flags=re.UNICODE)
+            if right_words:
+                scope_word = re.escape(right_words[0])
+                occurrences = list(
+                    re.finditer(rf"\b{scope_word}\b", left, flags=re.IGNORECASE | re.UNICODE)
+                )
+                if occurrences:
+                    left = left[occurrences[-1].start() :].strip()
+
+        if left and right:
+            return left, right
+
+    between = re.search(
+        r"\b(?:giữa|between)\s+(.+?)\s+(?:và|and)\s+(.+?)"
+        r"(?=\s+(?:là|bao\s+nhiêu|how\s+much|how\s+many)|[?;]|$)",
+        query,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    if between:
+        return between.group(1).strip(), between.group(2).strip()
+    return None
+
+
+def _comparison_tokens(text: str) -> set[str]:
+    values = set(focus_tokens(text))
+    values.update(
+        token.casefold()
+        for token in re.findall(r"\b[A-Z]\b", text)
+    )
+    return values - _COMPARISON_GENERIC_TOKENS
+
+
+def _comparison_side_tokens(query: str) -> tuple[set[str], set[str]] | None:
+    sides = _comparison_side_texts(query)
+    if not sides:
+        return None
+    left = _comparison_tokens(sides[0])
+    right = _comparison_tokens(sides[1])
+    shared = left & right
+    left_unique = left - shared
+    right_unique = right - shared
+    return left_unique or left, right_unique or right
+
+
+def _requested_metric_alias_groups(query: str) -> list[tuple[str, ...]]:
+    lowered = query.casefold()
+    return [
+        aliases
+        for aliases in _METRIC_ALIAS_GROUPS
+        if any(alias in lowered for alias in aliases)
+    ]
+
+
+def _requested_metric_tokens(query: str) -> set[str]:
+    if _requested_metric_alias_groups(query):
+        return set()
+
+    split = _COMPARISON_SPLIT_PATTERN.search(query)
+    if split:
+        metric_tokens = _comparison_tokens(query[: split.start()])
+        sides = _comparison_side_texts(query)
+        if sides:
+            metric_tokens -= _comparison_tokens(sides[0])
+        return {
+            token
+            for token in metric_tokens - _METRIC_DESCRIPTOR_TOKENS
+            if len(token) > 1
+        }
+
+    between = re.search(
+        r"\b(?:chênh\s+lệch|difference)\s+(?:về|in\s+)?(.+?)\s+"
+        r"(?:giữa|between)\b",
+        query,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    if between:
+        return {
+            token
+            for token in _comparison_tokens(between.group(1)) - _METRIC_DESCRIPTOR_TOKENS
+            if len(token) > 1
+        }
+    return set()
+
+
+def _source_matches_requested_metric(source: str, query: str) -> bool:
+    groups = _requested_metric_alias_groups(query)
+    if groups:
+        lowered = source.casefold()
+        return all(any(alias in lowered for alias in aliases) for aliases in groups)
+    metric_tokens = _requested_metric_tokens(query)
+    if not metric_tokens:
+        return True
+    return metric_tokens <= _comparison_tokens(source)
+
+
+def _query_operand_unit_markers(query: str) -> tuple[str, ...]:
+    lowered = query.casefold()
+    if "điểm phần trăm" in lowered or "percentage point" in lowered:
+        return ("%", "phần trăm", "percent")
+    for markers in (
+        ("tỷ", "billion"),
+        ("triệu", "million"),
+        ("nghìn", "thousand"),
+        ("gb",),
+        ("mb",),
+        ("tb",),
+        ("kb",),
+        ("ms",),
+    ):
+        if any(marker in lowered for marker in markers):
+            return markers
+    return ()
+
+
+def _numeric_operand_present(text: str, query: str) -> bool:
+    lowered = text.casefold()
+    unit_markers = _query_operand_unit_markers(query)
+    if unit_markers and not any(marker in lowered for marker in unit_markers):
+        return False
+    for match in _OPERAND_NUMBER_PATTERN.finditer(text):
+        raw = match.group(0).strip()
+        normalized = raw.rstrip("%").strip().replace(" ", "")
+        if re.fullmatch(r"(?:19|20)\d{2}", normalized):
+            continue
+        prefix = text[max(0, match.start() - 12) : match.start()].casefold()
+        if re.search(r"(?:trang|page)\s*$", prefix):
+            continue
+        return True
+    return False
+
+
+def _side_matches_text(side_tokens: set[str], text: str) -> bool:
+    if not side_tokens:
+        return False
+    overlap = len(side_tokens & _comparison_tokens(text))
+    required = 1 if len(side_tokens) <= 3 else 2
+    return overlap >= required
+
+
+def _table_supports_comparison_side(
+    query: str,
+    side_tokens: set[str],
+    item: dict[str, Any],
+) -> bool:
+    rows = item.get("metadata", {}).get("rows", []) or []
+    if len(rows) < 2:
+        return False
+    header = [str(cell or "").strip() for cell in rows[0]]
+    metric_groups = _requested_metric_alias_groups(query)
+    metric_tokens = _requested_metric_tokens(query)
+    candidate_columns: list[int] = []
+    if metric_groups:
+        for col, field in enumerate(header[1:], 1):
+            lowered = field.casefold()
+            if all(any(alias in lowered for alias in aliases) for aliases in metric_groups):
+                candidate_columns.append(col)
+    elif metric_tokens:
+        for col, field in enumerate(header[1:], 1):
+            if metric_tokens <= _comparison_tokens(field):
+                candidate_columns.append(col)
+    else:
+        candidate_columns = list(range(1, len(header)))
+    if not candidate_columns:
+        return False
+
+    for row in rows[1:]:
+        if not row or not _side_matches_text(side_tokens, str(row[0] or "")):
+            continue
+        for col in candidate_columns:
+            if col >= len(row):
+                continue
+            declared_unit = str(item.get("metadata", {}).get("unit", "") or "")
+            cell_context = " ".join(
+                part
+                for part in (str(row[col] or ""), header[col], declared_unit)
+                if part
+            )
+            if _numeric_operand_present(cell_context, query):
+                return True
+    return False
+
+
+def _prose_supports_comparison_side(
+    query: str,
+    side_tokens: set[str],
+    item: dict[str, Any],
+) -> bool:
+    source = " ".join(
+        part
+        for part in (
+            str(item.get("content", "") or ""),
+            str(item.get("caption", "") or ""),
+            " ".join(str(part) for part in item.get("context_path", []) or []),
+        )
+        if part
+    )
+    if not source:
+        return False
+    clauses = re.split(
+        r"[;|\n]+|(?<=[.!?])\s+|,\s+|\b(?:trong\s+khi|while|whereas|cao\s+hơn|thấp\s+hơn|"
+        r"higher\s+than|lower\s+than|so\s+với|compared\s+with|versus|vs\.?|và|and)\b",
+        source,
+        flags=re.IGNORECASE,
+    )
+    return any(
+        _source_matches_requested_metric(clause, query)
+        and _side_matches_text(side_tokens, clause)
+        and _numeric_operand_present(clause, query)
+        for clause in clauses
+    )
+
+
+def _has_two_comparison_operands(query: str, evidence: list[dict[str, Any]]) -> bool:
+    side_tokens = _comparison_side_tokens(query)
+    if not side_tokens:
+        return False
+    supported = [False, False]
+    for index, tokens_for_side in enumerate(side_tokens):
+        for item in evidence:
+            rows = item.get("metadata", {}).get("rows", []) or []
+            if rows and item.get("type") == "table":
+                if _table_supports_comparison_side(query, tokens_for_side, item):
+                    supported[index] = True
+                    break
+                continue
+            if _prose_supports_comparison_side(query, tokens_for_side, item):
+                supported[index] = True
+                break
+    return all(supported)
+
+
 def _clause_has_support(clause: str, sources: list[str]) -> bool:
     wanted = focus_tokens(clause)
     if not wanted:
@@ -210,6 +542,8 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
     year_topic_phrases = _requested_year_topic_phrases(query)
     requested_units = _requested_direct_units(query)
     measurement_markers = _requested_measurement_markers(query, requested_units)
+    comparison_required = _requires_quantitative_comparison(query)
+    comparison_sides = _comparison_side_texts(query) if comparison_required else None
     missing: list[str] = []
 
     for year in requested_years:
@@ -238,6 +572,9 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
         if not _clause_has_support(clause, sources):
             missing.append(f"vế {index}")
 
+    if comparison_required and not _has_two_comparison_operands(query, evidence):
+        missing.append("hai toán hạng so sánh định lượng")
+
     return {
         "sufficient": not missing,
         "missing": missing,
@@ -246,6 +583,8 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
         "year_topic_phrases": year_topic_phrases,
         "requested_units": requested_units,
         "measurement_markers": measurement_markers,
+        "comparison_required": comparison_required,
+        "comparison_sides": list(comparison_sides) if comparison_sides else [],
     }
 
 

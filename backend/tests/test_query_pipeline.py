@@ -667,6 +667,221 @@ def test_sufficiency_does_not_accept_depth_topic_without_performance_evidence():
     assert "vế 2" in assessment["missing"]
 
 
+def test_sufficiency_requires_two_operands_for_percentage_point_difference_in_structured_table():
+    assessment = assess_evidence_sufficiency(
+        "F1 của phương pháp KG cao hơn baseline bao nhiêu điểm phần trăm?",
+        [
+            {
+                "evidence_id": "comparison-table",
+                "type": "table",
+                "content": "Phương pháp | F1-score (%)\nKG | 92",
+                "metadata": {
+                    "rows": [
+                        ["Phương pháp", "F1-score (%)"],
+                        ["KG", "92"],
+                    ]
+                },
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+
+
+def test_sufficiency_requires_two_operands_for_percentage_point_difference_in_prose():
+    assessment = assess_evidence_sufficiency(
+        "F1 của phương pháp KG cao hơn baseline bao nhiêu điểm phần trăm?",
+        [
+            {
+                "type": "text",
+                "content": "Phương pháp KG đạt F1-score 92%.",
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+
+
+def test_sufficiency_accepts_two_relevant_operands_for_percentage_point_difference_in_prose():
+    assessment = assess_evidence_sufficiency(
+        "F1 của phương pháp KG cao hơn baseline bao nhiêu điểm phần trăm?",
+        [
+            {
+                "type": "text",
+                "content": "Phương pháp KG đạt F1-score 92%.",
+            },
+            {
+                "type": "text",
+                "content": "Baseline đạt F1-score 57%.",
+            },
+        ],
+    )
+
+    assert assessment["sufficient"] is True
+
+
+def test_sufficiency_accepts_comparison_operands_split_across_two_evidence_items():
+    assessment = assess_evidence_sufficiency(
+        "F1 của mô hình A cao hơn mô hình B bao nhiêu điểm phần trăm?",
+        [
+            {
+                "type": "text",
+                "content": "Mô hình A đạt F1-score 81%.",
+            },
+            {
+                "type": "text",
+                "content": "Mô hình B đạt F1-score 73%.",
+            },
+        ],
+    )
+
+    assert assessment["sufficient"] is True
+
+
+def test_sufficiency_does_not_count_year_or_page_number_as_second_comparison_operand():
+    for noise in ("năm 2025", "page 7"):
+        assessment = assess_evidence_sufficiency(
+            "F1 của mô hình A cao hơn mô hình B bao nhiêu điểm phần trăm?",
+            [
+                {
+                    "type": "text",
+                    "content": "Mô hình A đạt F1-score 81%.",
+                },
+                {
+                    "type": "text",
+                    "content": (
+                        f"F1 của mô hình B được thảo luận ở {noise}, "
+                        "nhưng không công bố giá trị."
+                    ),
+                },
+            ],
+        )
+
+        assert assessment["sufficient"] is False, noise
+
+
+def test_sufficiency_does_not_mix_different_metrics_as_comparison_operands():
+    assessment = assess_evidence_sufficiency(
+        "F1 của mô hình A cao hơn mô hình B bao nhiêu điểm phần trăm?",
+        [
+            {
+                "type": "text",
+                "content": (
+                    "Mô hình A đạt F1-score 81%. "
+                    "Mô hình B đạt Precision 73%."
+                ),
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+
+
+def test_sufficiency_requires_two_operands_for_non_percent_quantitative_difference():
+    assessment = assess_evidence_sufficiency(
+        "Doanh thu mảng A cao hơn mảng B bao nhiêu tỷ đồng?",
+        [
+            {
+                "type": "text",
+                "content": "Doanh thu mảng A đạt 130 tỷ đồng.",
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+
+
+def test_sufficiency_keeps_single_value_questions_supported_by_one_operand():
+    assessment = assess_evidence_sufficiency(
+        "F1 của phương pháp KG là bao nhiêu?",
+        [
+            {
+                "type": "text",
+                "content": "Phương pháp KG đạt F1-score 92%.",
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is True
+
+
+def test_sufficiency_keeps_direct_percentage_point_value_query_supported():
+    assessment = assess_evidence_sufficiency(
+        "F1 của phương pháp KG là bao nhiêu điểm phần trăm?",
+        [
+            {
+                "type": "text",
+                "content": "Phương pháp KG đạt F1-score 92%.",
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is True
+
+
+def test_sufficiency_does_not_require_numeric_operands_for_qualitative_difference():
+    assessment = assess_evidence_sufficiency(
+        "What is the difference between model A and model B?",
+        [
+            {
+                "type": "text",
+                "content": "Model A prioritizes recall, while model B prioritizes precision.",
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is True
+
+
+def test_sufficiency_does_not_bind_unknown_metric_to_different_metric_value():
+    assessment = assess_evidence_sufficiency(
+        "BLEU của model A cao hơn model B bao nhiêu?",
+        [
+            {
+                "type": "text",
+                "content": "Model A đạt BLEU 31.2.",
+            },
+            {
+                "type": "text",
+                "content": "Model B đạt ROUGE 27.5.",
+            },
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+
+
+def test_query_pipeline_refuses_percentage_point_difference_when_supplemental_retrieval_still_has_one_operand():
+    evidence = {
+        "evidence_id": "kg-only",
+        "document_id": "paper",
+        "page": 7,
+        "type": "text",
+        "content": "Phương pháp KG đạt F1-score 92%.",
+        "score": 0.9,
+    }
+
+    class SingleOperandRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[evidence],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    result = QueryPipeline(SingleOperandRetriever()).run(
+        "F1 của phương pháp KG cao hơn baseline bao nhiêu điểm phần trăm?",
+        document_id="paper",
+        top_k=5,
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
+
+
 def test_query_pipeline_refuses_quantitative_unit_when_measurement_is_missing():
     document = {
         "document_id": "paper",
