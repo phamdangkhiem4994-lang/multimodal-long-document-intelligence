@@ -1,6 +1,7 @@
 """Question-aware selection heuristics; never synthesize missing table cells."""
 import re
 import unicodedata
+from decimal import Decimal, InvalidOperation
 
 
 STOPWORDS = set('ở trang page trong của là và với các một những cho từ theo về có hay không năm bao nhiêu nào gì ra đó khi được như thì the a an is are was what which who where how in on of and for to does do include'.split())
@@ -233,3 +234,133 @@ def select_metric_row(query, evidence):
              for col, value in zip(columns, values)]
     answer = label + ': ' + '; '.join(f'{header[col]}: {value}' for col, value in zip(columns, values)) + '.'
     return answer, item['evidence_id'], cells
+
+
+def _parse_decimal(value):
+    text = str(value or '').strip().replace('%', '').replace(' ', '')
+    if not text:
+        return None
+    if ',' in text and '.' not in text:
+        text = text.replace(',', '.')
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _format_decimal(value):
+    normalized = value.normalize()
+    if normalized == normalized.to_integral():
+        return str(normalized.quantize(Decimal('1')))
+    return format(normalized, 'f').rstrip('0').rstrip('.')
+
+
+def select_percentage_point_difference(query, evidence):
+    lowered = query.casefold()
+    if not any(phrase in lowered for phrase in ('điểm phần trăm', 'percentage point')):
+        return None
+    if not any(phrase in lowered for phrase in ('cao hơn', 'thấp hơn', 'chênh lệch', 'difference')):
+        return None
+
+    wanted = focus_tokens(query)
+    candidates = []
+    for rank, item in enumerate(evidence):
+        if item.get('type') != 'table' or not _table_matches(query, item):
+            continue
+        rows = item.get('metadata', {}).get('rows', [])
+        if len(rows) < 3:
+            continue
+        header = [str(cell or '').strip() for cell in rows[0]]
+        metric_columns = []
+        for col, field in enumerate(header[1:], 1):
+            field_tokens = focus_tokens(field) - {'tb', 'score'}
+            overlap = len(field_tokens & wanted)
+            if overlap:
+                metric_columns.append((overlap / max(len(field_tokens), 1), col))
+        if not metric_columns:
+            continue
+        metric_columns.sort(reverse=True)
+
+        for metric_score, col in metric_columns:
+            row_matches = []
+            for row_index, row in enumerate(rows[1:], 1):
+                if len(row) <= col:
+                    continue
+                label = str(row[0] or '').strip()
+                label_tokens = focus_tokens(label)
+                overlap = len(label_tokens & wanted)
+                if not label_tokens or not overlap:
+                    continue
+                parsed = _parse_decimal(row[col])
+                if parsed is None:
+                    continue
+                exact = int(label.casefold() in lowered)
+                query_position = lowered.find(label.casefold()) if exact else len(lowered) + row_index
+                row_matches.append((exact, overlap / len(label_tokens), -query_position,
+                                    -row_index, row_index, label, str(row[col]).strip(), parsed))
+            if len(row_matches) < 2:
+                continue
+            row_matches.sort(reverse=True)
+            chosen = row_matches[:2]
+            chosen.sort(key=lambda entry: -entry[2])
+            left, right = chosen
+            left_value = left[7]
+            right_value = right[7]
+            delta = left_value - right_value
+            if 'thấp hơn' in lowered:
+                delta = right_value - left_value
+            if delta < 0:
+                continue
+
+            boxes = item.get('metadata', {}).get('cell_bboxes', [])
+            selected_cells = []
+            for row_match in (left, right):
+                row_index, label, raw_value = row_match[4], row_match[5], row_match[6]
+                bbox = (
+                    boxes[row_index][col]
+                    if row_index < len(boxes) and col < len(boxes[row_index])
+                    else None
+                )
+                selected_cells.append({
+                    'evidence_id': item['evidence_id'],
+                    'page': item.get('page'),
+                    'row_index': row_index,
+                    'column_index': col,
+                    'header': header[col],
+                    'label': label,
+                    'value': raw_value,
+                    'unit': 'percent',
+                    'bbox': bbox,
+                })
+
+            left_display = _format_decimal(left_value)
+            right_display = _format_decimal(right_value)
+            result_display = _format_decimal(delta)
+            relation = 'cao hơn' if 'thấp hơn' not in lowered else 'thấp hơn'
+            answer = (
+                f'{left_display}% so với {right_display}%, '
+                f'{relation} {result_display} điểm phần trăm.'
+            )
+            calculation = {
+                'operation': 'subtract',
+                'unit': 'percentage_point',
+                'left': {
+                    'evidence_id': item['evidence_id'],
+                    'page': item.get('page'),
+                    'value': left_display,
+                },
+                'right': {
+                    'evidence_id': item['evidence_id'],
+                    'page': item.get('page'),
+                    'value': right_display,
+                },
+                'result': result_display,
+            }
+            score = metric_score + sum(entry[0] + entry[1] for entry in chosen) - 0.01 * rank
+            candidates.append((score, answer, item['evidence_id'], selected_cells, calculation))
+            break
+
+    if not candidates:
+        return None
+    _, answer, evidence_id, selected_cells, calculation = max(candidates, key=lambda entry: entry[0])
+    return answer, evidence_id, selected_cells, calculation

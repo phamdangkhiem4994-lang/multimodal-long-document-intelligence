@@ -3,7 +3,11 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import re
 
-from app.reasoning.answer_selection import select_metric_row, select_year_cells
+from app.reasoning.answer_selection import (
+    select_metric_row,
+    select_percentage_point_difference,
+    select_year_cells,
+)
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.multimodal_reasoner import (
     DisabledMultimodalReasoner,
@@ -293,7 +297,8 @@ class QueryPipeline:
         text_support = self._text_support_coverage(question, context["evidence"])
         visual_intent = bool(retrieval.metadata.get("visual_intent"))
         structured_table_answer = (
-            select_year_cells(question, context["evidence"])
+            select_percentage_point_difference(question, context["evidence"])
+            or select_year_cells(question, context["evidence"])
             or select_metric_row(question, context["evidence"])
         )
         needs_visual_reasoning = (

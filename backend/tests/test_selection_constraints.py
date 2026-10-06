@@ -59,6 +59,37 @@ def test_adjacent_borderless_tables_do_not_share_rows_or_bbox(header_label):
     assert tables[0]['bbox']['y1'] < tables[1]['bbox']['y0']
 
 
+def test_borderless_table_reconstructs_multiline_header_and_wrapped_row():
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for x, value in [(205, 'Precision'), (285, 'Recall'), (355, 'F1-score'),
+                         (430, 'Time response avg')]:
+            page.insert_text((x, 100), value)
+        page.insert_text((60, 106), 'Method')
+        for x, value in [(217, '(%)'), (294, '(%)'), (370, '(%)'), (466, '(ms)')]:
+            page.insert_text((x, 112), value)
+
+        page.insert_text((60, 124), 'Keyword search')
+        page.insert_text((430, 124), 'Unstable')
+        for x, value in [(215, '64'), (292, '51'), (368, '57')]:
+            page.insert_text((x, 130), value)
+        page.insert_text((60, 136), '(baseline)')
+        page.insert_text((430, 136), '(depends on user)')
+
+        for x, value in [(60, 'KG retrieval'), (215, '94'), (292, '90'),
+                         (368, '92'), (466, '150')]:
+            page.insert_text((x, 148), value)
+        tables = extract_aligned_tables(page)
+
+    assert len(tables) == 1
+    assert tables[0]['metadata']['rows'] == [
+        ['Method', 'Precision (%)', 'Recall (%)', 'F1-score (%)', 'Time response avg (ms)'],
+        ['Keyword search (baseline)', '64', '51', '57', 'Unstable (depends on user)'],
+        ['KG retrieval', '94', '90', '92', '150'],
+    ]
+    assert all(cell is not None for row in tables[0]['metadata']['cell_bboxes'] for cell in row)
+
+
 @pytest.mark.parametrize('query,caption,unit', [
     ('What is revenue in 2024 in Table 3?', 'Table 2', ''),
     ('What is revenue in 2024 in million USD?', '', 'billion VND'),

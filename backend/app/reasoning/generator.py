@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from .answer_selection import focus_tokens, selection_bonus, select_year_cells, select_metric_row, span_matches_constraints
+from .answer_selection import (
+    focus_tokens,
+    selection_bonus,
+    select_metric_row,
+    select_percentage_point_difference,
+    select_year_cells,
+    span_matches_constraints,
+)
 
 
 class GroundedAnswerGenerator:
@@ -507,13 +514,24 @@ class GroundedAnswerGenerator:
         self,
         query: str,
         evidence: list[dict[str, Any]],
-    ) -> tuple[str, list[str]] | None:
+    ) -> tuple[str, list[str], list[dict[str, Any]], dict[str, Any] | list[dict[str, Any]] | None, bool] | None:
         clauses = self._compound_clauses(query)
         if not clauses:
             return None
 
         selected: list[tuple[str, str]] = []
+        selected_cells: list[dict[str, Any]] = []
+        calculations: list[dict[str, Any]] = []
+        used_calculation = False
         for clause in clauses:
+            calculated = select_percentage_point_difference(clause, evidence)
+            if calculated is not None:
+                answer, evidence_id, cells, calculation = calculated
+                selected.append((evidence_id, answer))
+                selected_cells.extend(cells)
+                calculations.append(calculation)
+                used_calculation = True
+                continue
             candidate = self._best_matching_span_candidate(clause, evidence)
             if candidate is None:
                 return None
@@ -527,7 +545,20 @@ class GroundedAnswerGenerator:
                 spans.append(span)
             if evidence_id not in evidence_ids:
                 evidence_ids.append(evidence_id)
-        return " ".join(spans), evidence_ids
+        unique_cells = []
+        seen_cells = set()
+        for cell in selected_cells:
+            key = (cell.get('evidence_id'), cell.get('row_index'), cell.get('column_index'))
+            if key in seen_cells:
+                continue
+            seen_cells.add(key)
+            unique_cells.append(cell)
+        calculation_metadata = None
+        if len(calculations) == 1:
+            calculation_metadata = calculations[0]
+        elif calculations:
+            calculation_metadata = calculations
+        return " ".join(spans), evidence_ids, unique_cells, calculation_metadata, used_calculation
 
     @staticmethod
     def _asks_for_answer(query: str) -> bool:
@@ -584,6 +615,8 @@ class GroundedAnswerGenerator:
         answer = ""
         answer_ids = []
         selected_cells = []
+        calculation = None
+        compound_answer = None
         answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
         if not answer:
             answer = self._answer_who_from_dialogue(query, evidence) or ""
@@ -603,15 +636,25 @@ class GroundedAnswerGenerator:
             answer = str(evidence[0].get("content", "")).strip()
 
         if not answer:
+            compound_answer = self._compound_answer(query, evidence)
+            if compound_answer and compound_answer[4]:
+                answer, answer_ids, selected_cells, calculation, _ = compound_answer
+
+        if not answer:
+            calculated_answer = select_percentage_point_difference(query, evidence)
+            if calculated_answer:
+                answer, evidence_id, selected_cells, calculation = calculated_answer
+                answer_ids = [evidence_id]
+
+        if not answer:
             table_answer = select_year_cells(query, evidence) or select_metric_row(query, evidence)
             if table_answer:
                 answer, evidence_id, selected_cells = table_answer
                 answer_ids = [evidence_id]
 
         if not answer:
-            compound_answer = self._compound_answer(query, evidence)
             if compound_answer:
-                answer, answer_ids = compound_answer
+                answer, answer_ids, selected_cells, calculation, _ = compound_answer
 
         if not answer:
             answer = self._best_matching_span(query, evidence) or ""
@@ -631,12 +674,16 @@ class GroundedAnswerGenerator:
             answer = ""
             answer_ids = []
             selected_cells = []
+            calculation = None
 
+        metadata = {"query": query, "generator": "offline-template",
+                    "answer_evidence_ids": answer_ids, "selected_cells": selected_cells}
+        if calculation is not None:
+            metadata["calculation"] = calculation
         return {
             "answer": answer or "Chưa tìm thấy bằng chứng phù hợp trong tài liệu.",
             "grounding_status": "grounded" if answer else "unsupported",
             "pages": pages,
             "evidence": evidence,
-            "metadata": {"query": query, "generator": "offline-template",
-                         "answer_evidence_ids": answer_ids, "selected_cells": selected_cells},
+            "metadata": metadata,
         }

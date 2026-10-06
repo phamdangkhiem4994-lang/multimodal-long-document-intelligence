@@ -417,6 +417,62 @@ def test_query_pipeline_skips_vlm_when_structured_table_can_select_metric_row():
     assert reasoner.called is False
 
 
+def test_query_pipeline_calculates_percentage_point_difference_from_structured_table():
+    document = {
+        "document_id": "kg-paper",
+        "pages": [
+            {
+                "number": 7,
+                "width": 1000,
+                "height": 1400,
+                "elements": [
+                    {
+                        "element_id": "table-2",
+                        "type": "table",
+                        "page": 7,
+                        "caption": "Bảng 2. Kết quả so sánh giữa hai phương pháp",
+                        "content": (
+                            "Phương pháp | Precision (%) | Recall (%) | F1-score (%) | Thời gian phản hồi TB (ms)\n"
+                            "Tìm kiếm từ khóa (baseline) | 64 | 51 | 57 | Không ổn định (phụ thuộc người dùng)\n"
+                            "Truy xuất dựa trên KG | 94 | 90 | 92 | 150"
+                        ),
+                        "metadata": {
+                            "rows": [
+                                ["Phương pháp", "Precision (%)", "Recall (%)", "F1-score (%)", "Thời gian phản hồi TB (ms)"],
+                                ["Tìm kiếm từ khóa (baseline)", "64", "51", "57", "Không ổn định (phụ thuộc người dùng)"],
+                                ["Truy xuất dựa trên KG", "94", "90", "92", "150"],
+                            ],
+                        },
+                    },
+                    {
+                        "element_id": "unrelated",
+                        "type": "text",
+                        "page": 7,
+                        "content": "Một phép đo khác trong bài báo đạt độ chính xác khoảng 88%.",
+                    },
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        "Bảng 2 cho thấy F1 của truy xuất dựa trên KG cao hơn tìm kiếm từ khóa bao nhiêu điểm phần trăm?",
+        document_id="kg-paper",
+        top_k=4,
+    )
+
+    assert result["answer"] == "92% so với 57%, cao hơn 35 điểm phần trăm."
+    assert result["metadata"]["answer_evidence_ids"] == ["table-2"]
+    assert [(cell["label"], cell["value"]) for cell in result["metadata"]["selected_cells"]] == [
+        ("Truy xuất dựa trên KG", "92"),
+        ("Tìm kiếm từ khóa (baseline)", "57"),
+    ]
+    assert result["metadata"]["calculation"]["result"] == "35"
+    assert "88%" not in result["answer"]
+
+
 def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
     document = {
         "document_id": "ocr-dialogue",

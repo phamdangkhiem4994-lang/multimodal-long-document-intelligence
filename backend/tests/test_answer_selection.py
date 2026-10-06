@@ -308,3 +308,100 @@ def test_explicit_baseline_compression_keeps_primary_metric_when_left_side_has_e
     answer = GroundedAnswerGenerator._compress_explicit_baseline_endpoint_pair(query, span)
 
     assert answer == 'KG đạt 92% so với 57% của tra cứu từ khóa.'
+
+
+def test_generator_calculates_percentage_point_difference_from_matching_table_rows():
+    result = GroundedAnswerGenerator().generate(
+        'Bảng 2 cho thấy F1 của truy xuất dựa trên KG cao hơn tìm kiếm từ khóa bao nhiêu điểm phần trăm?',
+        [
+            {
+                'evidence_id': 'table-2',
+                'page': 7,
+                'type': 'table',
+                'caption': 'Bảng 2. So sánh hiệu năng truy xuất',
+                'content': (
+                    'Phương pháp | Precision (%) | Recall (%) | F1-score (%)\n'
+                    'KG | 93 | 91 | 92\n'
+                    'Tìm kiếm từ khóa | 61 | 54 | 57\n'
+                    'Hybrid khác | 90 | 86 | 88'
+                ),
+                'metadata': {
+                    'rows': [
+                        ['Phương pháp', 'Precision (%)', 'Recall (%)', 'F1-score (%)'],
+                        ['KG', '93', '91', '92'],
+                        ['Tìm kiếm từ khóa', '61', '54', '57'],
+                        ['Hybrid khác', '90', '86', '88'],
+                    ],
+                    'cell_bboxes': [
+                        [None, None, None, None],
+                        [None, None, None, {'x0': 400, 'y0': 120, 'x1': 430, 'y1': 135}],
+                        [None, None, None, {'x0': 400, 'y0': 140, 'x1': 430, 'y1': 155}],
+                        [None, None, None, None],
+                    ],
+                },
+            }
+        ],
+    )
+
+    assert result['answer'] == '92% so với 57%, cao hơn 35 điểm phần trăm.'
+    assert result['metadata']['answer_evidence_ids'] == ['table-2']
+    assert [(cell['label'], cell['value']) for cell in result['metadata']['selected_cells']] == [
+        ('KG', '92'),
+        ('Tìm kiếm từ khóa', '57'),
+    ]
+    assert result['metadata']['calculation'] == {
+        'operation': 'subtract',
+        'unit': 'percentage_point',
+        'left': {'evidence_id': 'table-2', 'page': 7, 'value': '92'},
+        'right': {'evidence_id': 'table-2', 'page': 7, 'value': '57'},
+        'result': '35',
+    }
+
+
+def test_generator_synthesizes_table_calculation_with_explanation_from_another_page():
+    result = GroundedAnswerGenerator().generate(
+        'Bảng 2 cho thấy F1 của KG cao hơn tìm kiếm từ khóa bao nhiêu điểm phần trăm, '
+        'và phần thảo luận giải thích nguyên nhân chính của lỗi nhận diện thực thể là gì?',
+        [
+            {
+                'evidence_id': 'table-2',
+                'page': 7,
+                'type': 'table',
+                'caption': 'Bảng 2. So sánh hiệu năng truy xuất',
+                'content': (
+                    'Phương pháp | Precision (%) | Recall (%) | F1-score (%)\n'
+                    'KG | 93 | 91 | 92\n'
+                    'Tìm kiếm từ khóa | 61 | 54 | 57\n'
+                    'Hybrid khác | 90 | 86 | 88'
+                ),
+                'metadata': {
+                    'rows': [
+                        ['Phương pháp', 'Precision (%)', 'Recall (%)', 'F1-score (%)'],
+                        ['KG', '93', '91', '92'],
+                        ['Tìm kiếm từ khóa', '61', '54', '57'],
+                        ['Hybrid khác', '90', '86', '88'],
+                    ],
+                },
+            },
+            {
+                'evidence_id': 'discussion',
+                'page': 8,
+                'type': 'text',
+                'content': (
+                    'Lỗi nhận diện thực thể chủ yếu do thuật toán Bi-MM phụ thuộc vào từ điển; '
+                    'các câu hỏi có biểu đạt tự nhiên phức tạp khiến hệ thống không nhận diện '
+                    'đủ thực thể và phải chuyển sang chế độ keyword fallback.'
+                ),
+            },
+        ],
+    )
+
+    assert result['answer'].startswith('92% so với 57%, cao hơn 35 điểm phần trăm.')
+    assert 'Bi-MM phụ thuộc vào từ điển' in result['answer']
+    assert '88%' not in result['answer']
+    assert result['metadata']['answer_evidence_ids'] == ['table-2', 'discussion']
+    assert [(cell['label'], cell['value']) for cell in result['metadata']['selected_cells']] == [
+        ('KG', '92'),
+        ('Tìm kiếm từ khóa', '57'),
+    ]
+    assert result['metadata']['calculation']['result'] == '35'
