@@ -429,3 +429,43 @@ def test_heuristic_reranker_treats_formula_question_as_visual():
     )
 
     assert ranked[0]["evidence_id"] == "formula"
+
+
+def test_heuristic_reranker_prefers_explicit_quantitative_comparison_evidence():
+    reranker = CandidateReranker()
+    summary = {
+        **_candidate(
+            "summary",
+            (
+                "Hệ thống KG đạt F1-score 92%, cao hơn khoảng 35% so với "
+                "tìm kiếm từ khóa."
+            ),
+            0.78,
+        ),
+        "type": "text",
+        "component_scores": {"fusion": 0.78},
+    }
+    direct = {
+        **_candidate(
+            "direct",
+            (
+                "Kết quả đo đạc cho thấy hệ thống truy xuất ngữ nghĩa dựa trên KG "
+                "đạt độ chính xác trung bình 92%, trong khi phương pháp tra cứu từ khóa "
+                "chỉ đạt khoảng 57%."
+            ),
+            0.45,
+        ),
+        "type": "caption",
+        "component_scores": {"fusion": 0.45},
+    }
+
+    ranked = reranker.rerank(
+        (
+            "Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được "
+            "kết quả thực nghiệm hỗ trợ không?"
+        ),
+        [summary, direct],
+        top_k=2,
+    )
+
+    assert ranked[0]["evidence_id"] == "direct"

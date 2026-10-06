@@ -68,6 +68,36 @@ class CandidateReranker:
         return len(query_tokens & content_tokens) / len(query_tokens)
 
     @staticmethod
+    def _asks_for_empirical_comparison(query: str) -> bool:
+        lowered = query.lower()
+        evidence_terms = (
+            "kết quả", "thực nghiệm", "đo đạc", "hỗ trợ", "chứng minh",
+            "result", "experimental", "experiment", "evidence", "measured",
+        )
+        comparison_terms = (
+            "so với", "trong khi", "baseline", "đường cơ sở", "khắc phục",
+            "hạn chế", "cải thiện", "cao hơn", "thấp hơn", "tốt hơn",
+            "versus", " vs ", "compared", "improve", "limitation",
+        )
+        return (
+            any(term in lowered for term in evidence_terms)
+            and any(term in lowered for term in comparison_terms)
+        )
+
+    @classmethod
+    def _explicit_comparison_bonus(cls, query: str, candidate: dict) -> float:
+        if not cls._asks_for_empirical_comparison(query):
+            return 0.0
+        text = cls._candidate_text(candidate).lower()
+        percentage = r"\d+(?:[.,]\d+)?\s*%"
+        direct_pair = re.search(
+            rf"{percentage}.{{0,180}}?(?:trong khi|so với|versus|\bvs\.?\b|compared (?:with|to)).{{0,180}}?{percentage}",
+            text,
+            flags=re.DOTALL,
+        )
+        return 0.36 if direct_pair else 0.0
+
+    @staticmethod
     def _is_structural_query(query: str) -> bool:
         lowered = query.lower()
         return any(
@@ -210,7 +240,9 @@ class CandidateReranker:
                 )
             answer_selection = selection_bonus(query, candidate, retrieval=True)
             components['answer_selection'] = answer_selection
-            score += answer_selection
+            comparison_bonus = self._explicit_comparison_bonus(query, candidate)
+            components["explicit_comparison"] = comparison_bonus
+            score += answer_selection + comparison_bonus
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]
@@ -327,7 +359,9 @@ class CrossEncoderReranker:
                 )
             answer_selection = selection_bonus(query, candidate, retrieval=True)
             components['answer_selection'] = answer_selection
-            score += answer_selection
+            comparison_bonus = self.fallback._explicit_comparison_bonus(query, candidate)
+            components["explicit_comparison"] = comparison_bonus
+            score += answer_selection + comparison_bonus
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]

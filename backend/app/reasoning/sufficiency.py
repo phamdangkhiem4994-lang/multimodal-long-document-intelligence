@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .answer_selection import focus_tokens
+
 
 _REPORT_YEAR_PATTERNS = (
     r"\bbáo\s+cáo\s+thường\s+niên\s+((?:19|20)\d{2})\b",
@@ -137,8 +139,73 @@ def _has_numeric_value(source: str, excluded_years: set[str]) -> bool:
     return False
 
 
+def _compound_clauses(query: str) -> list[str]:
+    clauses = [
+        part.strip()
+        for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", query, flags=re.IGNORECASE)
+        if len(part.split()) >= 4
+    ]
+    return clauses if 1 < len(clauses) <= 3 else []
+
+
+def _clause_requires_performance_signal(clause: str) -> bool:
+    lowered = clause.casefold()
+    metric_markers = (
+        "hiệu năng",
+        "performance",
+        "f1",
+        "precision",
+        "recall",
+        "accuracy",
+        "độ chính xác",
+        "latency",
+        "độ trễ",
+        "throughput",
+        "tốc độ",
+    )
+    if any(marker in lowered for marker in metric_markers):
+        return True
+    asks_for_change = any(marker in lowered for marker in ("thay đổi", "tăng", "giảm", "cao hơn", "thấp hơn"))
+    result_topic = any(marker in lowered for marker in ("kết quả", "hiệu quả", "điểm", "score"))
+    return asks_for_change and result_topic
+
+
+def _source_has_performance_signal(source: str) -> bool:
+    lowered = source.casefold()
+    metric_markers = (
+        "hiệu năng",
+        "performance",
+        "f1",
+        "precision",
+        "recall",
+        "accuracy",
+        "độ chính xác",
+        "latency",
+        "độ trễ",
+        "throughput",
+        "tốc độ",
+    )
+    return any(marker in lowered for marker in metric_markers) or bool(re.search(r"\d[\d.,]*\s*%", source))
+
+
+def _clause_has_support(clause: str, sources: list[str]) -> bool:
+    wanted = focus_tokens(clause)
+    if not wanted:
+        return True
+    required_overlap = max(1, min(3, (len(wanted) + 5) // 6))
+    requires_performance = _clause_requires_performance_signal(clause)
+    for source in sources:
+        if len(wanted & focus_tokens(source)) < required_overlap:
+            continue
+        if requires_performance and not _source_has_performance_signal(source):
+            continue
+        return True
+    return False
+
+
 def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
     sources = [_evidence_text(item) for item in evidence]
+    compound_clauses = _compound_clauses(query)
     requested_years = _requested_years(query)
     year_topic_phrases = _requested_year_topic_phrases(query)
     requested_units = _requested_direct_units(query)
@@ -167,9 +234,14 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
             else:
                 missing.append(f"đơn vị {unit}")
 
+    for index, clause in enumerate(compound_clauses, 1):
+        if not _clause_has_support(clause, sources):
+            missing.append(f"vế {index}")
+
     return {
         "sufficient": not missing,
         "missing": missing,
+        "compound_clauses": compound_clauses,
         "requested_years": requested_years,
         "year_topic_phrases": year_topic_phrases,
         "requested_units": requested_units,

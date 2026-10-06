@@ -114,3 +114,197 @@ def test_component_question_selects_enumerated_modules_not_general_system_summar
     ])
     assert '(1) lưu trữ' in result['answer']
     assert result['metadata']['answer_evidence_ids'] == ['list']
+
+
+def test_compound_claim_question_selects_support_for_each_clause():
+    result = GroundedAnswerGenerator().generate(
+        'Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả '
+        'thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?',
+        [
+            {
+                'evidence_id': 'dataset',
+                'page': 6,
+                'type': 'text',
+                'score': 0.95,
+                'content': (
+                    'Để đánh giá hiệu quả hệ thống, nhóm nghiên cứu xây dựng tập 50 câu hỏi '
+                    'được phân loại theo độ sâu suy luận.'
+                ),
+            },
+            {
+                'evidence_id': 'comparison',
+                'page': 2,
+                'type': 'text',
+                'score': 0.70,
+                'content': (
+                    'Đánh giá thực nghiệm cho thấy KG đạt F1-score 92%, trong khi phương pháp '
+                    'tra cứu từ khóa chỉ đạt 57%.'
+                ),
+            },
+            {
+                'evidence_id': 'depth',
+                'page': 7,
+                'type': 'text',
+                'score': 0.65,
+                'content': (
+                    'Phân tích theo độ sâu suy luận cho thấy F1 lần lượt đạt 97% ở 1-hop, '
+                    '91% ở 2-hop và 81% ở 3-hop.'
+                ),
+            },
+        ],
+    )
+
+    assert all(value in result['answer'] for value in ('92%', '57%', '97%', '91%', '81%'))
+    assert 'tập 50 câu hỏi' not in result['answer']
+    assert result['metadata']['answer_evidence_ids'] == ['comparison', 'depth']
+
+
+def test_compound_claim_answer_trims_unrelated_trailing_claims():
+    result = GroundedAnswerGenerator().generate(
+        'Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả '
+        'thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?',
+        [
+            {
+                'evidence_id': 'comparison',
+                'page': 2,
+                'type': 'text',
+                'score': 0.70,
+                'content': (
+                    'Nghiên cứu triển khai đồ thị tri thức và đánh giá thực nghiệm cho thấy '
+                    'KG đạt F1-score 92%, trong khi tra cứu từ khóa đạt 57%, và độ chính xác '
+                    'khoảng 88% cho các truy vấn multi-hop, qua đó cho thấy tiềm năng ứng dụng.'
+                ),
+            },
+            {
+                'evidence_id': 'depth',
+                'page': 7,
+                'type': 'text',
+                'score': 0.65,
+                'content': (
+                    'Phân tích theo độ sâu suy luận cho thấy F1 lần lượt đạt 97% ở 1-hop, '
+                    '91% ở 2-hop và 81% ở 3-hop, phản ánh xu hướng suy giảm hiệu năng do '
+                    'Bi-MM khó nhận diện đầy đủ thực thể; độ chính xác suy luận đa bước đạt 88%.'
+                ),
+            },
+        ],
+    )
+
+    assert all(value in result['answer'] for value in ('92%', '57%', '97%', '91%', '81%'))
+    assert 'độ chính xác khoảng 88%' not in result['answer']
+    assert 'tiềm năng ứng dụng' not in result['answer']
+    assert 'Bi-MM' not in result['answer']
+    assert 'độ chính xác suy luận đa bước' not in result['answer']
+    assert '57% của tra cứu từ khóa. Phân tích theo độ sâu suy luận' in result['answer']
+    assert result['metadata']['answer_evidence_ids'] == ['comparison', 'depth']
+
+
+def test_compound_claim_prefers_direct_keyword_baseline_value_over_relative_summary():
+    result = GroundedAnswerGenerator().generate(
+        'Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả '
+        'thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?',
+        [
+            {
+                'evidence_id': 'comparison-summary',
+                'page': 2,
+                'type': 'text',
+                'score': 0.95,
+                'content': (
+                    'Kết quả thực nghiệm của đóng góp dùng đồ thị tri thức (KG) trên nền tảng '
+                    'Neo4j hỗ trợ tra cứu môn Cơ sở dữ liệu đạt F1-score 92%, cao hơn khoảng '
+                    '35% so với tìm kiếm từ khóa.'
+                ),
+            },
+            {
+                'evidence_id': 'comparison-direct',
+                'page': 2,
+                'type': 'text',
+                'score': 0.55,
+                'content': (
+                    'Hệ thống truy xuất ngữ nghĩa dựa trên KG đạt F1-score 92%, trong khi '
+                    'phương pháp tra cứu từ khóa đạt khoảng 57%.'
+                ),
+            },
+            {
+                'evidence_id': 'depth',
+                'page': 7,
+                'type': 'text',
+                'score': 0.65,
+                'content': (
+                    'Phân tích theo độ sâu suy luận cho thấy F1 lần lượt đạt 97% ở 1-hop, '
+                    '91% ở 2-hop và 81% ở 3-hop.'
+                ),
+            },
+        ],
+    )
+
+    assert '92%' in result['answer']
+    assert '57%' in result['answer']
+    assert 'cao hơn khoảng 35%' not in result['answer']
+    assert all(value in result['answer'] for value in ('97%', '91%', '81%'))
+    assert result['metadata']['answer_evidence_ids'] == ['comparison-direct', 'depth']
+
+
+def test_realistic_paper_claim_evidence_prefers_direct_baseline_caption():
+    result = GroundedAnswerGenerator().generate(
+        'Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả '
+        'thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?',
+        [
+            {
+                'evidence_id': 'paper-page-8-summary',
+                'page': 8,
+                'type': 'text',
+                'score': 0.95,
+                'content': (
+                    'Nghiên cứu đã xây dựng và triển khai thành công đồ thị tri thức (KG) '
+                    'trên nền tảng Neo4j hỗ trợ tra cứu môn Cơ sở dữ liệu, đạt F1-score 92% '
+                    '(cao hơn khoảng 35% so với tìm kiếm từ khóa) và độ chính xác khoảng 88% '
+                    'cho các truy vấn multi-hop, qua đó cho thấy tiềm năng ứng dụng trong các '
+                    'hệ thống hỗ trợ học tập tiếng Việt cho ngành CNTT.'
+                ),
+            },
+            {
+                'evidence_id': 'paper-page-7-comparison-caption',
+                'page': 7,
+                'type': 'caption',
+                'score': 0.55,
+                'content': (
+                    'Bảng 2 tóm tắt kết quả so sánh giữa hai phương pháp. Kết quả đo đạc cho '
+                    'thấy hệ thống truy xuất ngữ nghĩa dựa trên KG đạt độ chính xác trung bình '
+                    '92% trên 50 câu hỏi, trong khi phương pháp tra cứu từ khóa chỉ đạt khoảng '
+                    '57%.'
+                ),
+            },
+            {
+                'evidence_id': 'paper-page-7-hop-depth',
+                'page': 7,
+                'type': 'text',
+                'score': 0.65,
+                'content': (
+                    'Phân tích theo độ sâu suy luận (Bảng 3) cho thấy F1 lần lượt đạt 97% '
+                    '(1-hop), 91% (2-hop) và 81% (3-hop).'
+                ),
+            },
+        ],
+    )
+
+    assert all(value in result['answer'] for value in ('92%', '57%', '97%', '91%', '81%'))
+    assert 'KG đạt 92% so với 57% của tra cứu từ khóa.' in result['answer']
+    assert 'trên 50 câu hỏi' not in result['answer']
+    assert 'cao hơn khoảng 35%' not in result['answer']
+    assert '88%' not in result['answer']
+    assert 'tiềm năng ứng dụng' not in result['answer']
+
+
+def test_explicit_baseline_compression_keeps_primary_metric_when_left_side_has_extra_percentage():
+    query = (
+        'Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả '
+        'thực nghiệm hỗ trợ không?'
+    )
+    span = (
+        'Kết quả thực nghiệm cho thấy KG đạt F1-score 92% và độ chính xác truy vấn 88%, '
+        'trong khi phương pháp tra cứu từ khóa chỉ đạt 57%.'
+    )
+
+    answer = GroundedAnswerGenerator._compress_explicit_baseline_endpoint_pair(query, span)
+
+    assert answer == 'KG đạt 92% so với 57% của tra cứu từ khóa.'

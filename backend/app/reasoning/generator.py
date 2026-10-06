@@ -249,6 +249,150 @@ class GroundedAnswerGenerator:
         ]
         return sentences or [normalized]
 
+    @staticmethod
+    def _compound_clauses(query: str) -> list[str]:
+        clauses = [
+            part.strip()
+            for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", query, flags=re.IGNORECASE)
+            if len(part.split()) >= 4
+        ]
+        return clauses if 1 < len(clauses) <= 3 else []
+
+    @staticmethod
+    def _prefers_explicit_baseline_endpoints(query: str) -> bool:
+        lowered_query = query.casefold()
+        has_baseline = any(
+            phrase in lowered_query
+            for phrase in ("tra cứu từ khóa", "tìm kiếm từ khóa", "baseline")
+        )
+        asks_for_support = any(
+            phrase in lowered_query
+            for phrase in ("kết quả", "thực nghiệm", "bằng chứng", "hỗ trợ", "empirical", "evidence", "support")
+        )
+        asks_for_delta = any(
+            phrase in lowered_query
+            for phrase in ("bao nhiêu điểm", "chênh lệch", "difference", "higher by", "lower by")
+        )
+        return has_baseline and asks_for_support and not asks_for_delta
+
+    @classmethod
+    def _has_explicit_baseline_endpoint_pair(cls, query: str, span: str) -> bool:
+        if not cls._prefers_explicit_baseline_endpoints(query):
+            return False
+
+        lowered_span = span.casefold()
+        if not re.search(r"(?:trong khi|so với|versus|\bvs\.?\b|compared (?:with|to))", lowered_span):
+            return False
+
+        baseline = r"(?:tra cứu từ khóa|tìm kiếm từ khóa|baseline)"
+        percent = r"\d[\d.,]*\s*%"
+        baseline_endpoint = re.search(
+            rf"{baseline}\s*(?:chỉ\s+)?(?:đạt|là|ở\s+mức|at|=|:)?\s*"
+            rf"(?:khoảng|xấp\s*xỉ|approximately|about)?\s*{percent}",
+            lowered_span,
+        ) or re.search(
+            rf"{percent}\s*(?:của|cho|for)\s+{baseline}",
+            lowered_span,
+        )
+        if baseline_endpoint is None:
+            return False
+
+        percentages = list(re.finditer(percent, lowered_span))
+        if len(percentages) < 2:
+            return False
+        return any(
+            match.end() <= baseline_endpoint.start() or match.start() >= baseline_endpoint.end()
+            for match in percentages
+        )
+
+    @classmethod
+    def _compress_explicit_baseline_endpoint_pair(cls, query: str, span: str) -> str:
+        if not cls._has_explicit_baseline_endpoint_pair(query, span):
+            return span
+
+        lowered_span = span.casefold()
+        baseline = r"(?P<label>tra cứu từ khóa|tìm kiếm từ khóa|baseline)"
+        percent = r"(?P<value>\d[\d.,]*\s*%)"
+        endpoint = re.search(
+            rf"{baseline}\s*(?:chỉ\s+)?(?:đạt|là|ở\s+mức|at|=|:)?\s*"
+            rf"(?:khoảng|xấp\s*xỉ|approximately|about)?\s*{percent}",
+            lowered_span,
+        ) or re.search(
+            rf"{percent}\s*(?:của|cho|for)\s+{baseline}",
+            lowered_span,
+        )
+        if endpoint is None:
+            return span
+
+        baseline_value = re.sub(r"\s+", "", endpoint.group("value"))
+        baseline_label = endpoint.group("label")
+        raw_percent = r"\d[\d.,]*\s*%"
+        other_percentages = [
+            match
+            for match in re.finditer(raw_percent, lowered_span)
+            if match.end() <= endpoint.start() or match.start() >= endpoint.end()
+        ]
+        if not other_percentages:
+            return span
+
+        primary_value = ""
+        comparator_pattern = r"(?:trong khi|so với|versus|\bvs\.?\b|compared (?:with|to))"
+        comparators = list(re.finditer(comparator_pattern, lowered_span[: endpoint.start()]))
+        if comparators:
+            comparator = comparators[-1]
+            prefix = lowered_span[: comparator.start()]
+            boundaries = list(re.finditer(r"[.!?;]\s*", prefix))
+            clause_start = boundaries[-1].end() if boundaries else 0
+            left_clause = lowered_span[clause_start : comparator.start()]
+
+            subject_markers = list(
+                re.finditer(
+                    r"\b(?:kg|hệ thống|phương pháp|mô hình|system|method|model)\b",
+                    left_clause,
+                )
+            )
+            metric_region = left_clause[subject_markers[-1].end() :] if subject_markers else left_clause
+            left_percentages = list(re.finditer(raw_percent, metric_region))
+            if left_percentages:
+                primary_value = re.sub(r"\s+", "", left_percentages[0].group(0))
+
+        if not primary_value:
+            before_endpoint = [match for match in other_percentages if match.end() <= endpoint.start()]
+            primary = before_endpoint[-1] if before_endpoint else other_percentages[0]
+            primary_value = re.sub(r"\s+", "", primary.group(0))
+        subject = "KG" if re.search(r"\bKG\b", span, flags=re.IGNORECASE) else "Phương pháp được đánh giá"
+        return f"{subject} đạt {primary_value} so với {baseline_value} của {baseline_label}."
+
+    @staticmethod
+    def _claim_selection_bonus(query: str, span: str) -> float:
+        lowered_query = query.casefold()
+        lowered_span = span.casefold()
+        bonus = 0.0
+
+        numeric_values = re.findall(r"\b\d[\d.,]*%?\b", span)
+        if numeric_values and any(
+            phrase in lowered_query
+            for phrase in ("kết quả", "thực nghiệm", "hiệu năng", "thay đổi", "tăng", "giảm")
+        ):
+            bonus += 0.25
+
+        if "suy luận" in lowered_query and any(
+            phrase in lowered_query for phrase in ("sâu hơn", "độ sâu", "thay đổi", "tăng", "giảm")
+        ):
+            hop_markers = set(re.findall(r"\b\d+\s*[-‑–‐]\s*hop\b", lowered_span))
+            if len(hop_markers) >= 2:
+                bonus += 0.65
+            if any(phrase in lowered_span for phrase in ("theo độ sâu", "lần lượt", "tăng", "giảm")):
+                bonus += 0.25
+
+        if any(phrase in lowered_query for phrase in ("tra cứu từ khóa", "tìm kiếm từ khóa", "baseline")):
+            if numeric_values and any(
+                phrase in lowered_span for phrase in ("tra cứu từ khóa", "tìm kiếm từ khóa", "baseline")
+            ):
+                bonus += 0.35
+
+        return bonus
+
     def _extract_numbered_item(
         self,
         query: str,
@@ -271,16 +415,16 @@ class GroundedAnswerGenerator:
         matches.sort(reverse=True)
         return matches[0][2]
 
-    def _best_matching_span(
+    def _best_matching_span_candidate(
         self,
         query: str,
         evidence: list[dict[str, Any]],
-    ) -> str | None:
+    ) -> tuple[str, str] | None:
         query_tokens = focus_tokens(query)
         if not query_tokens:
             return None
 
-        matches: list[tuple[float, int, str]] = []
+        matches: list[tuple[int, float, int, str, str]] = []
         for evidence_rank, item in enumerate(evidence):
             base_score = float(item.get("score", 0.0) or 0.0)
             source_text = item.get("content", "") or item.get("caption", "")
@@ -295,12 +439,95 @@ class GroundedAnswerGenerator:
                 span_precision = overlap_count / max(len(span_tokens), 1)
                 score = 2.0 * query_coverage + 0.5 * span_precision + 0.1 * base_score
                 score += 2.0 * selection_bonus(query, {**item, 'content': span})
-                matches.append((score, -evidence_rank, span))
+                score += self._claim_selection_bonus(query, span)
+                explicit_pair = int(self._has_explicit_baseline_endpoint_pair(query, span))
+                matches.append((explicit_pair, score, -evidence_rank, item['evidence_id'], span))
 
         if not matches:
             return None
         matches.sort(reverse=True)
-        return matches[0][2]
+        return matches[0][3], matches[0][4]
+
+    def _best_matching_span(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+    ) -> str | None:
+        candidate = self._best_matching_span_candidate(query, evidence)
+        return candidate[1] if candidate else None
+
+    @staticmethod
+    def _trim_compound_claim_span(query: str, span: str) -> str:
+        normalized = re.sub(r"\s+", " ", span).strip()
+        if not normalized:
+            return normalized
+
+        compressed = GroundedAnswerGenerator._compress_explicit_baseline_endpoint_pair(query, normalized)
+        if compressed != normalized:
+            return compressed
+
+        # Explanatory/applicability tails are useful context, but they usually lower
+        # answer precision once the requested quantitative claim is already present.
+        normalized = re.split(
+            r",\s*(?:qua\s+đó|từ\s+đó|do\s+đó|phản\s+ánh)\b",
+            normalized,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].rstrip(" ,;")
+
+        lowered_query = query.casefold()
+        metric_phrases = (
+            "độ chính xác",
+            "precision",
+            "recall",
+            "thời gian",
+            "latency",
+            "vram",
+        )
+        conjunctions = list(re.finditer(r",?\s+và\s+", normalized, flags=re.IGNORECASE))
+        for match in reversed(conjunctions):
+            tail = normalized[match.end() :].lstrip()
+            lowered_tail = tail.casefold()
+            unrelated_metric = next(
+                (
+                    metric
+                    for metric in metric_phrases
+                    if lowered_tail.startswith(metric) and metric not in lowered_query
+                ),
+                None,
+            )
+            if unrelated_metric:
+                normalized = normalized[: match.start()].rstrip(" ,;")
+
+        if normalized and normalized[-1] not in ".!?":
+            normalized += "."
+        return normalized
+
+    def _compound_answer(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+    ) -> tuple[str, list[str]] | None:
+        clauses = self._compound_clauses(query)
+        if not clauses:
+            return None
+
+        selected: list[tuple[str, str]] = []
+        for clause in clauses:
+            candidate = self._best_matching_span_candidate(clause, evidence)
+            if candidate is None:
+                return None
+            evidence_id, span = candidate
+            selected.append((evidence_id, self._trim_compound_claim_span(clause, span)))
+
+        spans: list[str] = []
+        evidence_ids: list[str] = []
+        for evidence_id, span in selected:
+            if span not in spans:
+                spans.append(span)
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+        return " ".join(spans), evidence_ids
 
     @staticmethod
     def _asks_for_answer(query: str) -> bool:
@@ -380,6 +607,11 @@ class GroundedAnswerGenerator:
             if table_answer:
                 answer, evidence_id, selected_cells = table_answer
                 answer_ids = [evidence_id]
+
+        if not answer:
+            compound_answer = self._compound_answer(query, evidence)
+            if compound_answer:
+                answer, answer_ids = compound_answer
 
         if not answer:
             answer = self._best_matching_span(query, evidence) or ""

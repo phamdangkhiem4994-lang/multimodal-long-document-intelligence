@@ -563,6 +563,54 @@ def test_sufficiency_does_not_treat_page_numbers_or_another_year_as_the_requeste
     assert "năm 2027" in assessment["missing"]
 
 
+def test_sufficiency_requires_support_for_each_explicit_compound_clause():
+    assessment = assess_evidence_sufficiency(
+        (
+            "Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả "
+            "thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?"
+        ),
+        [
+            {
+                "type": "text",
+                "content": (
+                    "Đánh giá thực nghiệm cho thấy KG đạt F1-score 92%, trong khi phương pháp "
+                    "tra cứu từ khóa chỉ đạt 57%."
+                ),
+            }
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+    assert "vế 2" in assessment["missing"]
+
+
+def test_sufficiency_does_not_accept_depth_topic_without_performance_evidence():
+    assessment = assess_evidence_sufficiency(
+        (
+            "Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả "
+            "thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?"
+        ),
+        [
+            {
+                "type": "text",
+                "content": (
+                    "Đánh giá thực nghiệm cho thấy KG đạt F1-score 92%, trong khi phương pháp "
+                    "tra cứu từ khóa chỉ đạt 57%."
+                ),
+            },
+            {
+                "type": "text",
+                "content": (
+                    "Nhóm nghiên cứu xây dựng tập 50 câu hỏi được phân loại theo độ sâu suy luận."
+                ),
+            },
+        ],
+    )
+
+    assert assessment["sufficient"] is False
+    assert "vế 2" in assessment["missing"]
+
+
 def test_query_pipeline_refuses_quantitative_unit_when_measurement_is_missing():
     document = {
         "document_id": "paper",
@@ -644,6 +692,60 @@ def test_query_pipeline_retries_with_more_evidence_before_refusing():
 
     assert result["grounding_status"] == "grounded"
     assert "2024: 130" in result["answer"]
+    assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
+
+
+def test_query_pipeline_retries_missing_compound_clause_with_larger_clause_search():
+    question = (
+        "Đóng góp dùng đồ thị để khắc phục hạn chế của tra cứu từ khóa có được kết quả "
+        "thực nghiệm hỗ trợ không, và khi suy luận sâu hơn thì hiệu năng thay đổi ra sao?"
+    )
+
+    comparison = {
+        "evidence_id": "comparison",
+        "document_id": "paper",
+        "page": 2,
+        "type": "text",
+        "content": (
+            "Đánh giá thực nghiệm cho thấy KG đạt F1-score 92%, trong khi phương pháp "
+            "tra cứu từ khóa chỉ đạt 57%."
+        ),
+        "score": 0.8,
+    }
+    depth = {
+        "evidence_id": "depth",
+        "document_id": "paper",
+        "page": 7,
+        "type": "text",
+        "content": (
+            "Phân tích theo độ sâu suy luận cho thấy F1 lần lượt đạt 97% ở 1-hop, "
+            "91% ở 2-hop và 81% ở 3-hop."
+        ),
+        "score": 0.7,
+    }
+
+    class ClauseProgressiveRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            evidence = [comparison]
+            if query.casefold().startswith("khi suy luận") and top_k > 3:
+                evidence = [depth]
+            return RetrievalResult(
+                query=query,
+                evidence=evidence,
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    result = QueryPipeline(ClauseProgressiveRetriever()).run(
+        question,
+        document_id="paper",
+        top_k=5,
+    )
+
+    assert result["grounding_status"] == "grounded"
+    assert all(value in result["answer"] for value in ("92%", "57%", "97%", "91%", "81%"))
     assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
 
 

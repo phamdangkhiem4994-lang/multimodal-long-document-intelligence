@@ -233,15 +233,30 @@ class QueryPipeline:
         sufficiency = assess_evidence_sufficiency(question, context["evidence"])
         supplemental_retrieval = False
         if not sufficiency["sufficient"]:
+            supplemental_top_k = max(top_k * 2, 10)
             supplemental = self.retriever.search(
                 question,
-                top_k=max(top_k * 2, 10),
+                top_k=supplemental_top_k,
                 document_id=document_id,
             )
             combined = {
                 item["evidence_id"]: item
                 for item in [*retrieval.evidence, *supplemental.evidence]
             }
+            if subqueries:
+                supplemental_clause_top_k = min(
+                    supplemental_top_k,
+                    max(top_k, 5),
+                )
+                for subquery in subqueries:
+                    clause_result = self.retriever.search(
+                        subquery,
+                        top_k=supplemental_clause_top_k,
+                        document_id=document_id,
+                    )
+                    for item in clause_result.evidence:
+                        combined.setdefault(item["evidence_id"], item)
+                retrieval.metadata["supplemental_clause_top_k"] = supplemental_clause_top_k
             expanded = self.retriever.expand(list(combined.values()))
             seed_ids = list(combined)
             if requested_pages and document_id is not None:
@@ -257,7 +272,7 @@ class QueryPipeline:
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
             sufficiency = assess_evidence_sufficiency(question, context["evidence"])
             supplemental_retrieval = True
-            retrieval.metadata["supplemental_top_k"] = max(top_k * 2, 10)
+            retrieval.metadata["supplemental_top_k"] = supplemental_top_k
 
         sufficiency["supplemental_retrieval"] = supplemental_retrieval
         visual_can_resolve = (
