@@ -473,6 +473,102 @@ def test_query_pipeline_calculates_percentage_point_difference_from_structured_t
     assert "88%" not in result["answer"]
 
 
+def test_sufficiency_accepts_year_column_operands_for_relative_growth():
+    assessment = assess_evidence_sufficiency(
+        (
+            "Dựa vào bảng tài chính giai đoạn 2020–2024, doanh thu FPT năm 2024 "
+            "tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm so với 2023?"
+        ),
+        [
+            {
+                "evidence_id": "financial-table",
+                "type": "table",
+                "content": "Chỉ tiêu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+                "metadata": {
+                    "unit": "tỷ VNĐ",
+                    "rows": [
+                        ["Chỉ tiêu", "2023", "2024"],
+                        ["Tổng doanh thu", "52.618", "62.849"],
+                    ],
+                },
+            }
+        ],
+    )
+
+    assert assessment["requested_years"] == ["2024", "2023"]
+    assert assessment["comparison_required"] is True
+    assert assessment["sufficient"] is True
+
+
+def test_query_pipeline_calculates_table_growth_without_vlm():
+    document = {
+        "document_id": "fpt-financials",
+        "pages": [
+            {
+                "number": 11,
+                "width": 1000,
+                "height": 1400,
+                "elements": [
+                    {
+                        "element_id": "financial-table",
+                        "type": "table",
+                        "page": 11,
+                        "caption": "Kết quả kinh doanh giai đoạn 2020–2024",
+                        "content": (
+                            "Chỉ tiêu | 2023 | 2024\n"
+                            "Tổng doanh thu | 52.618 | 62.849\n"
+                            "Lợi nhuận trước thuế | 9.203 | 11.071"
+                        ),
+                        "metadata": {
+                            "unit": "tỷ VNĐ",
+                            "rows": [
+                                ["Chỉ tiêu", "2023", "2024"],
+                                ["Tổng doanh thu", "52.618", "62.849"],
+                                ["Lợi nhuận trước thuế", "9.203", "11.071"],
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM should not replace deterministic structured-table arithmetic")
+
+    reasoner = ExplodingReasoner()
+    result = QueryPipeline(
+        HybridRetrievalService(indexer), multimodal_reasoner=reasoner
+    ).run(
+        (
+            "Dựa vào bảng tài chính giai đoạn 2020–2024, doanh thu FPT năm 2024 "
+            "tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm so với 2023?"
+        ),
+        document_id="fpt-financials",
+        top_k=4,
+    )
+
+    assert result["answer"] == "Tăng 10.231 tỷ VNĐ, tương ứng khoảng 19,4%."
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [11]
+    assert result["metadata"]["answer_evidence_ids"] == ["financial-table"]
+    assert len(result["metadata"]["selected_cells"]) == 2
+    assert [calc["operation"] for calc in result["metadata"]["calculation"]] == [
+        "subtract",
+        "relative_growth",
+    ]
+    assert reasoner.called is False
+
+
 def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
     document = {
         "document_id": "ocr-dialogue",

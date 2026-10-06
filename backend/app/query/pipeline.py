@@ -6,6 +6,7 @@ import re
 from app.reasoning.answer_selection import (
     select_metric_row,
     select_percentage_point_difference,
+    select_table_growth,
     select_year_cells,
 )
 from app.reasoning.generator import GroundedAnswerGenerator
@@ -298,6 +299,7 @@ class QueryPipeline:
         visual_intent = bool(retrieval.metadata.get("visual_intent"))
         structured_table_answer = (
             select_percentage_point_difference(question, context["evidence"])
+            or select_table_growth(question, context["evidence"])
             or select_year_cells(question, context["evidence"])
             or select_metric_row(question, context["evidence"])
         )

@@ -7,6 +7,7 @@ from .answer_selection import (
     selection_bonus,
     select_metric_row,
     select_percentage_point_difference,
+    select_table_growth,
     select_year_cells,
     span_matches_constraints,
 )
@@ -524,12 +525,18 @@ class GroundedAnswerGenerator:
         calculations: list[dict[str, Any]] = []
         used_calculation = False
         for clause in clauses:
-            calculated = select_percentage_point_difference(clause, evidence)
+            calculated = (
+                select_percentage_point_difference(clause, evidence)
+                or select_table_growth(clause, evidence)
+            )
             if calculated is not None:
                 answer, evidence_id, cells, calculation = calculated
                 selected.append((evidence_id, answer))
                 selected_cells.extend(cells)
-                calculations.append(calculation)
+                if isinstance(calculation, list):
+                    calculations.extend(calculation)
+                else:
+                    calculations.append(calculation)
                 used_calculation = True
                 continue
             candidate = self._best_matching_span_candidate(clause, evidence)
@@ -641,7 +648,10 @@ class GroundedAnswerGenerator:
                 answer, answer_ids, selected_cells, calculation, _ = compound_answer
 
         if not answer:
-            calculated_answer = select_percentage_point_difference(query, evidence)
+            calculated_answer = (
+                select_percentage_point_difference(query, evidence)
+                or select_table_growth(query, evidence)
+            )
             if calculated_answer:
                 answer, evidence_id, selected_cells, calculation = calculated_answer
                 answer_ids = [evidence_id]

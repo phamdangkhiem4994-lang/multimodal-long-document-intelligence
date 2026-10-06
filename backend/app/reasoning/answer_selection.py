@@ -364,3 +364,89 @@ def select_percentage_point_difference(query, evidence):
         return None
     _, answer, evidence_id, selected_cells, calculation = max(candidates, key=lambda entry: entry[0])
     return answer, evidence_id, selected_cells, calculation
+
+
+def select_table_growth(query, evidence):
+    lowered = query.casefold()
+    if any(phrase in lowered for phrase in ('điểm phần trăm', 'percentage point')):
+        return None
+    if not any(marker in lowered for marker in ('tăng', 'increase', 'increased', 'growth', 'grew')):
+        return None
+    if not any(marker in lowered for marker in ('so với', 'compared with', 'compared to', 'versus', ' vs ')):
+        return None
+
+    years = requested_years(query)
+    if len(years) != 2:
+        return None
+
+    selected = select_year_cells(query, evidence)
+    if selected is None:
+        return None
+    _, evidence_id, cells = selected
+    cells_by_year = {str(cell.get('header')): cell for cell in cells}
+
+    target_match = re.search(
+        r'\b(?:năm\s+)?((?:19|20)\d{2})\s+(?:tăng|increase(?:d)?|grew)\b',
+        query,
+        flags=re.IGNORECASE,
+    )
+    baseline_match = re.search(
+        r'\b(?:so\s+với|compared\s+(?:with|to)|versus|vs\.?)\s+(?:năm\s+)?((?:19|20)\d{2})\b',
+        query,
+        flags=re.IGNORECASE,
+    )
+    target_year = target_match.group(1) if target_match else years[0]
+    baseline_year = baseline_match.group(1) if baseline_match else next(
+        (year for year in years if year != target_year),
+        None,
+    )
+    if not baseline_year or target_year not in cells_by_year or baseline_year not in cells_by_year:
+        return None
+
+    target_cell = cells_by_year[target_year]
+    baseline_cell = cells_by_year[baseline_year]
+    target_value = _parse_decimal(target_cell.get('value'))
+    baseline_value = _parse_decimal(baseline_cell.get('value'))
+    if target_value is None or baseline_value is None or baseline_value == 0:
+        return None
+
+    delta = target_value - baseline_value
+    if delta < 0:
+        return None
+    relative_growth = (delta / baseline_value * Decimal('100')).quantize(Decimal('0.1'))
+
+    delta_display = _format_decimal(delta)
+    growth_display = _format_decimal(relative_growth)
+    localized_growth = growth_display.replace('.', ',')
+    unit = str(target_cell.get('unit') or baseline_cell.get('unit') or '').strip()
+    unit_suffix = f' {unit}' if unit else ''
+    answer = f'Tăng {delta_display}{unit_suffix}, tương ứng khoảng {localized_growth}%.'
+
+    operand_left = {
+        'evidence_id': evidence_id,
+        'page': target_cell.get('page'),
+        'value': _format_decimal(target_value),
+    }
+    operand_right = {
+        'evidence_id': evidence_id,
+        'page': baseline_cell.get('page'),
+        'value': _format_decimal(baseline_value),
+    }
+    calculations = [
+        {
+            'operation': 'subtract',
+            'unit': unit,
+            'left': operand_left,
+            'right': operand_right,
+            'result': delta_display,
+        },
+        {
+            'operation': 'relative_growth',
+            'unit': 'percent',
+            'left': dict(operand_left),
+            'right': dict(operand_right),
+            'result': growth_display,
+        },
+    ]
+    ordered_cells = [target_cell, baseline_cell]
+    return answer, evidence_id, ordered_cells, calculations

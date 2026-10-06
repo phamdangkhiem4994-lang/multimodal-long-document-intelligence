@@ -358,6 +358,88 @@ def test_generator_calculates_percentage_point_difference_from_matching_table_ro
     }
 
 
+def test_generator_calculates_absolute_and_relative_growth_from_year_columns():
+    result = GroundedAnswerGenerator().generate(
+        (
+            'Dựa vào bảng tài chính giai đoạn 2020–2024, doanh thu FPT năm 2024 '
+            'tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm so với 2023?'
+        ),
+        [
+            {
+                'evidence_id': 'financial-table',
+                'page': 11,
+                'type': 'table',
+                'caption': 'Kết quả kinh doanh giai đoạn 2020–2024',
+                'content': (
+                    'Chỉ tiêu | 2023 | 2024\n'
+                    'Tổng doanh thu | 52.618 | 62.849\n'
+                    'Lợi nhuận trước thuế | 9.203 | 11.071'
+                ),
+                'metadata': {
+                    'unit': 'tỷ VNĐ',
+                    'rows': [
+                        ['Chỉ tiêu', '2023', '2024'],
+                        ['Tổng doanh thu', '52.618', '62.849'],
+                        ['Lợi nhuận trước thuế', '9.203', '11.071'],
+                    ],
+                    'cell_bboxes': [
+                        [None, None, None],
+                        [None, {'x0': 200}, {'x0': 300}],
+                        [None, None, None],
+                    ],
+                },
+            }
+        ],
+    )
+
+    assert result['answer'] == 'Tăng 10.231 tỷ VNĐ, tương ứng khoảng 19,4%.'
+    assert result['metadata']['answer_evidence_ids'] == ['financial-table']
+    assert [(cell['header'], cell['label'], cell['value']) for cell in result['metadata']['selected_cells']] == [
+        ('2024', 'Tổng doanh thu', '62.849'),
+        ('2023', 'Tổng doanh thu', '52.618'),
+    ]
+    assert result['metadata']['calculation'] == [
+        {
+            'operation': 'subtract',
+            'unit': 'tỷ VNĐ',
+            'left': {'evidence_id': 'financial-table', 'page': 11, 'value': '62.849'},
+            'right': {'evidence_id': 'financial-table', 'page': 11, 'value': '52.618'},
+            'result': '10.231',
+        },
+        {
+            'operation': 'relative_growth',
+            'unit': 'percent',
+            'left': {'evidence_id': 'financial-table', 'page': 11, 'value': '62.849'},
+            'right': {'evidence_id': 'financial-table', 'page': 11, 'value': '52.618'},
+            'result': '19.4',
+        },
+    ]
+
+
+def test_generator_does_not_divide_by_zero_for_relative_growth():
+    result = GroundedAnswerGenerator().generate(
+        'Doanh thu năm 2024 tăng bao nhiêu phần trăm so với 2023?',
+        [
+            {
+                'evidence_id': 'zero-baseline',
+                'page': 11,
+                'type': 'table',
+                'content': 'Chỉ tiêu | 2023 | 2024\nDoanh thu | 0 | 10',
+                'metadata': {
+                    'unit': 'tỷ VNĐ',
+                    'rows': [
+                        ['Chỉ tiêu', '2023', '2024'],
+                        ['Doanh thu', '0', '10'],
+                    ],
+                },
+            }
+        ],
+    )
+
+    assert result['grounding_status'] == 'unsupported'
+    assert 'calculation' not in result['metadata']
+
+
 def test_generator_synthesizes_table_calculation_with_explanation_from_another_page():
     result = GroundedAnswerGenerator().generate(
         'Bảng 2 cho thấy F1 của KG cao hơn tìm kiếm từ khóa bao nhiêu điểm phần trăm, '

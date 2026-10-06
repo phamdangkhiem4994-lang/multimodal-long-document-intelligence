@@ -116,6 +116,12 @@ def _evidence_text(item: dict[str, Any]) -> str:
 
 
 def _requested_years(query: str) -> list[str]:
+    query = re.sub(
+        r'(?:giai\s+đoạn|period)\s*(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}',
+        '',
+        query,
+        flags=re.IGNORECASE,
+    )
     ignored: set[str] = set()
     for pattern in _REPORT_YEAR_PATTERNS:
         ignored.update(re.findall(pattern, query, flags=re.IGNORECASE))
@@ -269,7 +275,11 @@ def _requires_quantitative_comparison(query: str) -> bool:
     has_between = bool(
         re.search(r"\b(?:giữa|between)\b", lowered, flags=re.UNICODE)
     )
-    return has_comparative or has_difference or has_between
+    has_growth_comparison = (
+        any(marker in lowered for marker in ("tăng", "increase", "increased", "growth", "grew"))
+        and bool(_COMPARISON_SPLIT_PATTERN.search(query))
+    )
+    return has_comparative or has_difference or has_between or has_growth_comparison
 
 
 def _comparison_side_texts(query: str) -> tuple[str, str] | None:
@@ -501,7 +511,41 @@ def _prose_supports_comparison_side(
     )
 
 
+def _table_has_year_column_operands(query: str, evidence: list[dict[str, Any]]) -> bool:
+    years = _requested_years(query)
+    if len(years) != 2:
+        return False
+    for item in evidence:
+        if item.get("type") != "table":
+            continue
+        rows = item.get("metadata", {}).get("rows", []) or []
+        if len(rows) < 2:
+            continue
+        header = [str(cell or "").strip() for cell in rows[0]]
+        if not set(years) <= set(header) or any(header.count(year) != 1 for year in years):
+            continue
+        columns = [header.index(year) for year in years]
+        for row in rows[1:]:
+            if not row or len(row) <= max(columns):
+                continue
+            label = str(row[0] or "")
+            if not _source_matches_requested_metric(label, query):
+                continue
+            declared_unit = str(item.get("metadata", {}).get("unit", "") or "")
+            if all(
+                _numeric_operand_present(
+                    " ".join(part for part in (str(row[col] or ""), header[col], declared_unit) if part),
+                    query,
+                )
+                for col in columns
+            ):
+                return True
+    return False
+
+
 def _has_two_comparison_operands(query: str, evidence: list[dict[str, Any]]) -> bool:
+    if _table_has_year_column_operands(query, evidence):
+        return True
     side_tokens = _comparison_side_tokens(query)
     if not side_tokens:
         return False
