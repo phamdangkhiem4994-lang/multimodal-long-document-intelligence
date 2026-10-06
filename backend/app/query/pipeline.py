@@ -205,7 +205,13 @@ class QueryPipeline:
         # number of clause hits before evidence-graph expansion.
         subqueries = [
             part.strip()
-            for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", question, flags=re.IGNORECASE)
+            for part in re.split(
+                r",\s*và\s+|;\s*(?:và\s+)?|"
+                r"\s+và\s+(?=(?:[\w-]+\s+){1,3}nào\b)|"
+                r"\s+and\s+(?=(?:which|what|who|where|how)\b)",
+                question,
+                flags=re.IGNORECASE,
+            )
             if len(part.split()) >= 4
         ]
         if 1 < len(subqueries) <= 3:
@@ -303,6 +309,16 @@ class QueryPipeline:
             or select_year_cells(question, context["evidence"])
             or select_metric_row(question, context["evidence"])
         )
+        if structured_table_answer is None:
+            for subquery in subqueries:
+                structured_table_answer = (
+                    select_percentage_point_difference(subquery, context["evidence"])
+                    or select_table_growth(subquery, context["evidence"])
+                    or select_year_cells(subquery, context["evidence"])
+                    or select_metric_row(subquery, context["evidence"])
+                )
+                if structured_table_answer is not None:
+                    break
         needs_visual_reasoning = (
             visual_intent or text_support < 0.65
         ) and structured_table_answer is None

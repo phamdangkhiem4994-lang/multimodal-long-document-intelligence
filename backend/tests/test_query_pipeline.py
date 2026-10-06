@@ -500,6 +500,60 @@ def test_sufficiency_accepts_year_column_operands_for_relative_growth():
     assert assessment["sufficient"] is True
 
 
+def test_sufficiency_infers_previous_year_operand_for_growth_percentage():
+    question = (
+        "Đối chiếu bảng doanh thu giai đoạn 2020–2024 với phân tích kết quả theo khối: "
+        "doanh thu 2024 tăng bao nhiêu phần trăm và khối nào được xác định là động lực dẫn dắt?"
+    )
+    evidence = [
+        {
+            "evidence_id": "financial-table",
+            "type": "table",
+            "content": "Chỉ tiêu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+            "metadata": {
+                "unit": "tỷ VNĐ",
+                "rows": [
+                    ["Chỉ tiêu", "2023", "2024"],
+                    ["Tổng doanh thu", "52.618", "62.849"],
+                ],
+            },
+        },
+        {
+            "evidence_id": "segment-analysis",
+            "type": "text",
+            "content": "Khối Công nghệ là động lực dẫn dắt, với tăng trưởng doanh thu 24,4%.",
+        },
+    ]
+
+    assessment = assess_evidence_sufficiency(question, evidence)
+
+    assert assessment["requested_years"] == ["2024"]
+    assert len(assessment["compound_clauses"]) == 2
+    assert assessment["comparison_required"] is True
+    assert assessment["sufficient"] is True
+
+    missing_baseline = assess_evidence_sufficiency(
+        question,
+        [
+            {
+                "evidence_id": "target-only",
+                "type": "table",
+                "content": "Chỉ tiêu | 2024\nTổng doanh thu | 62.849",
+                "metadata": {
+                    "unit": "tỷ VNĐ",
+                    "rows": [
+                        ["Chỉ tiêu", "2024"],
+                        ["Tổng doanh thu", "62.849"],
+                    ],
+                },
+            },
+            evidence[1],
+        ],
+    )
+    assert missing_baseline["sufficient"] is False
+    assert "hai toán hạng so sánh định lượng" in missing_baseline["missing"]
+
+
 def test_query_pipeline_calculates_table_growth_without_vlm():
     document = {
         "document_id": "fpt-financials",
@@ -569,6 +623,71 @@ def test_query_pipeline_calculates_table_growth_without_vlm():
     assert reasoner.called is False
 
 
+def test_query_pipeline_synthesizes_inferred_growth_with_driver_prose_without_vlm():
+    question = (
+        "Đối chiếu bảng doanh thu giai đoạn 2020–2024 với phân tích kết quả theo khối: "
+        "doanh thu 2024 tăng bao nhiêu phần trăm và khối nào được xác định là động lực dẫn dắt?"
+    )
+    table = {
+        "evidence_id": "financial-table",
+        "document_id": "fpt-report",
+        "page": 11,
+        "type": "table",
+        "caption": "Kết quả kinh doanh giai đoạn 2020–2024",
+        "content": "Chỉ tiêu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+        "metadata": {
+            "unit": "tỷ VNĐ",
+            "rows": [
+                ["Chỉ tiêu", "2023", "2024"],
+                ["Tổng doanh thu", "52.618", "62.849"],
+            ],
+        },
+        "score": 0.9,
+    }
+    driver = {
+        "evidence_id": "segment-analysis",
+        "document_id": "fpt-report",
+        "page": 51,
+        "type": "text",
+        "content": "Khối Công nghệ là động lực dẫn dắt, với tăng trưởng doanh thu 24,4%.",
+        "score": 0.8,
+    }
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[table, driver],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM should not be needed when table and prose are sufficient")
+
+    reasoner = ExplodingReasoner()
+    result = QueryPipeline(
+        FixedRetriever(), multimodal_reasoner=reasoner
+    ).run(question, document_id="fpt-report", top_k=4)
+
+    assert result["grounding_status"] == "grounded"
+    assert "19,4%" in result["answer"]
+    assert "Khối Công nghệ" in result["answer"]
+    assert "24,4%" in result["answer"]
+    assert result["metadata"]["answer_evidence_ids"] == ["financial-table", "segment-analysis"]
+    assert set(result["pages"]) == {11, 51}
+    assert reasoner.called is False
+
+
 def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
     document = {
         "document_id": "ocr-dialogue",
@@ -631,6 +750,101 @@ def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
         "an-label",
         "an-answer",
     }
+
+
+def test_query_pipeline_recovers_adjacent_native_text_for_compound_clause():
+    question = (
+        "Đối chiếu bảng doanh thu giai đoạn 2025–2029 với phân tích kết quả theo khối: "
+        "doanh thu 2029 tăng bao nhiêu phần trăm và khối nào được xác định là động lực dẫn dắt?"
+    )
+    document = {
+        "document_id": "generic-report",
+        "pages": [
+            {
+                "number": 42,
+                "elements": [
+                    {
+                        "element_id": "segment-intro",
+                        "type": "text",
+                        "page": 42,
+                        "provenance": ["pdf_native:block", "layout:font_heuristic"],
+                        "content": "Kết quả kinh doanh được phân tích theo từng khối và mức đóng góp.",
+                    },
+                    {
+                        "element_id": "segment-context",
+                        "type": "text",
+                        "page": 42,
+                        "provenance": ["pdf_native:block", "layout:font_heuristic"],
+                        "content": "Các khối cốt lõi đều duy trì đà tăng trưởng tích cực.",
+                    },
+                    {
+                        "element_id": "segment-driver",
+                        "type": "text",
+                        "page": 42,
+                        "provenance": ["pdf_native:block", "layout:font_heuristic"],
+                        "content": (
+                            "Khối Nền tảng ghi nhận tăng trưởng doanh thu 31%, tiếp tục đóng vai trò "
+                            "động lực dẫn dắt."
+                        ),
+                    },
+                ],
+            }
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+    table = {
+        "evidence_id": "revenue-table",
+        "document_id": "generic-report",
+        "page": 7,
+        "type": "table",
+        "caption": "Bảng doanh thu",
+        "content": "Chỉ tiêu | 2028 | 2029\nDoanh thu | 100 | 120\nMức tăng doanh thu: 20%",
+        "metadata": {
+            "unit": "tỷ đồng",
+            "rows": [
+                ["Chỉ tiêu", "2028", "2029"],
+                ["Doanh thu", "100", "120"],
+            ],
+        },
+        "score": 0.95,
+    }
+    seed = {
+        "evidence_id": "segment-intro",
+        "document_id": "generic-report",
+        "page": 42,
+        "type": "text",
+        "provenance": ["pdf_native:block", "layout:font_heuristic"],
+        "content": "Kết quả kinh doanh được phân tích theo từng khối và mức đóng góp.",
+        "score": 0.8,
+    }
+    distractor = {
+        "evidence_id": "strategy-risk",
+        "document_id": "generic-report",
+        "page": 88,
+        "type": "text",
+        "content": "Rủi ro chiến lược có thể dẫn tới việc xác định sai động lực phát triển.",
+        "score": 0.9,
+    }
+
+    class SeedOnlyRetriever(HybridRetrievalService):
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[table, seed, distractor],
+                metadata={"visual_intent": False},
+            )
+
+    result = QueryPipeline(SeedOnlyRetriever(indexer)).run(
+        question,
+        document_id="generic-report",
+        top_k=5,
+    )
+
+    assert result["grounding_status"] == "grounded"
+    assert "Khối Nền tảng" in result["answer"]
+    assert "31%" in result["answer"]
+    assert "segment-driver" in result["metadata"]["answer_evidence_ids"]
 
 
 def test_query_pipeline_returns_answer_with_graph_expanded_evidence():
@@ -734,6 +948,44 @@ def test_sufficiency_requires_support_for_each_explicit_compound_clause():
 
     assert assessment["sufficient"] is False
     assert "vế 2" in assessment["missing"]
+
+
+def test_sufficiency_requires_entity_anchor_for_interrogative_entity_clause():
+    question = (
+        "Kết quả kiểm thử đã được ghi nhận ra sao, và nhóm nào được xác định là tác nhân dẫn đầu?"
+    )
+    distractor = [
+        {
+            "type": "text",
+            "content": "Kết quả kiểm thử đã được ghi nhận đầy đủ.",
+        },
+        {
+            "type": "text",
+            "content": (
+                "Rủi ro vận hành có thể dẫn tới việc xác định sai tác nhân ưu tiên."
+            ),
+        },
+    ]
+
+    assessment = assess_evidence_sufficiency(question, distractor)
+
+    assert assessment["sufficient"] is False
+    assert "vế 2" in assessment["missing"]
+
+    supported = assess_evidence_sufficiency(
+        question,
+        [
+            distractor[0],
+            {
+                "type": "text",
+                "content": (
+                    "Nhóm Hạ tầng được xác định là tác nhân dẫn đầu trong giai đoạn đánh giá."
+                ),
+            },
+        ],
+    )
+
+    assert supported["sufficient"] is True
 
 
 def test_sufficiency_does_not_accept_depth_topic_without_performance_evidence():

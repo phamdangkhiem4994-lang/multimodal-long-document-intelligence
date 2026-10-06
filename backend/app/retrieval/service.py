@@ -78,16 +78,10 @@ class HybridRetrievalService:
         return rendered
 
     @staticmethod
-    def _is_ocr_text(item: dict[str, Any]) -> bool:
-        if str(item.get("type", "")).lower() not in {"text", "paragraph"}:
-            return False
-        provenance = [
-            *(item.get("provenance", []) or []),
-            *(item.get("source_provenance", []) or []),
-        ]
-        return any("ocr" in str(source).lower() for source in provenance)
+    def _is_contextual_text(item: dict[str, Any]) -> bool:
+        return str(item.get("type", "")).lower() in {"text", "paragraph"}
 
-    def _ocr_neighbors(self, evidence: list[dict], radius: int = 2) -> list[dict]:
+    def _text_neighbors(self, evidence: list[dict], radius: int = 2) -> list[dict]:
         if self.indexer is None or radius < 1:
             return []
 
@@ -100,7 +94,7 @@ class HybridRetrievalService:
         evidence_fn = getattr(self.indexer, "evidence", None)
 
         for seed in evidence:
-            if not self._is_ocr_text(seed):
+            if not self._is_contextual_text(seed):
                 continue
             document_id = seed.get("document_id")
             page_number = int(seed.get("page") or 0)
@@ -137,7 +131,7 @@ class HybridRetrievalService:
             for sibling in page_elements[start:stop]:
                 sibling_id = sibling.get("element_id")
                 identity = (document_id, sibling_id)
-                if not sibling_id or identity in seen or not self._is_ocr_text(sibling):
+                if not sibling_id or identity in seen or not self._is_contextual_text(sibling):
                     continue
                 hydrated = evidence_fn(document_id, sibling_id) if callable(evidence_fn) else None
                 neighbor = dict(hydrated or sibling)
@@ -243,9 +237,9 @@ class HybridRetrievalService:
         if self.indexer is None:
             return evidence
         seeds = [dict(item) for item in evidence]
-        ocr_neighbors = self._ocr_neighbors(seeds)
+        text_neighbors = self._text_neighbors(seeds)
         neighbors_by_page: dict[tuple[Any, int], list[str]] = {}
-        for neighbor in ocr_neighbors:
+        for neighbor in text_neighbors:
             identity = (
                 neighbor.get("document_id"),
                 int(neighbor.get("page") or 0),
@@ -253,7 +247,7 @@ class HybridRetrievalService:
             neighbors_by_page.setdefault(identity, []).append(neighbor["evidence_id"])
 
         for seed in seeds:
-            if not self._is_ocr_text(seed):
+            if not self._is_contextual_text(seed):
                 continue
             identity = (seed.get("document_id"), int(seed.get("page") or 0))
             contextual_ids = neighbors_by_page.get(identity, [])
@@ -266,7 +260,7 @@ class HybridRetrievalService:
 
         first_hop = [
             *seeds,
-            *ocr_neighbors,
+            *text_neighbors,
             *self.indexer.related(evidence),
         ]
         return [*first_hop, *self.indexer.related(first_hop)]

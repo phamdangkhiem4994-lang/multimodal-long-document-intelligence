@@ -1,6 +1,7 @@
 import pymupdf
 
 from app.ingestion.layout import extract_tables
+from app.reasoning.answer_selection import select_table_growth
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.retrieval.reranker import CandidateReranker
 
@@ -414,6 +415,162 @@ def test_generator_calculates_absolute_and_relative_growth_from_year_columns():
             'result': '19.4',
         },
     ]
+
+
+def test_generator_infers_previous_year_and_synthesizes_growth_driver_from_prose():
+    result = GroundedAnswerGenerator().generate(
+        (
+            'Đối chiếu bảng doanh thu giai đoạn 2020–2024 với phân tích kết quả theo khối: '
+            'doanh thu 2024 tăng bao nhiêu phần trăm và khối nào được xác định là động lực dẫn dắt?'
+        ),
+        [
+            {
+                'evidence_id': 'financial-table',
+                'page': 11,
+                'type': 'table',
+                'caption': 'Kết quả kinh doanh giai đoạn 2020–2024',
+                'content': (
+                    'Chỉ tiêu | 2023 | 2024\n'
+                    'Tổng doanh thu | 52.618 | 62.849\n'
+                    'Lợi nhuận trước thuế | 9.203 | 11.071'
+                ),
+                'metadata': {
+                    'unit': 'tỷ VNĐ',
+                    'rows': [
+                        ['Chỉ tiêu', '2023', '2024'],
+                        ['Tổng doanh thu', '52.618', '62.849'],
+                        ['Lợi nhuận trước thuế', '9.203', '11.071'],
+                    ],
+                },
+            },
+            {
+                'evidence_id': 'segment-analysis',
+                'page': 51,
+                'type': 'text',
+                'content': (
+                    'Khối Công nghệ tiếp tục là động lực dẫn dắt, với tăng trưởng doanh thu '
+                    '24,4% trong năm 2024.'
+                ),
+            },
+        ],
+    )
+
+    assert '19,4%' in result['answer']
+    assert 'Khối Công nghệ' in result['answer']
+    assert '24,4%' in result['answer']
+    assert result['metadata']['answer_evidence_ids'] == ['financial-table', 'segment-analysis']
+    assert [(cell['header'], cell['value']) for cell in result['metadata']['selected_cells']] == [
+        ('2024', '62.849'),
+        ('2023', '52.618'),
+    ]
+    assert [calc['operation'] for calc in result['metadata']['calculation']] == [
+        'subtract',
+        'relative_growth',
+    ]
+
+
+def test_table_growth_explicit_baseline_overrides_previous_year_inference():
+    evidence = [
+        {
+            'evidence_id': 'financial-table',
+            'page': 11,
+            'type': 'table',
+            'content': 'Chỉ tiêu | 2022 | 2023 | 2024\nDoanh thu | 40 | 50 | 60',
+            'metadata': {
+                'unit': 'tỷ VNĐ',
+                'rows': [
+                    ['Chỉ tiêu', '2022', '2023', '2024'],
+                    ['Doanh thu', '40', '50', '60'],
+                ],
+            },
+        }
+    ]
+
+    selected = select_table_growth(
+        'Doanh thu năm 2024 tăng bao nhiêu phần trăm so với 2022?', evidence
+    )
+
+    assert selected is not None
+    _, _, cells, calculations = selected
+    assert [cell['header'] for cell in cells] == ['2024', '2022']
+    assert calculations[1]['result'] == '50'
+
+
+def test_table_growth_does_not_infer_non_adjacent_previous_year_column():
+    evidence = [
+        {
+            'evidence_id': 'financial-table',
+            'page': 11,
+            'type': 'table',
+            'content': 'Chỉ tiêu | 2022 | 2024\nDoanh thu | 40 | 60',
+            'metadata': {
+                'unit': 'tỷ VNĐ',
+                'rows': [
+                    ['Chỉ tiêu', '2022', '2024'],
+                    ['Doanh thu', '40', '60'],
+                ],
+            },
+        }
+    ]
+
+    assert select_table_growth(
+        'Doanh thu 2024 tăng bao nhiêu phần trăm?', evidence
+    ) is None
+
+
+def test_table_growth_does_not_infer_with_duplicate_target_header():
+    evidence = [
+        {
+            'evidence_id': 'financial-table',
+            'page': 11,
+            'type': 'table',
+            'content': 'Chỉ tiêu | 2023 | 2024 | 2024\nDoanh thu | 50 | 60 | 61',
+            'metadata': {
+                'unit': 'tỷ VNĐ',
+                'rows': [
+                    ['Chỉ tiêu', '2023', '2024', '2024'],
+                    ['Doanh thu', '50', '60', '61'],
+                ],
+            },
+        }
+    ]
+
+    assert select_table_growth(
+        'Doanh thu 2024 tăng bao nhiêu phần trăm?', evidence
+    ) is None
+
+
+def test_table_growth_does_not_infer_from_zero_or_wrong_metric_baseline():
+    zero_baseline = {
+        'evidence_id': 'zero-baseline',
+        'page': 11,
+        'type': 'table',
+        'content': 'Chỉ tiêu | 2023 | 2024\nDoanh thu | 0 | 60',
+        'metadata': {
+            'unit': 'tỷ VNĐ',
+            'rows': [
+                ['Chỉ tiêu', '2023', '2024'],
+                ['Doanh thu', '0', '60'],
+            ],
+        },
+    }
+    wrong_metric = {
+        'evidence_id': 'wrong-metric',
+        'page': 12,
+        'type': 'table',
+        'content': 'Chỉ tiêu | 2023 | 2024\nLợi nhuận | 50 | 60',
+        'metadata': {
+            'unit': 'tỷ VNĐ',
+            'rows': [
+                ['Chỉ tiêu', '2023', '2024'],
+                ['Lợi nhuận', '50', '60'],
+            ],
+        },
+    }
+
+    question = 'Doanh thu 2024 tăng bao nhiêu phần trăm?'
+    assert select_table_growth(question, [zero_baseline]) is None
+    assert select_table_growth(question, [wrong_metric]) is None
 
 
 def test_generator_does_not_divide_by_zero_for_relative_growth():

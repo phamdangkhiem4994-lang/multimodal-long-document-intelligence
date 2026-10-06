@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .answer_selection import focus_tokens
+from .answer_selection import focus_tokens, select_table_growth
 
 
 _REPORT_YEAR_PATTERNS = (
@@ -211,7 +211,13 @@ def _has_numeric_value(source: str, excluded_years: set[str]) -> bool:
 def _compound_clauses(query: str) -> list[str]:
     clauses = [
         part.strip()
-        for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", query, flags=re.IGNORECASE)
+        for part in re.split(
+            r",\s*và\s+|;\s*(?:và\s+)?|"
+            r"\s+và\s+(?=(?:[\w-]+\s+){1,3}nào\b)|"
+            r"\s+and\s+(?=(?:which|what|who|where|how)\b)",
+            query,
+            flags=re.IGNORECASE,
+        )
         if len(part.split()) >= 4
     ]
     return clauses if 1 < len(clauses) <= 3 else []
@@ -257,6 +263,39 @@ def _source_has_performance_signal(source: str) -> bool:
     return any(marker in lowered for marker in metric_markers) or bool(re.search(r"\d[\d.,]*\s*%", source))
 
 
+def _interrogative_entity_constraint(clause: str) -> tuple[set[str], set[str]] | None:
+    vietnamese = re.search(
+        r"\b(?P<anchor>[\w-]+)\s+nào\b",
+        clause,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    english = re.search(
+        r"\b(?:which|what)\s+(?P<anchor>[\w-]+)\b",
+        clause,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    match = vietnamese or english
+    if not match:
+        return None
+
+    anchor_tokens = focus_tokens(match.group("anchor"))
+    if not anchor_tokens:
+        return None
+
+    tail = clause[match.end() :]
+    predicate = re.search(
+        r"\b(?:là|as)\s+(.+?)(?:[?.!]|$)",
+        tail,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    if not predicate:
+        return None
+    relation_tokens = focus_tokens(predicate.group(1))
+    if not relation_tokens:
+        return None
+    return anchor_tokens, relation_tokens
+
+
 def _requires_quantitative_comparison(query: str) -> bool:
     lowered = query.casefold()
     asks_quantity = any(
@@ -275,11 +314,22 @@ def _requires_quantitative_comparison(query: str) -> bool:
     has_between = bool(
         re.search(r"\b(?:giữa|between)\b", lowered, flags=re.UNICODE)
     )
-    has_growth_comparison = (
-        any(marker in lowered for marker in ("tăng", "increase", "increased", "growth", "grew"))
-        and bool(_COMPARISON_SPLIT_PATTERN.search(query))
+    has_growth = any(
+        marker in lowered for marker in ("tăng", "increase", "increased", "growth", "grew")
     )
-    return has_comparative or has_difference or has_between or has_growth_comparison
+    has_growth_comparison = has_growth and bool(_COMPARISON_SPLIT_PATTERN.search(query))
+    has_inferred_growth_comparison = (
+        has_growth
+        and len(_requested_years(query)) == 1
+        and any(marker in lowered for marker in ("phần trăm", "percent", "percentage", "%"))
+    )
+    return (
+        has_comparative
+        or has_difference
+        or has_between
+        or has_growth_comparison
+        or has_inferred_growth_comparison
+    )
 
 
 def _comparison_side_texts(query: str) -> tuple[str, str] | None:
@@ -544,6 +594,9 @@ def _table_has_year_column_operands(query: str, evidence: list[dict[str, Any]]) 
 
 
 def _has_two_comparison_operands(query: str, evidence: list[dict[str, Any]]) -> bool:
+    growth_queries = [query, *_compound_clauses(query)]
+    if any(select_table_growth(candidate, evidence) is not None for candidate in growth_queries):
+        return True
     if _table_has_year_column_operands(query, evidence):
         return True
     side_tokens = _comparison_side_tokens(query)
@@ -570,11 +623,26 @@ def _clause_has_support(clause: str, sources: list[str]) -> bool:
         return True
     required_overlap = max(1, min(3, (len(wanted) + 5) // 6))
     requires_performance = _clause_requires_performance_signal(clause)
+    entity_constraint = _interrogative_entity_constraint(clause)
     for source in sources:
-        if len(wanted & focus_tokens(source)) < required_overlap:
+        source_tokens = focus_tokens(source)
+        if len(wanted & source_tokens) < required_overlap:
             continue
         if requires_performance and not _source_has_performance_signal(source):
             continue
+        if entity_constraint:
+            anchor_tokens, relation_tokens = entity_constraint
+            if not anchor_tokens <= source_tokens:
+                continue
+            if relation_tokens:
+                relation_overlap = len(relation_tokens & source_tokens)
+                required_relation_overlap = (
+                    len(relation_tokens)
+                    if len(relation_tokens) <= 4
+                    else max(2, (len(relation_tokens) + 1) // 2)
+                )
+                if relation_overlap < required_relation_overlap:
+                    continue
         return True
     return False
 

@@ -261,7 +261,13 @@ class GroundedAnswerGenerator:
     def _compound_clauses(query: str) -> list[str]:
         clauses = [
             part.strip()
-            for part in re.split(r",\s*và\s+|;\s*(?:và\s+)?", query, flags=re.IGNORECASE)
+            for part in re.split(
+                r",\s*và\s+|;\s*(?:và\s+)?|"
+                r"\s+và\s+(?=(?:[\w-]+\s+){1,3}nào\b)|"
+                r"\s+and\s+(?=(?:which|what|who|where|how)\b)",
+                query,
+                flags=re.IGNORECASE,
+            )
             if len(part.split()) >= 4
         ]
         return clauses if 1 < len(clauses) <= 3 else []
@@ -376,6 +382,34 @@ class GroundedAnswerGenerator:
         lowered_query = query.casefold()
         lowered_span = span.casefold()
         bonus = 0.0
+
+        query_words = re.findall(r"\w+", lowered_query, flags=re.UNICODE)
+        span_words = re.findall(r"\w+", lowered_span, flags=re.UNICODE)
+        interrogatives = {"nào", "gì", "ai", "which", "what", "who", "where", "how"}
+        interrogative_positions = [
+            index for index, word in enumerate(query_words) if word in interrogatives
+        ]
+        answer_relation_words = (
+            query_words[interrogative_positions[-1] + 1 :]
+            if interrogative_positions
+            else []
+        )
+        wanted = focus_tokens(query)
+        for width in range(min(5, len(answer_relation_words)), 2, -1):
+            query_phrases = {
+                tuple(answer_relation_words[index : index + width])
+                for index in range(len(answer_relation_words) - width + 1)
+                if sum(
+                    word in wanted
+                    for word in answer_relation_words[index : index + width]
+                ) >= 2
+            }
+            if query_phrases and any(
+                tuple(span_words[index : index + width]) in query_phrases
+                for index in range(len(span_words) - width + 1)
+            ):
+                bonus += 0.3 + 0.05 * (width - 3)
+                break
 
         numeric_values = re.findall(r"\b\d[\d.,]*%?\b", span)
         if numeric_values and any(

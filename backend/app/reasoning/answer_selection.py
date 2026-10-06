@@ -372,14 +372,41 @@ def select_table_growth(query, evidence):
         return None
     if not any(marker in lowered for marker in ('tăng', 'increase', 'increased', 'growth', 'grew')):
         return None
-    if not any(marker in lowered for marker in ('so với', 'compared with', 'compared to', 'versus', ' vs ')):
-        return None
-
     years = requested_years(query)
-    if len(years) != 2:
+    explicit_comparison = any(
+        marker in lowered
+        for marker in ('so với', 'compared with', 'compared to', 'versus', ' vs ')
+    )
+    inferred_baseline = False
+
+    if len(years) == 2 and explicit_comparison:
+        selected = select_year_cells(query, evidence)
+    elif (
+        len(years) == 1
+        and any(marker in lowered for marker in ('phần trăm', 'percent', 'percentage', '%'))
+    ):
+        target_year = years[0]
+        baseline_year = str(int(target_year) - 1)
+        eligible_evidence = []
+        for item in evidence:
+            if item.get('type') != 'table' or not _table_matches(query, item):
+                continue
+            rows = item.get('metadata', {}).get('rows', [])
+            if len(rows) < 2:
+                continue
+            header = [str(cell).strip() for cell in rows[0]]
+            if header.count(target_year) != 1 or header.count(baseline_year) != 1:
+                continue
+            if abs(header.index(target_year) - header.index(baseline_year)) != 1:
+                continue
+            eligible_evidence.append(item)
+        if not eligible_evidence:
+            return None
+        selected = select_year_cells(f'{query} {baseline_year}', eligible_evidence)
+        inferred_baseline = True
+    else:
         return None
 
-    selected = select_year_cells(query, evidence)
     if selected is None:
         return None
     _, evidence_id, cells = selected
@@ -396,10 +423,13 @@ def select_table_growth(query, evidence):
         flags=re.IGNORECASE,
     )
     target_year = target_match.group(1) if target_match else years[0]
-    baseline_year = baseline_match.group(1) if baseline_match else next(
-        (year for year in years if year != target_year),
-        None,
-    )
+    if inferred_baseline:
+        baseline_year = str(int(target_year) - 1)
+    else:
+        baseline_year = baseline_match.group(1) if baseline_match else next(
+            (year for year in years if year != target_year),
+            None,
+        )
     if not baseline_year or target_year not in cells_by_year or baseline_year not in cells_by_year:
         return None
 
