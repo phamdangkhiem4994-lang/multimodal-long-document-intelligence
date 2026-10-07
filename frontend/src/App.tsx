@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime } from './contracts';
+import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef } from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
 
 function readingState(id: string): {page?: number; question?: string; queryId?: string} {
@@ -8,6 +8,8 @@ function readingState(id: string): {page?: number; question?: string; queryId?: 
 }
 const typeLabels: Record<string,string> = {text:'Văn bản',paragraph:'Đoạn văn',table:'Bảng',figure:'Hình',caption:'Chú thích',heading:'Tiêu đề',chart:'Biểu đồ',formula:'Công thức',page_image:'Trang ảnh'};
 const visualTypes = new Set(['page_image','figure','chart','table','formula']);
+const operationLabels: Record<string,string> = {subtract:'Hiệu',relative_growth:'Tăng trưởng tương đối'};
+const unitLabels: Record<string,string> = {percent:'%',percentage_point:'điểm phần trăm'};
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
@@ -170,6 +172,12 @@ export default function App() {
     if (!document) return;
     setSelected(document); setPageNumber(evidence.page); setHighlight(evidence);
   }
+  function locateSource(source: SourceRef) {
+    if(!answer) return;
+    const evidence = answer.evidence.find(item => item.evidence_id === source.evidence_id && (!source.document_id || item.document_id === source.document_id));
+    if(!evidence) return;
+    locate({...evidence, page: source.page ?? evidence.page, bbox: source.bbox ?? null});
+  }
 
   return <>
     <header><div><strong>DACN</strong><span>Tài liệu & bằng chứng</span></div><span className="subtle">Không gian làm việc offline</span></header>
@@ -219,7 +227,34 @@ export default function App() {
         {jobId && <button disabled={!!busy && !error} onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
         {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null);}}>{n}</button>)}</div>}
         {error && <p role="alert" className="error">{error}</p>}
-        {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
+        {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
+          {answer.metadata?.synthesis && <section className="synthesis" aria-label="Dẫn chứng cho câu trả lời">
+            <div className="synthesis-heading"><h3>Kiểm chứng · {answer.metadata.synthesis.claims.length} ý</h3><small>{answer.metadata.synthesis.status === 'supported' ? 'Đủ bằng chứng' : 'Chưa đủ bằng chứng'}</small></div>
+            {answer.metadata.synthesis.claims.map(claim => {
+              const synthesis = answer.metadata!.synthesis!;
+              const calculations = synthesis.calculations.filter(calc => claim.calculation_ids.includes(calc.calculation_id));
+              const factIds = new Set(calculations.flatMap(calc => calc.operand_fact_ids));
+              const facts = synthesis.facts.filter(fact => factIds.has(fact.fact_id));
+              const sources = facts.length ? facts.flatMap(fact => fact.source_refs) : claim.source_refs;
+              return <article className="synthesis-claim" key={claim.claim_id}>
+                <div className="claim-title"><strong>{claim.text || 'Yêu cầu chưa được chứng minh'}</strong><small>{claim.status === 'supported' ? 'Đã chứng minh' : claim.reason || 'Thiếu bằng chứng'}</small></div>
+                {calculations.map(calc => <div className="calculation" key={calc.calculation_id}>
+                  <span>{operationLabels[calc.operation] || calc.operation}</span>
+                  <strong>{calc.result}{calc.unit ? ` ${unitLabels[calc.unit] || calc.unit}` : ''}</strong>
+                </div>)}
+                {facts.length > 0 && <div className="facts">{facts.map(fact => <div className="fact" key={fact.fact_id}>
+                  <span>{fact.metric}{fact.period ? ` · ${fact.period}` : ''}</span>
+                  <strong>{fact.value}{fact.unit ? ` ${unitLabels[fact.unit] || fact.unit}` : ''}</strong>
+                </div>)}</div>}
+                {sources.length > 0 && <div className="source-links">{sources.map((source, index) => {
+                  const exists = answer.evidence.some(item => item.evidence_id === source.evidence_id && (!source.document_id || item.document_id === source.document_id));
+                  return <button key={`${source.evidence_id}:${source.row_index ?? 'e'}:${source.column_index ?? 'e'}:${index}`} disabled={!exists} onClick={() => locateSource(source)}>
+                    Trang {source.page ?? '–'}{source.header ? ` · ${source.header}` : ''}{source.raw_value ? ` · ${source.raw_value}` : ''}
+                  </button>;
+                })}</div>}
+              </article>;
+            })}
+          </section>}
           <h3>Bằng chứng · {answer.evidence.length}</h3>{answer.evidence.map(e => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
             {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
             <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}

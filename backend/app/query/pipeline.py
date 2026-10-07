@@ -20,6 +20,7 @@ from app.reasoning.sufficiency import (
     assess_evidence_sufficiency,
     unsupported_answer,
 )
+from app.reasoning.structured_synthesis import synthesize
 from app.retrieval.service import HybridRetrievalService
 
 
@@ -341,13 +342,123 @@ class QueryPipeline:
             retrieval.metadata["supplemental_top_k"] = supplemental_top_k
 
         sufficiency["supplemental_retrieval"] = supplemental_retrieval
+        visual_intent = bool(retrieval.metadata.get("visual_intent"))
+        structured_synthesis = synthesize(
+            question,
+            context["evidence"],
+            document_id=document_id,
+        )
+        caller_claims_supported = all(
+            claim.get("status") == "supported"
+            for claim in context["claims"]
+        )
+        structured_visual_deferable = False
+        if structured_synthesis is not None:
+            sufficiency["structured_synthesis"] = structured_synthesis["status"]
+            if structured_synthesis["status"] != "supported":
+                unsupported_requirements = [
+                    requirement
+                    for requirement in structured_synthesis.get("requirements", [])
+                    if requirement.get("status") != "supported"
+                ]
+                structured_visual_deferable = bool(
+                    visual_intent
+                    and caller_claims_supported
+                    and unsupported_requirements
+                    and all(
+                        requirement.get("kind")
+                        in {"growth", "percentage_point_difference"}
+                        for requirement in unsupported_requirements
+                    )
+                )
+                if structured_visual_deferable:
+                    sufficiency["structured_synthesis_deferred_to_visual"] = True
+                if not (structured_visual_deferable and sufficiency["sufficient"]):
+                    missing = list(sufficiency.get("missing", []) or [])
+                    for requirement in unsupported_requirements:
+                        label = f"structured requirement {requirement.get('requirement_id')}"
+                        if label not in missing:
+                            missing.append(label)
+                    sufficiency["sufficient"] = False
+                    sufficiency["missing"] = missing
+
+        if (
+            structured_synthesis is not None
+            and structured_synthesis["status"] == "supported"
+            and caller_claims_supported
+        ):
+            answer_ids = structured_synthesis["answer_evidence_ids"]
+            evidence_by_id = {
+                item["evidence_id"]: item
+                for item in context["evidence"]
+                if item.get("evidence_id")
+            }
+            answer_evidence = [
+                evidence_by_id[evidence_id]
+                for evidence_id in answer_ids
+                if evidence_id in evidence_by_id
+            ]
+            synthesis_metadata = {
+                key: structured_synthesis[key]
+                for key in (
+                    "version",
+                    "status",
+                    "requirements",
+                    "claims",
+                    "facts",
+                    "calculations",
+                )
+            }
+            metadata = {
+                "query": question,
+                "generator": "structured-synthesis",
+                "answer_evidence_ids": answer_ids,
+                "selected_cells": structured_synthesis["selected_cells"],
+                "evidence_sufficiency": sufficiency,
+                "synthesis": synthesis_metadata,
+                "retrieval": retrieval.metadata,
+            }
+            if structured_synthesis["legacy_calculation"] is not None:
+                legacy_calculation = structured_synthesis["legacy_calculation"]
+                if (
+                    isinstance(legacy_calculation, list)
+                    and len(legacy_calculation) == 1
+                    and len(structured_synthesis["calculations"]) == 1
+                ):
+                    legacy_calculation = legacy_calculation[0]
+                metadata["calculation"] = legacy_calculation
+            return {
+                "answer": structured_synthesis["answer"],
+                "grounding_status": "grounded",
+                "pages": structured_synthesis["pages"],
+                "evidence": answer_evidence,
+                "metadata": metadata,
+                "claims": context["claims"],
+            }
+
         visual_can_resolve = (
             getattr(self.multimodal_reasoner, "enabled", False)
-            and has_visual_evidence(context["evidence"])
+            and caller_claims_supported
+            and (
+                has_visual_evidence(context["evidence"])
+                or structured_visual_deferable
+            )
         )
         if not sufficiency["sufficient"] and not visual_can_resolve:
             answer = unsupported_answer(question, sufficiency)
             answer["claims"] = context["claims"]
+            if structured_synthesis is not None:
+                answer["metadata"]["synthesis"] = {
+                    key: structured_synthesis[key]
+                    for key in (
+                        "version",
+                        "status",
+                        "requirements",
+                        "claims",
+                        "facts",
+                        "calculations",
+                    )
+                }
             answer["metadata"].update({"retrieval": retrieval.metadata})
             return answer
         if not sufficiency["sufficient"]:
@@ -361,7 +472,6 @@ class QueryPipeline:
             context["claims"],
         )
         text_support = self._text_support_coverage(question, answer_evidence)
-        visual_intent = bool(retrieval.metadata.get("visual_intent"))
         structured_table_answer = (
             select_percentage_point_difference(question, answer_evidence)
             or select_table_growth(question, answer_evidence)

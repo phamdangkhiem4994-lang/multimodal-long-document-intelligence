@@ -5,7 +5,70 @@ export interface Evidence {
   type: string; content: string; section_id?: string | null; caption?: string;
   provenance: string[]; score?: number;
 }
-export interface Answer { answer: string; grounding_status: string; pages: number[]; evidence: Evidence[]; query_id?: string | null }
+export interface SourceRef {
+  evidence_id: string;
+  document_id?: string | null;
+  page?: number | null;
+  bbox?: BoundingBox | null;
+  row_index?: number | null;
+  column_index?: number | null;
+  header?: string | null;
+  label?: string | null;
+  raw_value?: string | null;
+}
+export interface SynthesisRequirement {
+  requirement_id: string;
+  question_text: string;
+  kind: string;
+  requested_years?: string[];
+  requested_unit?: unknown;
+  document_scope?: string | null;
+  status: string;
+}
+export interface SynthesisFact {
+  fact_id: string;
+  metric: string;
+  entity?: string | null;
+  period?: string | null;
+  value: string;
+  raw_value?: string | null;
+  unit?: string | null;
+  source_refs: SourceRef[];
+}
+export interface SynthesisCalculation {
+  calculation_id: string;
+  operation: string;
+  operand_fact_ids: string[];
+  result: string;
+  unit?: string | null;
+  validation_status: string;
+}
+export interface SynthesisClaim {
+  claim_id: string;
+  requirement_id: string;
+  text: string;
+  status: string;
+  evidence_ids: string[];
+  source_refs: SourceRef[];
+  calculation_ids: string[];
+  reason?: string | null;
+}
+export interface SynthesisMetadata {
+  version: number;
+  status: string;
+  requirements: SynthesisRequirement[];
+  claims: SynthesisClaim[];
+  facts: SynthesisFact[];
+  calculations: SynthesisCalculation[];
+}
+export interface AnswerMetadata {
+  synthesis?: SynthesisMetadata;
+  [key: string]: unknown;
+}
+export interface Answer {
+  answer: string; grounding_status: string; pages: number[]; evidence: Evidence[];
+  query_id?: string | null; metadata?: AnswerMetadata;
+}
 export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
 export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }

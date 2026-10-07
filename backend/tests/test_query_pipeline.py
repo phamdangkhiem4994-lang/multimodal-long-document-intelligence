@@ -688,6 +688,311 @@ def test_query_pipeline_synthesizes_inferred_growth_with_driver_prose_without_vl
     assert reasoner.called is False
 
 
+def test_query_pipeline_structured_synthesis_recovers_cross_page_growth_false_negative_without_vlm():
+    question = (
+        "Doanh thu năm 2024 tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm "
+        "so với năm 2023?"
+    )
+    revenue_2023 = {
+        "evidence_id": "revenue-2023",
+        "document_id": "annual-report",
+        "page": 11,
+        "type": "table",
+        "caption": "Kết quả kinh doanh năm 2023",
+        "content": "Chỉ tiêu | 2023\nTổng doanh thu | 52.618",
+        "metadata": {
+            "unit": "tỷ VNĐ",
+            "rows": [
+                ["Chỉ tiêu", "2023"],
+                ["Tổng doanh thu", "52.618"],
+            ],
+        },
+        "score": 0.9,
+    }
+    revenue_2024 = {
+        "evidence_id": "revenue-2024",
+        "document_id": "annual-report",
+        "page": 35,
+        "type": "table",
+        "caption": "Kết quả kinh doanh năm 2024",
+        "content": "Chỉ tiêu | 2024\nTổng doanh thu | 62.849",
+        "metadata": {
+            "unit": "tỷ VNĐ",
+            "rows": [
+                ["Chỉ tiêu", "2024"],
+                ["Tổng doanh thu", "62.849"],
+            ],
+        },
+        "score": 0.95,
+    }
+
+    assert assess_evidence_sufficiency(
+        question, [revenue_2023, revenue_2024]
+    )["sufficient"] is False
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[revenue_2024, revenue_2023],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    class ExplodingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM should not run when structured proof is complete")
+
+    reasoner = ExplodingReasoner()
+    result = QueryPipeline(
+        FixedRetriever(), multimodal_reasoner=reasoner
+    ).run(question, document_id="annual-report", top_k=2)
+
+    assert result["grounding_status"] == "grounded"
+    assert result["answer"] == "Tăng 10.231 tỷ VNĐ, tương ứng khoảng 19,4%."
+    assert result["pages"] == [11, 35]
+    assert result["metadata"]["answer_evidence_ids"] == ["revenue-2024", "revenue-2023"]
+    assert len(result["metadata"]["selected_cells"]) == 2
+    assert [calc["operation"] for calc in result["metadata"]["calculation"]] == [
+        "subtract",
+        "relative_growth",
+    ]
+    assert result["metadata"]["synthesis"]["status"] == "supported"
+    assert {
+        ref["page"]
+        for ref in result["metadata"]["synthesis"]["claims"][0]["source_refs"]
+    } == {11, 35}
+    assert reasoner.called is False
+
+
+def test_query_pipeline_visual_numeric_query_keeps_legacy_fallback_when_structured_proof_is_incomplete():
+    question = (
+        "Biểu đồ doanh thu Dịch vụ chuyển đổi số giai đoạn 2020–2024 "
+        "cho thấy doanh thu năm 2020 và 2024 là bao nhiêu, tăng khoảng bao nhiêu lần?"
+    )
+    chart_evidence = {
+        "evidence_id": "chart-series",
+        "document_id": "annual-report",
+        "page": 53,
+        "type": "table",
+        "content": (
+            "Biểu đồ doanh thu Dịch vụ chuyển đổi số giai đoạn 2020–2024. "
+            "Doanh thu năm 2020 = 100; doanh thu năm 2024 = 250."
+        ),
+        "metadata": {},
+        "score": 0.95,
+    }
+
+    assert assess_evidence_sufficiency(question, [chart_evidence])["sufficient"] is True
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[chart_evidence],
+                metadata={"visual_intent": True},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    class LegacyGenerator:
+        def __init__(self):
+            self.called = False
+
+        def generate(self, query, evidence):
+            self.called = True
+            return {
+                "answer": "Biểu đồ nằm ở trang 53.",
+                "grounding_status": "grounded",
+                "pages": [53],
+                "evidence": list(evidence),
+                "metadata": {
+                    "generator": "legacy-visual-fallback",
+                    "answer_evidence_ids": ["chart-series"],
+                    "selected_cells": [],
+                },
+            }
+
+    pipeline = QueryPipeline(FixedRetriever())
+    generator = LegacyGenerator()
+    pipeline.generator = generator
+
+    result = pipeline.run(question, document_id="annual-report", top_k=1)
+
+    assert generator.called is True
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [53]
+    assert result["metadata"]["generator"] == "legacy-visual-fallback"
+
+
+def test_query_pipeline_visual_numeric_query_can_reach_vlm_after_incomplete_structured_proof():
+    question = (
+        "Biểu đồ doanh thu Dịch vụ chuyển đổi số giai đoạn 2020–2024 "
+        "cho thấy doanh thu năm 2020 và 2024 là bao nhiêu, tăng khoảng bao nhiêu lần?"
+    )
+    chart_title = {
+        "evidence_id": "chart-title",
+        "document_id": "annual-report",
+        "page": 53,
+        "type": "table",
+        "content": "Biểu đồ doanh thu Dịch vụ chuyển đổi số giai đoạn 2020–2024.",
+        "metadata": {},
+        "score": 0.95,
+    }
+
+    assert assess_evidence_sufficiency(question, [chart_title])["sufficient"] is False
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[chart_title],
+                metadata={"visual_intent": True},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+        @staticmethod
+        def requested_pages(query):
+            return set()
+
+    class FakeMultimodalReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, query, evidence):
+            self.called = True
+            return {
+                "answer": "Trang 53 cho thấy chuỗi doanh thu được hỏi.",
+                    "grounding_status": "grounded",
+                    "reasoning_type": "multimodal",
+                    "pages": [53],
+                    "evidence": list(evidence),
+                    "metadata": {
+                        "generator": "fake-vlm",
+                        "answer_evidence_ids": ["chart-title"],
+                        "selected_cells": [],
+                    },
+                }
+
+    reasoner = FakeMultimodalReasoner()
+    result = QueryPipeline(FixedRetriever(), multimodal_reasoner=reasoner).run(
+        question, document_id="annual-report", top_k=1
+    )
+
+    assert reasoner.called is True
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [53]
+
+
+def test_query_pipeline_structured_synthesis_does_not_override_negative_prose():
+    question = (
+        "Doanh thu 2024 tăng bao nhiêu phần trăm và khối nào được xác định "
+        "là động lực dẫn dắt?"
+    )
+    table = {
+        "evidence_id": "financial-table",
+        "document_id": "annual-report",
+        "page": 11,
+        "type": "table",
+        "content": "Chỉ tiêu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+        "metadata": {
+            "unit": "tỷ VNĐ",
+            "rows": [
+                ["Chỉ tiêu", "2023", "2024"],
+                ["Tổng doanh thu", "52.618", "62.849"],
+            ],
+        },
+        "score": 0.9,
+    }
+    negative_driver = {
+        "evidence_id": "negative-driver",
+        "document_id": "annual-report",
+        "page": 51,
+        "type": "text",
+        "content": "Khối Công nghệ không phải là động lực dẫn dắt trong kỳ.",
+        "score": 0.8,
+    }
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[table, negative_driver],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    result = QueryPipeline(FixedRetriever()).run(
+        question, document_id="annual-report", top_k=2
+    )
+
+    assert result["grounding_status"] == "unsupported"
+
+
+def test_query_pipeline_structured_synthesis_respects_caller_supplied_claim_verification():
+    question = (
+        "Doanh thu năm 2024 tăng bao nhiêu tỷ VNĐ và bao nhiêu phần trăm "
+        "so với năm 2023?"
+    )
+    table = {
+        "evidence_id": "financial-table",
+        "document_id": "annual-report",
+        "page": 11,
+        "type": "table",
+        "content": "Chỉ tiêu | 2023 | 2024\nTổng doanh thu | 52.618 | 62.849",
+        "metadata": {
+            "unit": "tỷ VNĐ",
+            "rows": [
+                ["Chỉ tiêu", "2023", "2024"],
+                ["Tổng doanh thu", "52.618", "62.849"],
+            ],
+        },
+        "score": 0.9,
+    }
+
+    class FixedRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[table],
+                metadata={"visual_intent": False},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+    result = QueryPipeline(FixedRetriever()).run(
+        question,
+        document_id="annual-report",
+        claims=[
+            {
+                "claim_id": "external-claim",
+                "text": "Doanh thu năm 2024 là 99.999 tỷ VNĐ.",
+                "evidence_ids": ["financial-table"],
+            }
+        ],
+    )
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["claims"][0]["status"] == "unsupported"
+    assert "claim external-claim" in result["metadata"]["evidence_sufficiency"]["missing"]
+
+
 def test_query_pipeline_expands_adjacent_ocr_dialogue_before_yes_no_synthesis():
     document = {
         "document_id": "ocr-dialogue",
