@@ -1,8 +1,19 @@
 import pytest
 
+from app.evaluation import benchmark as benchmark_module
 from app.evaluation.benchmark import evaluate_cases
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import RetrievalResult
+
+
+def test_benchmark_visual_renderer_uses_runtime_scale_for_formula_crops():
+    formula = {'provenance': ['visual:evidence_crop', 'formula_label_anchor']}
+    diagram = {'provenance': ['visual:evidence_crop', 'explicit_figure_caption']}
+    normal = {'provenance': ['visual:evidence_crop', 'bbox_anchor']}
+
+    assert benchmark_module._evidence_render_scale(formula) == 3.0
+    assert benchmark_module._evidence_render_scale(diagram) == 1.0
+    assert benchmark_module._evidence_render_scale(normal) == 1.5
 
 
 def test_benchmark_scores_alternate_answers_and_keeps_failures_in_denominator():

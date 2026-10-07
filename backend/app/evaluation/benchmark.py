@@ -18,6 +18,15 @@ import numpy as np
 from .metrics import exact_match, token_f1
 
 
+def _evidence_render_scale(evidence: dict) -> float:
+    provenance = evidence.get('provenance') or []
+    if 'formula_label_anchor' in provenance:
+        return 3.0
+    if 'explicit_figure_caption' in provenance:
+        return 1.0
+    return 1.5
+
+
 class MemorySampler:
     """Sample process RSS. Missing telemetry is null, never zero."""
 
@@ -169,7 +178,23 @@ def main():
     def load_image(item):
         source = indexer.documents[item['document_id']]['source_path']
         with pymupdf.open(source) as pdf:
-            return indexer._render_region(pdf[item['page'] - 1], item['bbox'])
+            page = pdf[item['page'] - 1]
+            bbox = item['bbox']
+            rect = pymupdf.Rect(
+                float(bbox.get('x0', 0.0)),
+                float(bbox.get('y0', 0.0)),
+                float(bbox.get('x1', 0.0)),
+                float(bbox.get('y1', 0.0)),
+            ) & page.rect
+            if rect.is_empty or rect.width <= 0 or rect.height <= 0:
+                return None
+            scale = _evidence_render_scale(item)
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale),
+                clip=rect,
+                alpha=False,
+            )
+            return pixmap.tobytes('png')
 
     reasoner = create_multimodal_reasoner('local-vlm' if 'vlm' in args.mode else 'none',
         model_path=args.vlm_model, device='auto', image_loader=load_image, max_new_tokens=64)

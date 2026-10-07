@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 
@@ -301,6 +302,132 @@ class LocalMultimodalReasoner:
                 lines.append(f"[Trang {page} - {evidence_type}] {text}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _requested_visual_refs(question: str) -> set[tuple[str, int]]:
+        refs: set[tuple[str, int]] = set()
+        patterns = (
+            ("figure", r"\b(?:hình|figure|fig\.?)\s*(\d+)\b"),
+            ("table", r"\b(?:bảng|table)\s*(\d+)\b"),
+        )
+        normalized = question.casefold()
+        for kind, pattern in patterns:
+            for match in re.finditer(pattern, normalized):
+                refs.add((kind, int(match.group(1))))
+        return refs
+
+    @staticmethod
+    def _requested_pages(question: str) -> set[int]:
+        return {
+            int(match.group(1))
+            for match in re.finditer(r"\b(?:trang|page)\s*(\d+)\b", question.casefold())
+        }
+
+    @staticmethod
+    def _is_formula_query(question: str) -> bool:
+        normalized = question.casefold()
+        return any(
+            term in normalized
+            for term in ("công thức", "formula", "phương trình", "equation")
+        )
+
+    @staticmethod
+    def _visual_type_affinity(question: str, evidence_type: str) -> int:
+        normalized = question.casefold()
+        if any(term in normalized for term in ("công thức", "formula", "phương trình", "equation")):
+            return int(evidence_type == "formula")
+        if any(term in normalized for term in ("biểu đồ", "chart", "plot")):
+            return int(evidence_type in {"chart", "plot"})
+        if any(term in normalized for term in ("hình", "figure", "diagram", "sơ đồ")):
+            return int(evidence_type in {"figure", "diagram", "image"})
+        if any(term in normalized for term in ("bảng", "table")):
+            return int(evidence_type == "table")
+        return 0
+
+    @classmethod
+    def _visual_rank(cls, question: str, item: dict[str, Any]) -> tuple[int, int, int, int, float]:
+        evidence_type = str(item.get("type", "")).lower()
+        item_text = f"{item.get('caption', '')} {item.get('content', '')}".casefold()
+
+        explicit_ref_match = 0
+        for kind, number in cls._requested_visual_refs(question):
+            if kind == "figure":
+                pattern = rf"\b(?:hình|figure|fig\.?)\s*{number}\b"
+            else:
+                pattern = rf"\b(?:bảng|table)\s*{number}\b"
+            if re.search(pattern, item_text):
+                explicit_ref_match = 1
+                break
+
+        page = item.get("page")
+        requested_page_match = int(
+            isinstance(page, int) and page in cls._requested_pages(question)
+        )
+        type_affinity = cls._visual_type_affinity(question, evidence_type)
+        focused_visual = int(evidence_type != "page_image" and bool(item.get("bbox")))
+        try:
+            retrieval_score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            retrieval_score = 0.0
+        return (
+            explicit_ref_match,
+            requested_page_match,
+            type_affinity,
+            focused_visual,
+            retrieval_score,
+        )
+
+    @classmethod
+    def _select_visual_items(
+        cls,
+        question: str,
+        visual_items: list[dict[str, Any]],
+        max_images: int,
+    ) -> list[dict[str, Any]]:
+        focused_items = [
+            item for item in visual_items if str(item.get("type", "")).lower() != "page_image"
+        ]
+        page_renders = [
+            item for item in visual_items if str(item.get("type", "")).lower() == "page_image"
+        ]
+        if not focused_items:
+            return page_renders[:max_images]
+
+        ranked_focused = sorted(
+            focused_items,
+            key=lambda item: cls._visual_rank(question, item),
+            reverse=True,
+        )
+        requested_figures = {
+            number
+            for kind, number in cls._requested_visual_refs(question)
+            if kind == "figure"
+        }
+        if (
+            len(requested_figures) == 1
+            and ranked_focused
+            and cls._visual_rank(question, ranked_focused[0])[0]
+        ):
+            return [ranked_focused[0]]
+        if (
+            cls._is_formula_query(question)
+            and ranked_focused
+            and "formula_label_anchor" in (ranked_focused[0].get("provenance") or [])
+        ):
+            return [ranked_focused[0]]
+        selected = [ranked_focused[0]]
+        if len(selected) >= max_images:
+            return selected
+
+        primary_page = ranked_focused[0].get("page")
+        same_page_renders = [item for item in page_renders if item.get("page") == primary_page]
+        remaining = [
+            *same_page_renders,
+            *ranked_focused[1:],
+            *[item for item in page_renders if item.get("page") != primary_page],
+        ]
+        selected.extend(remaining[: max_images - len(selected)])
+        return selected
+
     def generate(self, question: str, evidence: list[dict[str, Any]]) -> dict[str, Any] | None:
         images: list[bytes] = []
         visual_items = [
@@ -308,10 +435,7 @@ class LocalMultimodalReasoner:
             for item in evidence
             if str(item.get("type", "")).lower() in VISUAL_EVIDENCE_TYPES
         ]
-        page_renders = [
-            item for item in visual_items if str(item.get("type", "")).lower() == "page_image"
-        ]
-        selected_items = page_renders[: self.max_images] if page_renders else visual_items[: self.max_images]
+        selected_items = self._select_visual_items(question, visual_items, self.max_images)
         for item in selected_items:
             payload = self.image_loader(item)
             if payload:
@@ -320,9 +444,19 @@ class LocalMultimodalReasoner:
         if not images:
             return None
 
+        explicit_figure_target = any(
+            kind == "figure" for kind, _ in self._requested_visual_refs(question)
+        ) and bool(selected_items) and bool(self._visual_rank(question, selected_items[0])[0])
+        focused_formula_target = (
+            self._is_formula_query(question)
+            and bool(selected_items)
+            and "formula_label_anchor" in (selected_items[0].get("provenance") or [])
+        )
+        context = "" if explicit_figure_target or focused_formula_target else self._context(evidence)
+
         answer = self.backend.generate(
             question=question,
-            context=self._context(evidence),
+            context=context,
             images=images,
             max_new_tokens=self.max_new_tokens,
         ).strip()

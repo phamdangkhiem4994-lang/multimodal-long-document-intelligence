@@ -88,6 +88,16 @@ class QueryPipeline:
         return set(pages)
 
     @staticmethod
+    def _has_explicit_figure_reference(question: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:hình|figure|fig\.?)\s*\d+\b",
+                question.casefold(),
+                flags=re.UNICODE,
+            )
+        )
+
+    @staticmethod
     def _with_claim_grounding(
         sufficiency: dict,
         verified_claims: list[dict],
@@ -436,12 +446,61 @@ class QueryPipeline:
                 "claims": context["claims"],
             }
 
+        chart_resolver = getattr(self.retriever, "resolve_chart_percentage", None)
+        if (
+            visual_intent
+            and document_id is not None
+            and caller_claims_supported
+            and callable(chart_resolver)
+        ):
+            chart_resolution = chart_resolver(
+                document_id,
+                question,
+                context["evidence"],
+            )
+            if chart_resolution is not None:
+                chart_evidence = chart_resolution.get("evidence")
+                if chart_evidence:
+                    page_number = int(
+                        chart_resolution.get("page")
+                        or chart_evidence.get("page")
+                        or 0
+                    )
+                    proof = dict(chart_resolution.get("proof") or {})
+                    sufficiency["deterministic_chart_resolution"] = "supported"
+                    return {
+                        "answer": str(chart_resolution.get("answer", "")).strip(),
+                        "grounding_status": "grounded",
+                        "pages": [page_number] if page_number > 0 else [],
+                        "evidence": [chart_evidence],
+                        "metadata": {
+                            "query": question,
+                            "generator": "chart-legend-resolver",
+                            "answer_evidence_ids": [chart_evidence["evidence_id"]],
+                            "evidence_sufficiency": sufficiency,
+                            "chart_resolution": proof,
+                            "retrieval": retrieval.metadata,
+                        },
+                        "claims": context["claims"],
+                    }
+
+        renderable_visual_pages = set(requested_pages)
+        if not renderable_visual_pages:
+            renderable_visual_pages = self._top_evidence_pages(context["evidence"])
+        render_fn = getattr(self.retriever, "page_render_evidence", None)
+        can_render_visual_evidence = bool(
+            visual_intent
+            and document_id is not None
+            and callable(render_fn)
+            and renderable_visual_pages
+        )
         visual_can_resolve = (
             getattr(self.multimodal_reasoner, "enabled", False)
             and caller_claims_supported
             and (
                 has_visual_evidence(context["evidence"])
                 or structured_visual_deferable
+                or can_render_visual_evidence
             )
         )
         if not sufficiency["sufficient"] and not visual_can_resolve:
@@ -497,15 +556,30 @@ class QueryPipeline:
             needs_visual_reasoning
             and not visual_pages
             and visual_intent
-            and not has_visual_evidence(multimodal_evidence)
+            and (
+                not has_visual_evidence(multimodal_evidence)
+                or self._has_explicit_figure_reference(question)
+            )
         ):
             visual_pages = self._top_evidence_pages(multimodal_evidence)
         if needs_visual_reasoning and visual_pages and document_id is not None:
             render_fn = getattr(self.retriever, "page_render_evidence", None)
             if callable(render_fn):
                 page_renders = render_fn(document_id, visual_pages)
+                focused_fn = getattr(self.retriever, "focused_render_evidence", None)
+                focused_renders = (
+                    focused_fn(
+                        document_id,
+                        multimodal_evidence,
+                        visual_pages,
+                        query=question,
+                    )
+                    if callable(focused_fn)
+                    else []
+                )
                 existing = {item["evidence_id"] for item in multimodal_evidence}
                 multimodal_evidence = [
+                    *[item for item in focused_renders if item["evidence_id"] not in existing],
                     *[item for item in page_renders if item["evidence_id"] not in existing],
                     *multimodal_evidence,
                 ]

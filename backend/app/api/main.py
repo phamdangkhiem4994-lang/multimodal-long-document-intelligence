@@ -88,6 +88,15 @@ indexer = (
 )
 
 
+def _evidence_render_scale(evidence: dict) -> float:
+    provenance = evidence.get('provenance') or []
+    if 'formula_label_anchor' in provenance:
+        return 3.0
+    if 'explicit_figure_caption' in provenance:
+        return 1.0
+    return 1.5
+
+
 def _render_evidence_crop(evidence: dict) -> bytes | None:
     document_id = evidence.get('document_id')
     document = indexer.documents.get(document_id) if document_id else None
@@ -111,8 +120,9 @@ def _render_evidence_crop(evidence: dict) -> bytes | None:
                 ) & page.rect
             if clip.is_empty or clip.width <= 0 or clip.height <= 0:
                 return None
+            scale = _evidence_render_scale(evidence)
             pixels = page.get_pixmap(
-                matrix=pymupdf.Matrix(1.5, 1.5),
+                matrix=pymupdf.Matrix(scale, scale),
                 clip=clip,
                 alpha=False,
             )

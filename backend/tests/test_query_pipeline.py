@@ -71,6 +71,199 @@ def test_hybrid_retrieval_fuses_sources_and_preserves_provenance():
     assert first["component_scores"]["fusion"] > 0
 
 
+def test_focused_render_evidence_expands_bbox_clamps_to_page_and_filters_target_pages():
+    class DocumentOnlyIndexer:
+        documents = {
+            "annual-report": {
+                "document_id": "annual-report",
+                "pages": [
+                    {"number": 53, "width": 1000, "height": 1400},
+                    {"number": 54, "width": 1000, "height": 1400},
+                ],
+            }
+        }
+
+    retriever = HybridRetrievalService(DocumentOnlyIndexer())
+    evidence = [
+        {
+            "evidence_id": "chart-anchor",
+            "document_id": "annual-report",
+            "page": 53,
+            "type": "text",
+            "content": "Biểu đồ tỷ trọng doanh thu theo ngành.",
+            "bbox": {"x0": 10, "y0": 20, "x1": 200, "y1": 300},
+        },
+        {
+            "evidence_id": "other-page-anchor",
+            "document_id": "annual-report",
+            "page": 54,
+            "type": "text",
+            "content": "Nội dung trang khác.",
+            "bbox": {"x0": 100, "y0": 100, "x1": 300, "y1": 300},
+        },
+    ]
+
+    crops = retriever.focused_render_evidence("annual-report", evidence, {53})
+
+    assert len(crops) == 1
+    crop = crops[0]
+    assert crop["evidence_id"] == "chart-anchor:visual_crop"
+    assert crop["page"] == 53
+    assert crop["type"] == "image"
+    assert crop["level"] == "region"
+    assert crop["bbox"] == {"x0": 0.0, "y0": 0.0, "x1": 280.0, "y1": 692.0}
+    assert crop["provenance"] == ["visual:evidence_crop", "bbox_anchor"]
+
+
+def test_focused_render_evidence_expands_explicit_figure_target_through_matching_caption():
+    class DocumentOnlyIndexer:
+        documents = {
+            "paper": {
+                "document_id": "paper",
+                "pages": [
+                    {
+                        "number": 3,
+                        "width": 600,
+                        "height": 800,
+                        "elements": [
+                            {
+                                "element_id": "figure-1-caption",
+                                "type": "caption",
+                                "content": "Hình 1. Kiến trúc tổng quan",
+                                "bbox": {"x0": 160, "y0": 150, "x1": 440, "y1": 170},
+                            },
+                            {
+                                "element_id": "architecture-anchor",
+                                "type": "text",
+                                "content": "Neo4j trả kết quả về Backend API trước khi hiển thị.",
+                                "bbox": {"x0": 40, "y0": 250, "x1": 560, "y1": 300},
+                            },
+                            {
+                                "element_id": "figure-2-caption",
+                                "type": "caption",
+                                "content": "Hình 2. Kiến trúc và luồng xử lý của hệ thống tra cứu",
+                                "bbox": {"x0": 120, "y0": 510, "x1": 480, "y1": 530},
+                            },
+                        ],
+                    }
+                ],
+            }
+        }
+
+    retriever = HybridRetrievalService(DocumentOnlyIndexer())
+    evidence = [
+        {
+            "evidence_id": "architecture-anchor",
+            "document_id": "paper",
+            "page": 3,
+            "type": "text",
+            "content": "Neo4j trả kết quả về Backend API trước khi hiển thị.",
+            "bbox": {"x0": 40, "y0": 250, "x1": 560, "y1": 300},
+        }
+    ]
+
+    crops = retriever.focused_render_evidence(
+        "paper",
+        evidence,
+        {3},
+        query=(
+            "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển "
+            "kết quả đến đâu trước khi hiển thị cho người dùng?"
+        ),
+    )
+
+    assert len(crops) == 1
+    crop = crops[0]
+    assert crop["bbox"] == {"x0": 10.0, "y0": 218.0, "x1": 590.0, "y1": 562.0}
+    assert crop["caption"] == "Hình 2. Kiến trúc và luồng xử lý của hệ thống tra cứu"
+    assert crop["provenance"] == [
+        "visual:evidence_crop",
+        "bbox_anchor",
+        "explicit_figure_caption",
+    ]
+
+
+def test_focused_render_evidence_tightens_formula_crop_around_matching_label():
+    class DocumentOnlyIndexer:
+        documents = {
+            "paper": {
+                "document_id": "paper",
+                "pages": [
+                    {
+                        "number": 7,
+                        "width": 600,
+                        "height": 800,
+                        "elements": [
+                            {
+                                "element_id": "precision-label",
+                                "type": "text",
+                                "content": "• Precision:",
+                                "bbox": {"x0": 100, "y0": 180, "x1": 180, "y1": 200},
+                            },
+                            {
+                                "element_id": "recall-label",
+                                "type": "text",
+                                "content": "• Recall:",
+                                "bbox": {"x0": 100, "y0": 240, "x1": 165, "y1": 260},
+                            },
+                            {
+                                "element_id": "f1-label",
+                                "type": "text",
+                                "content": "• F1-score:",
+                                "bbox": {"x0": 100, "y0": 300, "x1": 180, "y1": 320},
+                            },
+                            {
+                                "element_id": "f1-number",
+                                "type": "text",
+                                "content": "(4)",
+                                "bbox": {"x0": 300, "y0": 340, "x1": 520, "y1": 360},
+                            },
+                        ],
+                    }
+                ],
+            }
+        }
+
+    retriever = HybridRetrievalService(DocumentOnlyIndexer())
+    evidence = [
+        {
+            "evidence_id": "evaluation-section",
+            "document_id": "paper",
+            "page": 7,
+            "type": "text",
+            "content": "Precision, Recall và F1-score là các chỉ số đánh giá.",
+            "bbox": {"x0": 90, "y0": 160, "x1": 530, "y1": 370},
+        }
+    ]
+
+    crops = retriever.focused_render_evidence(
+        "paper",
+        evidence,
+        {7},
+        query="Công thức F1 được viết thế nào theo Precision P và Recall R?",
+    )
+
+    assert len(crops) == 1
+    crop = crops[0]
+    assert crop["bbox"] == {"x0": 216.0, "y0": 295.2, "x1": 538.0, "y1": 361.2}
+    assert crop["content"] == "• F1-score:"
+    assert crop["provenance"] == [
+        "visual:evidence_crop",
+        "bbox_anchor",
+        "formula_label_anchor",
+    ]
+
+
+def test_formula_label_crop_uses_higher_render_scale_than_normal_evidence():
+    formula = {"provenance": ["visual:evidence_crop", "formula_label_anchor"]}
+    diagram = {"provenance": ["visual:evidence_crop", "explicit_figure_caption"]}
+    normal = {"provenance": ["visual:evidence_crop", "bbox_anchor"]}
+
+    assert api_main._evidence_render_scale(formula) == 3.0
+    assert api_main._evidence_render_scale(diagram) == 1.0
+    assert api_main._evidence_render_scale(normal) == 1.5
+
+
 def test_knowledge_graph_query_keeps_text_retrieval_intent():
     indexer = HierarchicalIndexer(embedder=KeywordEmbedder())
     indexer.index(sample_document())
@@ -2057,10 +2250,7 @@ def test_query_pipeline_renders_retrieved_page_for_visual_question_without_expli
                         "document_id": "annual-report",
                         "page": 53,
                         "type": "text",
-                        "content": (
-                            "Tỷ trọng doanh thu theo ngành của Dịch vụ CNTT "
-                            "cho thị trường nước ngoài - Logistic"
-                        ),
+                        "content": "Biểu đồ hiệu năng và độ trễ của hệ thống.",
                         "score": 0.95,
                         "provenance": ["lexical"],
                     }
@@ -2083,7 +2273,7 @@ def test_query_pipeline_renders_retrieved_page_for_visual_question_without_expli
                     "document_id": document_id,
                     "page": 53,
                     "type": "page_image",
-                    "content": "Tỷ trọng doanh thu theo ngành",
+                    "content": "Biểu đồ hiệu năng và độ trễ của hệ thống.",
                     "caption": "Trang 53",
                     "bbox": {"x0": 0, "y0": 0, "x1": 1000, "y1": 1400},
                     "provenance": ["visual:page_render"],
@@ -2099,7 +2289,7 @@ def test_query_pipeline_renders_retrieved_page_for_visual_question_without_expli
         def generate(self, question, evidence):
             self.calls.append((question, evidence))
             return {
-                "answer": "Logistic chiếm 15,7%.",
+                "answer": "Độ trễ là 42 ms.",
                 "grounding_status": "grounded",
                 "reasoning_type": "multimodal",
                 "pages": [53],
@@ -2109,15 +2299,204 @@ def test_query_pipeline_renders_retrieved_page_for_visual_question_without_expli
 
     retriever = PageRenderingRetriever()
     reasoner = FakeMultimodalReasoner()
+    question = "Trong biểu đồ hiệu năng, độ trễ là bao nhiêu ms?"
+    assert assess_evidence_sufficiency(
+        question,
+        retriever.search(question).evidence,
+    )["sufficient"] is False
     result = QueryPipeline(retriever, multimodal_reasoner=reasoner).run(
-        "Trong biểu đồ tỷ trọng doanh thu theo ngành, Logistic chiếm bao nhiêu phần trăm?",
+        question,
         document_id="annual-report",
     )
 
-    assert result["answer"] == "Logistic chiếm 15,7%."
+    assert result["answer"] == "Độ trễ là 42 ms."
     assert retriever.rendered_pages == [{53}]
     assert reasoner.calls
     assert reasoner.calls[0][1][0]["type"] == "page_image"
+
+
+def test_query_pipeline_places_focused_crop_before_full_page_render():
+    class FocusedRenderingRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[
+                    {
+                        "evidence_id": "f1-anchor",
+                        "document_id": "paper",
+                        "page": 7,
+                        "type": "text",
+                        "content": "F1-score kết hợp Precision và Recall.",
+                        "bbox": {"x0": 100, "y0": 260, "x1": 420, "y1": 290},
+                        "score": 0.95,
+                        "provenance": ["lexical"],
+                    }
+                ],
+                metadata={"visual_intent": True},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+        @staticmethod
+        def requested_pages(query):
+            return set()
+
+        @staticmethod
+        def focused_render_evidence(document_id, evidence, pages, query=""):
+            assert pages == {7}
+            assert query == "Công thức F1 theo Precision P và Recall R được viết thế nào?"
+            return [
+                {
+                    "evidence_id": "f1-anchor:visual_crop",
+                    "document_id": document_id,
+                    "page": 7,
+                    "type": "image",
+                    "content": "F1-score kết hợp Precision và Recall.",
+                    "bbox": {"x0": 50, "y0": 100, "x1": 470, "y1": 500},
+                    "provenance": ["visual:evidence_crop", "bbox_anchor"],
+                }
+            ]
+
+        @staticmethod
+        def page_render_evidence(document_id, pages):
+            assert pages == {7}
+            return [
+                {
+                    "evidence_id": "paper:page:7:visual",
+                    "document_id": document_id,
+                    "page": 7,
+                    "type": "page_image",
+                    "content": "Trang 7",
+                    "bbox": {"x0": 0, "y0": 0, "x1": 600, "y1": 800},
+                    "provenance": ["visual:page_render"],
+                }
+            ]
+
+    class TrackingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.evidence = []
+
+        def generate(self, question, evidence):
+            self.evidence = list(evidence)
+            return {
+                "answer": "F1 = 2 * P * R / (P + R).",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [7],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    reasoner = TrackingReasoner()
+    result = QueryPipeline(
+        FocusedRenderingRetriever(), multimodal_reasoner=reasoner
+    ).run(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        document_id="paper",
+    )
+
+    assert result["answer"] == "F1 = 2 * P * R / (P + R)."
+    assert [item["type"] for item in reasoner.evidence[:2]] == ["image", "page_image"]
+    assert reasoner.evidence[0]["evidence_id"] == "f1-anchor:visual_crop"
+
+
+def test_query_pipeline_renders_explicit_figure_target_even_with_other_visual_evidence():
+    class FigureTargetRetriever:
+        def __init__(self):
+            self.focused_calls = []
+
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(
+                query=query,
+                evidence=[
+                    {
+                        "evidence_id": "architecture-anchor",
+                        "document_id": "paper",
+                        "page": 3,
+                        "type": "text",
+                        "content": "Neo4j trả kết quả về Backend API trước khi hiển thị.",
+                        "bbox": {"x0": 40, "y0": 250, "x1": 560, "y1": 300},
+                        "score": 0.95,
+                        "provenance": ["lexical"],
+                    },
+                    {
+                        "evidence_id": "figure-1",
+                        "document_id": "paper",
+                        "page": 3,
+                        "type": "figure",
+                        "caption": "Hình 1. Kiến trúc tổng quan",
+                        "bbox": {"x0": 80, "y0": 80, "x1": 520, "y1": 220},
+                        "score": 0.8,
+                        "provenance": ["visual"],
+                    },
+                ],
+                metadata={"visual_intent": True},
+            )
+
+        def expand(self, evidence):
+            return list(evidence)
+
+        @staticmethod
+        def requested_pages(query):
+            return set()
+
+        def focused_render_evidence(self, document_id, evidence, pages, query=""):
+            self.focused_calls.append((document_id, set(pages), query))
+            return [
+                {
+                    "evidence_id": "architecture-anchor:visual_crop",
+                    "document_id": document_id,
+                    "page": 3,
+                    "type": "image",
+                    "content": "Neo4j trả kết quả về Backend API trước khi hiển thị.",
+                    "caption": "Hình 2. Kiến trúc và luồng xử lý của hệ thống tra cứu",
+                    "bbox": {"x0": 10, "y0": 218, "x1": 590, "y1": 562},
+                    "provenance": [
+                        "visual:evidence_crop",
+                        "bbox_anchor",
+                        "explicit_figure_caption",
+                    ],
+                }
+            ]
+
+        @staticmethod
+        def page_render_evidence(document_id, pages):
+            return []
+
+    class TrackingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.evidence = []
+
+        def generate(self, question, evidence):
+            self.evidence = list(evidence)
+            return {
+                "answer": "Backend API",
+                "grounding_status": "grounded",
+                "reasoning_type": "multimodal",
+                "pages": [3],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    question = (
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả "
+        "đến đâu trước khi hiển thị cho người dùng?"
+    )
+    retriever = FigureTargetRetriever()
+    reasoner = TrackingReasoner()
+    result = QueryPipeline(retriever, multimodal_reasoner=reasoner).run(
+        question,
+        document_id="paper",
+    )
+
+    assert result["answer"] == "Backend API"
+    assert retriever.focused_calls == [("paper", {3}, question)]
+    assert reasoner.evidence[0]["evidence_id"] == "architecture-anchor:visual_crop"
 
 
 def _visual_evidence():
@@ -2160,6 +2539,96 @@ def test_query_pipeline_uses_multimodal_reasoner_for_visual_evidence():
     assert result["metadata"]["generator"] == "fake-vlm"
     assert result["evidence"][0]["evidence_id"] == "chart-1"
     assert reasoner.calls[0][0].startswith("Biểu đồ")
+
+
+def test_query_pipeline_uses_deterministic_chart_resolution_before_vlm():
+    class ChartResolvingRetriever(StaticRetriever):
+        @staticmethod
+        def resolve_chart_percentage(document_id, query, evidence):
+            return {
+                "answer": "22%",
+                "page": 11,
+                "evidence": {
+                    "evidence_id": "annual-report:page:11:chart-value:410:145",
+                    "document_id": document_id,
+                    "page": 11,
+                    "type": "text",
+                    "content": "22%",
+                    "caption": "Beta",
+                    "bbox": {"x0": 410.0, "y0": 130.0, "x1": 438.0, "y1": 150.0},
+                    "provenance": ["native_pdf_text", "legend_color_match"],
+                },
+                "proof": {
+                    "target_text": "Beta",
+                    "value_text": "22%",
+                    "color_match_score": 0.98,
+                },
+            }
+
+    class TrackingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            raise AssertionError("VLM must not run when chart proof is sufficient")
+
+    reasoner = TrackingReasoner()
+    result = QueryPipeline(
+        ChartResolvingRetriever([_visual_evidence()]),
+        multimodal_reasoner=reasoner,
+    ).run(
+        "Trong biểu đồ, Beta chiếm bao nhiêu phần trăm?",
+        document_id="annual-report",
+    )
+
+    assert result["answer"] == "22%"
+    assert result["grounding_status"] == "grounded"
+    assert result["metadata"]["generator"] == "chart-legend-resolver"
+    assert result["metadata"]["chart_resolution"]["color_match_score"] == 0.98
+    assert result["evidence"][0]["provenance"] == [
+        "native_pdf_text",
+        "legend_color_match",
+    ]
+    assert reasoner.called is False
+
+
+def test_query_pipeline_falls_back_to_vlm_when_chart_resolution_is_ambiguous():
+    class AmbiguousChartRetriever(StaticRetriever):
+        @staticmethod
+        def resolve_chart_percentage(document_id, query, evidence):
+            return None
+
+    class TrackingReasoner:
+        enabled = True
+
+        def __init__(self):
+            self.called = False
+
+        def generate(self, question, evidence):
+            self.called = True
+            return {
+                "answer": "Beta chiếm 22%.",
+                "grounding_status": "grounded",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    reasoner = TrackingReasoner()
+    result = QueryPipeline(
+        AmbiguousChartRetriever([_visual_evidence()]),
+        multimodal_reasoner=reasoner,
+    ).run(
+        "Trong biểu đồ, Beta chiếm bao nhiêu phần trăm?",
+        document_id="annual-report",
+    )
+
+    assert result["answer"] == "Beta chiếm 22%."
+    assert result["metadata"]["generator"] == "fake-vlm"
+    assert reasoner.called is True
 
 
 def test_query_pipeline_does_not_refuse_before_enabled_vlm_can_read_visual_measurement():

@@ -133,7 +133,7 @@ def test_local_multimodal_reasoner_sends_question_context_and_visual_bytes_to_ba
     assert call["max_new_tokens"] == 160
 
 
-def test_local_multimodal_reasoner_prefers_page_render_over_same_page_crops():
+def test_local_multimodal_reasoner_prefers_focused_formula_crop_over_same_page_render():
     class FakeBackend:
         model_name = "fake-vlm"
 
@@ -151,33 +151,278 @@ def test_local_multimodal_reasoner_prefers_page_render_over_same_page_crops():
         return evidence["evidence_id"].encode()
 
     backend = FakeBackend()
-    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=2)
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=1)
     evidence = [
         {
-            "evidence_id": "page-18",
+            "evidence_id": "page-7",
             "document_id": "d1",
-            "page": 18,
+            "page": 7,
             "type": "page_image",
             "content": "full page text",
         },
         {
-            "evidence_id": "figure-18-a",
+            "evidence_id": "formula-7",
             "document_id": "d1",
-            "page": 18,
-            "type": "figure",
-            "content": "",
-        },
-        {
-            "evidence_id": "figure-18-b",
-            "document_id": "d1",
-            "page": 18,
-            "type": "figure",
-            "content": "",
+            "page": 7,
+            "type": "formula",
+            "content": "F1-score",
+            "bbox": {"x0": 100, "y0": 300, "x1": 480, "y1": 380},
         },
     ]
 
-    result = reasoner.generate("question", evidence)
+    result = reasoner.generate(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        evidence,
+    )
 
     assert result["answer"] == "answer"
-    assert loaded == ["page-18"]
-    assert backend.images == [b"page-18"]
+    assert loaded == ["formula-7"]
+    assert backend.images == [b"formula-7"]
+
+
+def test_local_multimodal_reasoner_uses_only_formula_label_crop_when_available():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.images = []
+            self.context = None
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.images = images
+            self.context = context
+            return "F1 = 2 * P * R / (P + R)"
+
+    loaded = []
+
+    def image_loader(evidence):
+        loaded.append(evidence["evidence_id"])
+        return evidence["evidence_id"].encode()
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=2)
+    evidence = [
+        {
+            "evidence_id": "formula-crop-7",
+            "document_id": "d1",
+            "page": 7,
+            "type": "image",
+            "content": "• F1-score:",
+            "bbox": {"x0": 70, "y0": 260, "x1": 550, "y1": 318},
+            "provenance": ["visual:evidence_crop", "bbox_anchor", "formula_label_anchor"],
+        },
+        {
+            "evidence_id": "page-7",
+            "document_id": "d1",
+            "page": 7,
+            "type": "page_image",
+            "content": "Precision Recall F1-score and surrounding page text",
+        },
+    ]
+
+    result = reasoner.generate(
+        "Công thức F1 theo Precision P và Recall R được viết thế nào?",
+        evidence,
+    )
+
+    assert result["answer"] == "F1 = 2 * P * R / (P + R)"
+    assert loaded == ["formula-crop-7"]
+    assert backend.images == [b"formula-crop-7"]
+    assert backend.context == ""
+
+
+def test_local_multimodal_reasoner_prefers_focused_chart_over_unrelated_page_render():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.images = []
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.images = images
+            return "15,7%"
+
+    loaded = []
+
+    def image_loader(evidence):
+        loaded.append(evidence["evidence_id"])
+        return evidence["evidence_id"].encode()
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=1)
+    evidence = [
+        {
+            "evidence_id": "page-55",
+            "document_id": "annual-report",
+            "page": 55,
+            "type": "page_image",
+            "caption": "Trang 55",
+        },
+        {
+            "evidence_id": "chart-53",
+            "document_id": "annual-report",
+            "page": 53,
+            "type": "chart",
+            "caption": "Tỷ trọng doanh thu theo ngành - Logistic",
+            "bbox": {"x0": 1400, "y0": 200, "x1": 1900, "y1": 700},
+        },
+        {
+            "evidence_id": "page-53",
+            "document_id": "annual-report",
+            "page": 53,
+            "type": "page_image",
+            "caption": "Trang 53",
+        },
+    ]
+
+    result = reasoner.generate(
+        "Trong biểu đồ tỷ trọng doanh thu theo ngành, Logistic chiếm bao nhiêu phần trăm?",
+        evidence,
+    )
+
+    assert result["answer"] == "15,7%"
+    assert loaded == ["chart-53"]
+    assert backend.images == [b"chart-53"]
+
+
+def test_local_multimodal_reasoner_keeps_explicit_figure_target_before_truncation():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.images = []
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.images = images
+            return "Backend API"
+
+    loaded = []
+
+    def image_loader(evidence):
+        loaded.append(evidence["evidence_id"])
+        return evidence["evidence_id"].encode()
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=1)
+    evidence = [
+        {
+            "evidence_id": "figure-6",
+            "document_id": "paper",
+            "page": 6,
+            "type": "figure",
+            "caption": "Hình 5. Kết quả thực nghiệm",
+            "bbox": {"x0": 50, "y0": 80, "x1": 540, "y1": 420},
+        },
+        {
+            "evidence_id": "figure-3",
+            "document_id": "paper",
+            "page": 3,
+            "type": "figure",
+            "caption": "Hình 2. Kiến trúc hệ thống",
+            "bbox": {"x0": 40, "y0": 180, "x1": 550, "y1": 620},
+        },
+    ]
+
+    result = reasoner.generate(
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả đến đâu?",
+        evidence,
+    )
+
+    assert result["answer"] == "Backend API"
+    assert loaded == ["figure-3"]
+    assert backend.images == [b"figure-3"]
+
+
+def test_local_multimodal_reasoner_omits_text_context_for_explicit_figure_target():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.context = None
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.context = context
+            return "Backend API"
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(
+        backend,
+        image_loader=lambda evidence: evidence["evidence_id"].encode(),
+        max_images=1,
+    )
+    evidence = [
+        {
+            "evidence_id": "figure-3-crop",
+            "document_id": "paper",
+            "page": 3,
+            "type": "image",
+            "content": "Nearby prose that can distract a small VLM.",
+            "caption": "Hình 2. Kiến trúc và luồng xử lý của hệ thống tra cứu",
+            "bbox": {"x0": 40, "y0": 180, "x1": 550, "y1": 620},
+            "provenance": ["visual:evidence_crop", "explicit_figure_caption"],
+        },
+        {
+            "evidence_id": "page-3",
+            "document_id": "paper",
+            "page": 3,
+            "type": "page_image",
+            "content": "A full page of unrelated OCR text.",
+            "bbox": {"x0": 0, "y0": 0, "x1": 600, "y1": 800},
+        },
+    ]
+
+    result = reasoner.generate(
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả đến đâu?",
+        evidence,
+    )
+
+    assert result["answer"] == "Backend API"
+    assert backend.context == ""
+
+
+def test_local_multimodal_reasoner_uses_only_single_explicit_figure_target():
+    class FakeBackend:
+        model_name = "fake-vlm"
+
+        def __init__(self):
+            self.images = []
+
+        def generate(self, *, question, context, images, max_new_tokens):
+            self.images = images
+            return "Backend API"
+
+    loaded = []
+
+    def image_loader(evidence):
+        loaded.append(evidence["evidence_id"])
+        return evidence["evidence_id"].encode()
+
+    backend = FakeBackend()
+    reasoner = LocalMultimodalReasoner(backend, image_loader=image_loader, max_images=2)
+    evidence = [
+        {
+            "evidence_id": "figure-2-crop",
+            "document_id": "paper",
+            "page": 3,
+            "type": "image",
+            "caption": "Hình 2. Kiến trúc và luồng xử lý của hệ thống tra cứu",
+            "bbox": {"x0": 40, "y0": 180, "x1": 550, "y1": 620},
+        },
+        {
+            "evidence_id": "page-3",
+            "document_id": "paper",
+            "page": 3,
+            "type": "page_image",
+            "caption": "Trang 3",
+            "bbox": {"x0": 0, "y0": 0, "x1": 600, "y1": 800},
+        },
+    ]
+
+    result = reasoner.generate(
+        "Trong Hình 2, sau khi Neo4j trả kết quả truy vấn, hệ thống chuyển kết quả đến đâu?",
+        evidence,
+    )
+
+    assert result["answer"] == "Backend API"
+    assert loaded == ["figure-2-crop"]
+    assert backend.images == [b"figure-2-crop"]

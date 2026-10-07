@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 import re
 from typing import Any
 
+import pymupdf
+
+from .chart_resolver import resolve_percentage_from_legend
 from .reranker import CandidateReranker
 
 
@@ -24,6 +28,124 @@ class HybridRetrievalService:
         return {
             int(value)
             for value in re.findall(r"\b(?:trang|page)\s*(\d{1,4})\b", query.lower())
+        }
+
+    @staticmethod
+    def _requested_figure_number(query: str) -> int | None:
+        match = re.search(
+            r"\b(?:hình|figure|fig\.?)\s*(\d{1,3})\b",
+            str(query),
+            re.IGNORECASE,
+        )
+        return int(match.group(1)) if match else None
+
+    @classmethod
+    def _matching_figure_caption(cls, page: dict, query: str) -> dict | None:
+        figure_number = cls._requested_figure_number(query)
+        if figure_number is None:
+            return None
+        caption_pattern = re.compile(
+            rf"^\s*(?:hình|figure|fig\.?)\s*{figure_number}\b",
+            re.IGNORECASE,
+        )
+        for element in page.get("elements", []):
+            content = str(element.get("content", "")).strip()
+            if (
+                str(element.get("type", "")).lower() == "caption"
+                and element.get("bbox")
+                and caption_pattern.search(content)
+            ):
+                return element
+        return None
+
+    @staticmethod
+    def _formula_query_hint(query: str) -> re.Match | None:
+        return re.search(
+            r"\b(?:công\s+thức|formula|phương\s+trình|equation)\b",
+            str(query),
+            re.IGNORECASE,
+        )
+
+    @classmethod
+    def _matching_formula_anchor(cls, page: dict, query: str) -> dict | None:
+        hint = cls._formula_query_hint(query)
+        if hint is None:
+            return None
+
+        normalized_query = str(query).lower()
+        target_match = re.match(
+            r"\s*(?:(?:của|for|the)\s+)?([A-Za-z0-9][A-Za-z0-9_.-]*)",
+            str(query)[hint.end() :],
+            re.IGNORECASE,
+        )
+        requested_target = target_match.group(1).lower() if target_match else ""
+        candidates: list[tuple[int, int, int, dict, str]] = []
+        for element in page.get("elements", []):
+            bbox = element.get("bbox")
+            content = str(element.get("content", "")).strip()
+            if not bbox or not content:
+                continue
+            label = re.sub(r"^[\s•·\-–—*]+", "", content).strip().rstrip(":").strip()
+            if not label or len(label) > 80 or len(label.split()) > 6:
+                continue
+            normalized_label = label.lower()
+            target_match_rank = 1
+            if requested_target and (
+                normalized_label == requested_target
+                or normalized_label.startswith(f"{requested_target}-")
+                or normalized_label.startswith(f"{requested_target} ")
+            ):
+                target_match_rank = 0
+            position = normalized_query.find(normalized_label)
+            if position < 0 and target_match_rank != 0:
+                continue
+            distance = 0 if target_match_rank == 0 else abs(position - hint.end())
+            if position >= 0 and position < hint.start():
+                distance += len(normalized_query)
+            candidates.append((target_match_rank, distance, -len(label), element, label))
+
+        if not candidates:
+            return None
+
+        _, _, _, label_element, _ = min(
+            candidates,
+            key=lambda value: (value[0], value[1], value[2]),
+        )
+        label_bbox = label_element["bbox"]
+        height = float(page.get("height") or 0.0)
+        nearby: list[tuple[float, dict]] = []
+        for element in page.get("elements", []):
+            if element is label_element or not element.get("bbox"):
+                continue
+            content = str(element.get("content", "")).strip()
+            element_type = str(element.get("type", "")).lower()
+            if element_type != "formula" and not re.fullmatch(r"\(\s*\d+\s*\)", content):
+                continue
+            element_bbox = element["bbox"]
+            vertical_distance = float(element_bbox.get("y0", 0.0)) - float(
+                label_bbox.get("y0", 0.0)
+            )
+            if vertical_distance < -height * 0.02 or vertical_distance > height * 0.10:
+                continue
+            nearby.append((abs(vertical_distance), element))
+
+        anchor_bbox = dict(label_bbox)
+        neighbor_bbox = None
+        if nearby:
+            _, neighbor = min(nearby, key=lambda value: value[0])
+            neighbor_bbox = neighbor["bbox"]
+            anchor_bbox = {
+                "x0": min(float(label_bbox.get("x0", 0.0)), float(neighbor_bbox.get("x0", 0.0))),
+                "y0": min(float(label_bbox.get("y0", 0.0)), float(neighbor_bbox.get("y0", 0.0))),
+                "x1": max(float(label_bbox.get("x1", 0.0)), float(neighbor_bbox.get("x1", 0.0))),
+                "y1": max(float(label_bbox.get("y1", 0.0)), float(neighbor_bbox.get("y1", 0.0))),
+            }
+
+        return {
+            **label_element,
+            "bbox": anchor_bbox,
+            "_formula_label_bbox": dict(label_bbox),
+            "_formula_neighbor_bbox": dict(neighbor_bbox) if neighbor_bbox else None,
         }
 
     def _page_anchor_hits(self, pages: set[int], document_id: str | None) -> list[dict]:
@@ -76,6 +198,232 @@ class HybridRetrievalService:
                 }
             )
         return rendered
+
+    def resolve_chart_percentage(
+        self,
+        document_id: str,
+        query: str,
+        evidence: list[dict],
+    ) -> dict | None:
+        if self.indexer is None:
+            return None
+        document = getattr(self.indexer, "documents", {}).get(document_id)
+        if not document:
+            return None
+
+        source_path = Path(str(document.get("source_path") or ""))
+        if not source_path.is_file():
+            return None
+
+        requested_pages = self.requested_pages(query)
+        candidate_pages: list[int] = []
+        for item in evidence:
+            page_number = int(item.get("page") or 0)
+            if page_number > 0 and page_number not in candidate_pages:
+                candidate_pages.append(page_number)
+        if requested_pages:
+            candidate_pages = [
+                page_number
+                for page_number in candidate_pages
+                if page_number in requested_pages
+            ] or sorted(requested_pages)
+        if not candidate_pages:
+            return None
+
+        page_map = {
+            int(page.get("number") or 0): page
+            for page in document.get("pages", [])
+        }
+        with pymupdf.open(source_path) as pdf:
+            for page_number in candidate_pages[:2]:
+                if page_number < 1 or page_number > len(pdf):
+                    continue
+                stored_page = page_map.get(page_number)
+                if not stored_page:
+                    continue
+
+                page = pdf[page_number - 1]
+                label_elements = [
+                    element
+                    for element in stored_page.get("elements", [])
+                    if element.get("bbox") and str(element.get("content", "")).strip()
+                ]
+                if not label_elements:
+                    continue
+
+                region_bboxes: list[dict] = []
+                seen_regions: set[tuple[float, float, float, float]] = set()
+
+                def add_region(bbox: dict | None) -> None:
+                    if not bbox:
+                        return
+                    key = (
+                        float(bbox.get("x0", 0.0)),
+                        float(bbox.get("y0", 0.0)),
+                        float(bbox.get("x1", 0.0)),
+                        float(bbox.get("y1", 0.0)),
+                    )
+                    if key in seen_regions or key[2] <= key[0] or key[3] <= key[1]:
+                        return
+                    seen_regions.add(key)
+                    region_bboxes.append(
+                        {"x0": key[0], "y0": key[1], "x1": key[2], "y1": key[3]}
+                    )
+
+                for item in evidence:
+                    if int(item.get("page") or 0) != page_number:
+                        continue
+                    if str(item.get("type", "")).lower() in {
+                        "chart",
+                        "figure",
+                        "image",
+                    }:
+                        add_region(item.get("bbox"))
+                for element in stored_page.get("elements", []):
+                    if str(element.get("type", "")).lower() in {"chart", "figure"}:
+                        add_region(element.get("bbox"))
+                add_region(
+                    {
+                        "x0": 0.0,
+                        "y0": 0.0,
+                        "x1": float(stored_page.get("width") or page.rect.width),
+                        "y1": float(stored_page.get("height") or page.rect.height),
+                    }
+                )
+
+                for region_bbox in region_bboxes:
+                    resolved = resolve_percentage_from_legend(
+                        page,
+                        query,
+                        label_elements,
+                        region_bbox,
+                    )
+                    if resolved is None:
+                        continue
+                    value_bbox = resolved["value_bbox"]
+                    evidence_id = (
+                        f"{document_id}:page:{page_number}:native-percent:"
+                        f"{value_bbox['x0']:.2f}:{value_bbox['y0']:.2f}"
+                    )
+                    return {
+                        "answer": resolved["value_text"],
+                        "page": page_number,
+                        "evidence": {
+                            "evidence_id": evidence_id,
+                            "document_id": document_id,
+                            "page": page_number,
+                            "type": "text",
+                            "content": resolved["value_text"],
+                            "caption": resolved["target_text"],
+                            "bbox": value_bbox,
+                            "level": "element",
+                            "provenance": [
+                                "native_pdf_text",
+                                "raster_legend_marker",
+                                "legend_color_match",
+                            ],
+                        },
+                        "proof": resolved,
+                    }
+        return None
+
+    def focused_render_evidence(
+        self,
+        document_id: str,
+        evidence: list[dict],
+        pages: set[int],
+        query: str = "",
+    ) -> list[dict]:
+        if self.indexer is None or not pages:
+            return []
+        document = getattr(self.indexer, "documents", {}).get(document_id)
+        if not document:
+            return []
+        page_map = {
+            int(page.get("number") or 0): page for page in document.get("pages", [])
+        }
+        crops = []
+        seen_pages = set()
+        for item in evidence:
+            page_number = int(item.get("page") or 0)
+            bbox = item.get("bbox") or {}
+            page = page_map.get(page_number)
+            if page_number not in pages or page_number in seen_pages or not page or not bbox:
+                continue
+            width = float(page.get("width") or 0.0)
+            height = float(page.get("height") or 0.0)
+            if width <= 0 or height <= 0:
+                continue
+            target_caption = self._matching_figure_caption(page, query)
+            caption_bbox = target_caption.get("bbox") if target_caption else None
+            formula_anchor = None if target_caption else self._matching_formula_anchor(page, query)
+            crop_bbox = bbox
+            horizontal_margin = width * 0.08
+            vertical_margin = height * 0.28
+            top_margin = vertical_margin
+            bottom_margin = vertical_margin
+            provenance = ["visual:evidence_crop", "bbox_anchor"]
+            if caption_bbox:
+                crop_bbox = {
+                    "x0": min(float(bbox.get("x0", 0.0)), float(caption_bbox.get("x0", 0.0))),
+                    "y0": min(float(bbox.get("y0", 0.0)), float(caption_bbox.get("y0", 0.0))),
+                    "x1": max(float(bbox.get("x1", width)), float(caption_bbox.get("x1", width))),
+                    "y1": max(float(bbox.get("y1", height)), float(caption_bbox.get("y1", height))),
+                }
+                horizontal_margin = width * 0.05
+                vertical_margin = height * 0.04
+                top_margin = vertical_margin
+                bottom_margin = vertical_margin
+                provenance.append("explicit_figure_caption")
+            elif formula_anchor:
+                crop_bbox = formula_anchor["bbox"]
+                horizontal_margin = width * 0.05
+                vertical_margin = height * 0.0015
+                top_margin = height * 0.006
+                bottom_margin = vertical_margin
+                label_bbox = formula_anchor.get("_formula_label_bbox")
+                neighbor_bbox = formula_anchor.get("_formula_neighbor_bbox")
+                if label_bbox and neighbor_bbox:
+                    formula_left_margin = width * 0.06
+                    formula_right_margin = width * 0.03
+                    formula_x0 = float(label_bbox.get("x1", 0.0)) + formula_left_margin
+                    formula_x1 = float(neighbor_bbox.get("x1", width)) + formula_right_margin
+                    if formula_x1 > formula_x0:
+                        crop_bbox = {
+                            "x0": formula_x0,
+                            "y0": float(crop_bbox.get("y0", 0.0)),
+                            "x1": formula_x1,
+                            "y1": float(crop_bbox.get("y1", height)),
+                        }
+                        horizontal_margin = 0.0
+                provenance.append("formula_label_anchor")
+            x0 = max(0.0, float(crop_bbox.get("x0", 0.0)) - horizontal_margin)
+            x1 = min(width, float(crop_bbox.get("x1", width)) + horizontal_margin)
+            y0 = max(0.0, float(crop_bbox.get("y0", 0.0)) - top_margin)
+            y1 = min(height, float(crop_bbox.get("y1", height)) + bottom_margin)
+            crops.append(
+                {
+                    "evidence_id": f"{item['evidence_id']}:visual_crop",
+                    "document_id": document_id,
+                    "page": page_number,
+                    "bbox": {"x0": x0, "y0": y0, "x1": x1, "y1": y1},
+                    "type": "image",
+                    "content": (
+                        str(formula_anchor.get("content", "")).strip()
+                        if formula_anchor
+                        else str(item.get("content", "")).strip()
+                    ),
+                    "caption": (
+                        str(target_caption.get("content", "")).strip()
+                        if target_caption
+                        else str(item.get("caption", "")).strip()
+                    ),
+                    "level": "region",
+                    "provenance": provenance,
+                }
+            )
+            seen_pages.add(page_number)
+        return crops
 
     @staticmethod
     def _is_contextual_text(item: dict[str, Any]) -> bool:
