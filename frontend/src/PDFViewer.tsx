@@ -16,6 +16,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
   const [fitWidth, setFitWidth] = useState(600);
   const [dimensions, setDimensions] = useState({width: 600, height: 800, sourceWidth:600, sourceHeight:800});
   const [rendered, setRendered] = useState(false);
+  const [renderVersion, setRenderVersion] = useState(0);
   const [error, setError] = useState('');
   const [term, setTerm] = useState('');
   const [searchedTerm, setSearchedTerm] = useState('');
@@ -62,7 +63,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
     let active = true;
     let rendering: RenderTask | undefined;
     let layer: TextLayer | undefined;
-    setRendered(false); setError('');
+    setError('');
     async function render() {
       try {
         const [page, metadata] = await Promise.all([pdf!.getPage(pageNumber), api.page(document.document_id, pageNumber)]);
@@ -71,23 +72,37 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
         const scale = fitWidth / base.width * zoom;
         const view = page.getViewport({scale});
         const ratio = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.current.width = Math.floor(view.width * ratio);
-        canvas.current.height = Math.floor(view.height * ratio);
-        canvas.current.style.width = `${view.width}px`; canvas.current.style.height = `${view.height}px`;
-        setDimensions({width:view.width,height:view.height,sourceWidth:metadata.width,sourceHeight:metadata.height});
-        rendering = page.render({canvas:canvas.current, viewport:view, transform:[ratio,0,0,ratio,0,0]});
+        // Render offscreen first; never clear or hide the currently visible page.
+        const nextCanvas = window.document.createElement('canvas');
+        nextCanvas.width = Math.floor(view.width * ratio);
+        nextCanvas.height = Math.floor(view.height * ratio);
+        rendering = page.render({canvas:nextCanvas, viewport:view, transform:[ratio,0,0,ratio,0,0]});
         await rendering.promise;
-        if(!active || !textContainer.current) return;
-        textContainer.current.replaceChildren();
-        textContainer.current.style.setProperty('--scale-factor', String(scale));
-        textContainer.current.style.setProperty('--total-scale-factor', String(scale));
-        layer = new TextLayer({textContentSource: await page.getTextContent(), container:textContainer.current, viewport:view});
+        if(!active) return;
+        const nextText = window.document.createElement('div');
+        nextText.className = 'textLayer';
+        nextText.style.setProperty('--scale-factor', String(scale));
+        nextText.style.setProperty('--total-scale-factor', String(scale));
+        layer = new TextLayer({textContentSource: await page.getTextContent(), container:nextText, viewport:view});
         await layer.render();
         if(!active) return;
         if(searchedTerm) for(const span of layer.textDivs) {
           if(span.textContent?.toLocaleLowerCase('vi').includes(searchedTerm.toLocaleLowerCase('vi'))) span.classList.add('pdf-search-match');
         }
+        const visibleCanvas = canvas.current;
+        const visibleText = textContainer.current;
+        if(!visibleCanvas || !visibleText) return;
+        visibleCanvas.width = nextCanvas.width;
+        visibleCanvas.height = nextCanvas.height;
+        visibleCanvas.style.width = `${view.width}px`;
+        visibleCanvas.style.height = `${view.height}px`;
+        visibleCanvas.getContext('2d')!.drawImage(nextCanvas, 0, 0);
+        visibleText.replaceChildren(...nextText.childNodes);
+        visibleText.style.setProperty('--scale-factor', String(scale));
+        visibleText.style.setProperty('--total-scale-factor', String(scale));
+        setDimensions({width:view.width,height:view.height,sourceWidth:metadata.width,sourceHeight:metadata.height});
         setRendered(true);
+        setRenderVersion(version => version + 1);
       } catch(e) {if(active) setError(`Không hiển thị được trang: ${(e as Error).message}`);}
     }
     void render();
@@ -106,7 +121,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
         left:viewport.current.scrollLeft + rect.left - frame.left
         - viewport.current.clientWidth/2 + rect.width/2, behavior:'smooth'});
     }
-  }, [rendered, highlight, pageNumber, searchedTerm]);
+  }, [rendered, renderVersion, highlight, pageNumber, searchedTerm]);
 
   async function findText() {
     if(!pdf || !term.trim()) return;
