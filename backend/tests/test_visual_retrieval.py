@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pymupdf
+import pytest
 
 from app.indexing.indexer import HierarchicalIndexer
 from app.retrieval.service import HybridRetrievalService
@@ -56,9 +57,12 @@ def _visual_document(tmp_path):
     }
 
 
-def test_indexer_builds_page_and_element_visual_vectors(tmp_path):
+@pytest.mark.parametrize("provider", ["numpy", "faiss"])
+def test_indexer_builds_page_and_element_visual_vectors(tmp_path, provider):
+    if provider == "faiss":
+        pytest.importorskip("faiss")
     embedder = OrderedVisualEmbedder()
-    indexer = HierarchicalIndexer(visual_embedder=embedder)
+    indexer = HierarchicalIndexer(visual_embedder=embedder, vector_store_provider=provider)
 
     indexed = indexer.index(_visual_document(tmp_path))
     hits = indexer.search_visual("biểu đồ doanh thu", k=3, document_id="doc-visual")
@@ -73,15 +77,20 @@ def test_indexer_builds_page_and_element_visual_vectors(tmp_path):
     assert text_hit["score"] > 0
 
 
-def test_visual_vectors_survive_index_round_trip(tmp_path):
+@pytest.mark.parametrize("provider", ["numpy", "faiss"])
+def test_visual_vectors_survive_index_round_trip(tmp_path, provider):
+    if provider == "faiss":
+        pytest.importorskip("faiss")
     original_embedder = OrderedVisualEmbedder()
-    indexer = HierarchicalIndexer(visual_embedder=original_embedder)
+    indexer = HierarchicalIndexer(visual_embedder=original_embedder,
+                                  vector_store_provider=provider)
     indexer.index(_visual_document(tmp_path))
     path = tmp_path / "index.json"
     indexer.save(path)
 
     restored_embedder = OrderedVisualEmbedder()
-    restored = HierarchicalIndexer.load(path, visual_embedder=restored_embedder)
+    restored = HierarchicalIndexer.load(path, visual_embedder=restored_embedder,
+                                        vector_store_provider=provider)
 
     assert restored_embedder.images == 0
     assert restored.search_visual("biểu đồ doanh thu", 3)[0]["evidence_id"] == "figure-1"

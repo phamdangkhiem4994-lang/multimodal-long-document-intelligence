@@ -133,6 +133,8 @@ def main():
     parser.add_argument('--vlm-model', type=Path)
     parser.add_argument('--visual-model', type=Path)
     parser.add_argument('--top-k', type=int, default=5)
+    parser.add_argument('--vector-store', choices=['numpy', 'faiss'], default='numpy',
+                        help='Exact dense-vector search backend (no downloading)')
     args = parser.parse_args()
     if 'vlm' in args.mode and (not args.vlm_model or not args.vlm_model.is_dir()):
         parser.error('VLM mode requires an existing --vlm-model directory')
@@ -154,7 +156,8 @@ def main():
     cases = copy.deepcopy(dataset['cases'])
     visual = create_visual_embedder('clip' if args.mode == 'visual_vlm' else 'none',
                                    model_path=args.visual_model, device='cpu')
-    indexer = HierarchicalIndexer(embedder=HashingTextEmbedder(), visual_embedder=visual)
+    indexer = HierarchicalIndexer(embedder=HashingTextEmbedder(), visual_embedder=visual,
+                                  vector_store_provider=args.vector_store)
     ocr = create_ocr('auto') if args.mode != 'text_only' else None
     if args.mode != 'text_only' and ocr is None:
         parser.error('OCR mode requires local Tesseract')
@@ -211,6 +214,7 @@ def main():
     report['summary']['torch_cuda_peak_reserved_mb'] = cuda.max_memory_reserved() / 1024**2 if cuda else None
     report['configuration'] = {
         'mode': args.mode, 'top_k': args.top_k, 'dataset': str(args.dataset.resolve()),
+        'vector_store_provider': args.vector_store,
         'dataset_sha256': hashlib.sha256(dataset_bytes).hexdigest(),
         'document_sha256': document_ids,
         'text_embedding': 'hashing:384', 'reranker': 'heuristic',

@@ -7,23 +7,24 @@ from pathlib import Path
 import pymupdf
 
 from .lexical import BM25Index
-from .vector_store import NumpyVectorStore
+from .vector_store import create_vector_store
 
 
 class HierarchicalIndexer:
     RETRIEVAL_SCHEMA_VERSION = 4
     VISUAL_TYPES = {"figure", "chart", "table", "formula"}
 
-    def __init__(self, embedder=None, visual_embedder=None):
+    def __init__(self, embedder=None, visual_embedder=None, *, vector_store_provider: str = "numpy"):
         self.documents: dict[str, dict] = {}
         self.elements: dict[str, dict] = {}
         self._element_keys: dict[tuple[str, str], str] = {}
         self.lexical = BM25Index()
         self.embedder = embedder
-        self.vectors = NumpyVectorStore()
+        self.vector_store_provider = vector_store_provider.strip().lower()
+        self.vectors = create_vector_store(self.vector_store_provider)
         self.visual_embedder = visual_embedder
         self.visual_elements: dict[str, dict] = {}
-        self.visual_vectors = NumpyVectorStore()
+        self.visual_vectors = create_vector_store(self.vector_store_provider)
 
     def _encode_document(self, text: str) -> list[float]:
         if hasattr(self.embedder, "encode_document"):
@@ -371,17 +372,22 @@ class HierarchicalIndexer:
         return target
 
     @classmethod
-    def load(cls, path: str | Path, embedder=None, visual_embedder=None) -> "HierarchicalIndexer":
+    def load(
+        cls, path: str | Path, embedder=None, visual_embedder=None, *,
+        vector_store_provider: str = "numpy",
+    ) -> "HierarchicalIndexer":
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if payload.get("version") != 1:
             raise ValueError("Unsupported index version")
         saved_schema = payload.get("retrieval_schema_version", 0)
         if saved_schema != cls.RETRIEVAL_SCHEMA_VERSION and payload.get("documents"):
-            indexer = cls(embedder=embedder, visual_embedder=visual_embedder)
+            indexer = cls(embedder=embedder, visual_embedder=visual_embedder,
+                          vector_store_provider=vector_store_provider)
             for document in payload.get("documents", {}).values():
                 indexer.index(document)
             return indexer
-        indexer = cls(embedder=embedder, visual_embedder=visual_embedder)
+        indexer = cls(embedder=embedder, visual_embedder=visual_embedder,
+                      vector_store_provider=vector_store_provider)
         indexer.documents = payload.get("documents", {})
         indexer.elements = payload.get("elements", {})
         for key, item in indexer.elements.items():

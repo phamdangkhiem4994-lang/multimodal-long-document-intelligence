@@ -1,5 +1,33 @@
 # Benchmark offline
 
+## FAISS (CPU) và NumPy
+
+Runtime mặc định dùng `numpy`. Để dùng FAISS (IndexFlatIP trên vector chuẩn hóa,
+tìm kiếm cosine **exact**, không dùng cloud), cài `python -m pip install faiss-cpu`
+trước khi chạy offline và đặt `MLDI_VECTOR_STORE_PROVIDER=faiss`. Nếu thiếu thư viện
+thì runtime báo lỗi phụ thuộc, không tự động tải/cài. Cả text và visual embedding
+đều dùng backend đã chọn; file index JSON hiện có vẫn dùng được khi chuyển backend.
+
+Đo độ tương đồng thứ hạng và thời gian truy vấn vector trong môi trường cố định:
+
+```powershell
+$env:PYTHONPATH='backend'
+python -m app.evaluation.vector_store_benchmark --items 3000 --dimensions 384 --queries 80 --k 10 --output workspace/benchmarks/vector-store.local/report.json
+```
+
+Chạy cùng benchmark end-to-end hai lần để đối chứng quality/định vị thực tế:
+
+```powershell
+python -m app.evaluation.benchmark --dataset docs/evaluation/complex-documents-v1.json --mode text_only --vector-store numpy --output workspace/benchmarks/faiss-compare.local/numpy
+python -m app.evaluation.benchmark --dataset docs/evaluation/complex-documents-v1.json --mode text_only --vector-store faiss --output workspace/benchmarks/faiss-compare.local/faiss
+```
+
+So sánh trong cùng máy, cấu hình embedding/reranker, corpus và SHA256. Benchmark
+vector thuần sử dụng vector random lặp lại theo seed, chỉ đo tốc độ/độ nhất quán
+top-k của **index**, không phải Recall@K theo nhãn tài liệu, ngữ nghĩa hay độ đúng
+câu trả lời. Benchmark end-to-end bao gồm ingestion, fusion, reranking và generation;
+`page_recall` đo evidence trong câu trả lời, không phải retrieval candidate recall.
+
 Xem [chọn đoạn và ô bảng chứa đáp án](ANSWER-SELECTION.md) để hiểu yêu cầu ingest
 lại PDF và các giới hạn của reader hiện tại.
 

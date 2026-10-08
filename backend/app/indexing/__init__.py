@@ -7,13 +7,15 @@ from .text_embeddings import (
     SentenceTransformerTextEmbedder,
     create_text_embedder,
 )
-from .vector_store import NumpyVectorStore
+from .vector_store import FaissVectorStore, NumpyVectorStore, create_vector_store
 
 __all__ = [
     "BM25Index",
     "HashingTextEmbedder",
     "HierarchicalIndexer",
     "NumpyVectorStore",
+    "FaissVectorStore",
+    "create_vector_store",
     "SentenceTransformerTextEmbedder",
     "create_text_embedder",
 ]

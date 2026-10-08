@@ -79,11 +79,13 @@ indexer = (
         index_file,
         embedder=configured_embedder,
         visual_embedder=configured_visual_embedder,
+        vector_store_provider=settings.vector_store_provider,
     )
     if index_file.exists()
     else HierarchicalIndexer(
         embedder=configured_embedder,
         visual_embedder=configured_visual_embedder,
+        vector_store_provider=settings.vector_store_provider,
     )
 )
 
@@ -153,9 +155,11 @@ def reset_index(
     *,
     persistence_path: str | Path | None = None,
     load_existing: bool = False,
+    vector_store_provider: str | None = None,
 ) -> None:
     global indexer, index_file
     index_file = Path(persistence_path) if persistence_path is not None else None
+    provider = vector_store_provider or settings.vector_store_provider
     if load_existing:
         if index_file is None or not index_file.exists():
             raise FileNotFoundError(index_file)
@@ -163,9 +167,11 @@ def reset_index(
             index_file,
             embedder=embedder,
             visual_embedder=visual_embedder,
+            vector_store_provider=provider,
         )
     else:
-        indexer = HierarchicalIndexer(embedder=embedder, visual_embedder=visual_embedder)
+        indexer = HierarchicalIndexer(embedder=embedder, visual_embedder=visual_embedder,
+                                      vector_store_provider=provider)
 
 
 def _save_index() -> None:
@@ -186,6 +192,7 @@ def runtime_status():
             'visual_embedding_provider': settings.visual_embedding_provider,
             'vlm_provider': settings.vlm_provider,
             'ocr_provider': settings.ocr_provider, 'ocr_language': settings.ocr_language,
+            'vector_store_provider': indexer.vector_store_provider,
             'layout_provider': 'heuristic',
             'reasoner': getattr(configured_multimodal_reasoner, 'provider', 'none'),
             'indexed_documents': len(indexer.documents),
@@ -290,6 +297,7 @@ def _activate_model_profile(profile_id: str) -> dict:
         replacement = HierarchicalIndexer(
             embedder=new_embedder,
             visual_embedder=new_visual_embedder,
+            vector_store_provider=settings.vector_store_provider,
         )
         for document in documents:
             replacement.index(document)
