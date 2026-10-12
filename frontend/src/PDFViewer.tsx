@@ -6,6 +6,7 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import './pdf-viewer.css';
 import { api } from './api';
 import type { DocumentSummary, Evidence } from './contracts';
+import { pdfTextMatches } from './pdfSearch';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -87,7 +88,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
         await layer.render();
         if(!active) return;
         if(searchedTerm) for(const span of layer.textDivs) {
-          if(span.textContent?.toLocaleLowerCase('vi').includes(searchedTerm.toLocaleLowerCase('vi'))) span.classList.add('pdf-search-match');
+          if(span.textContent && pdfTextMatches(span.textContent, searchedTerm)) span.classList.add('pdf-search-match');
         }
         const visibleCanvas = canvas.current;
         const visibleText = textContainer.current;
@@ -135,7 +136,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
         const text = await page.getTextContent();
         if(searchToken.current !== token) return;
         const joined = text.items.map(item => 'str' in item ? item.str : '').join(' ');
-        if(joined.toLocaleLowerCase('vi').includes(value.toLocaleLowerCase('vi'))) matches.push(n);
+        if(pdfTextMatches(joined, value)) matches.push(n);
       }
       if(searchToken.current !== token) return;
       setFoundPages(matches); setSearched(true);
@@ -162,7 +163,7 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
       {searching && <button type="button" onClick={() => {searchToken.current++; setSearching(false);}}>Dừng tìm</button>}
     </form>
     {searching && <p role="status" className="subtle">Đang tìm trong các trang…</p>}
-    {searched && <div className="pdf-results">{foundPages.length ? <>Tìm thấy ở trang: {foundPages.map(n => <button key={n} onClick={() => onPage(n)}>{n}</button>)}</> : 'Không thấy chữ trong lớp văn bản PDF. PDF scan cần tìm bằng câu hỏi OCR.'}</div>}
+    {searched && <div className="pdf-results" role="status">{foundPages.length ? <>Tìm thấy ở trang: {foundPages.map(n => <button key={n} onClick={() => onPage(n)}>{n}</button>)}</> : 'Không tìm thấy cụm từ trong văn bản PDF. Nếu tài liệu là bản scan, hãy thử hỏi đáp OCR.'}</div>}
     {error && <p role="alert" className="error">{error}</p>}
     <div className="pdf-scroll" ref={viewport}>
       {!rendered && !error && <p role="status" className="subtle">Đang hiển thị PDF…</p>}

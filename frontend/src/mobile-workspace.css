@@ -1,0 +1,49 @@
+.mobile-workspace-nav,
+.mobile-return-answer { display: none; }
+
+@media (max-width: 850px) {
+  .mobile-workspace-nav {
+    display: flex;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    gap: 6px;
+    padding: 9px 12px;
+    background: #fff;
+    border-bottom: 1px solid #dce2de;
+  }
+
+  .mobile-workspace-nav button {
+    flex: 1;
+    min-width: 0;
+    padding: 11px 4px;
+    font-size: 13px;
+  }
+
+  .mobile-workspace-nav button[aria-pressed='true'] {
+    color: #fff;
+    background: #225d47;
+    border-color: #225d47;
+    font-weight: 600;
+  }
+
+  /* Hide with CSS instead of unmounting, preserving viewer/query state. */
+  main.workspace > .library,
+  main.workspace > .viewer,
+  main.workspace > .conversation { display: none; }
+
+  main.workspace-panel-library > .library,
+  main.workspace-panel-viewer > .viewer,
+  main.workspace-panel-conversation > .conversation { display: block; }
+
+  main.workspace > .viewer { padding: 18px 14px; }
+  main.workspace > .conversation { padding: 20px 16px; }
+  .mobile-return-answer {
+    display: block;
+    margin-top: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #225d47;
+  }
+  .pdf-scroll { max-height: calc(100dvh - 300px); }
+}

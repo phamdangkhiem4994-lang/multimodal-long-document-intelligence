@@ -31,6 +31,7 @@ export default function App() {
   const [modelBusy, setModelBusy] = useState('');
   const [modelNotice, setModelNotice] = useState('');
   const [modelError, setModelError] = useState('');
+  const [mobilePanel, setMobilePanel] = useState<'library' | 'viewer' | 'conversation'>('library');
   const initialSelection = useRef(false);
 
   function stopTracking() {
@@ -42,7 +43,11 @@ export default function App() {
     const saved = readingState(document.document_id);
     setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, saved.page || 1))); setAnswer(null); setHighlight(null); setError('');
     setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
+    setMobilePanel('conversation');
   }
+  useEffect(() => {
+    if(window.matchMedia('(max-width: 850px)').matches) window.scrollTo(0, 0);
+  }, [mobilePanel]);
   useEffect(() => {
     api.modelRuntime().then(setModelRuntime).catch(e => setModelError(e.message));
   }, []);
@@ -164,6 +169,7 @@ export default function App() {
     try {
       if(archivedView) await api.restore(selected.document_id); else await api.archive(selected.document_id);
       setDocuments(await api.documents(archivedView)); setSelected(null); setAnswer(null); setHistory([]); setHighlight(null);
+      setMobilePanel('library');
       setNotice(archivedView ? 'Đã khôi phục tài liệu.' : 'Đã chuyển tài liệu vào lưu trữ. Có thể khôi phục bất kỳ lúc nào.');
     } catch(e) {setError((e as Error).message);} finally {setBusy('');}
   }
@@ -171,6 +177,7 @@ export default function App() {
     const document = documents.find(d => d.document_id === evidence.document_id);
     if (!document) return;
     setSelected(document); setPageNumber(evidence.page); setHighlight(evidence);
+    setMobilePanel('viewer');
   }
   function locateSource(source: SourceRef) {
     if(!answer) return;
@@ -181,7 +188,12 @@ export default function App() {
 
   return <>
     <header><div><strong>DACN</strong><span>Tài liệu & bằng chứng</span></div><span className="subtle">Không gian làm việc offline</span></header>
-    <main>
+    <nav className="mobile-workspace-nav" aria-label="Chuyển khu vực làm việc">
+      <button type="button" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel('library')}>Tài liệu</button>
+      <button type="button" aria-pressed={mobilePanel === 'viewer'} onClick={() => setMobilePanel('viewer')}>Đọc PDF</button>
+      <button type="button" aria-pressed={mobilePanel === 'conversation'} onClick={() => setMobilePanel('conversation')}>Hỏi đáp</button>
+    </nav>
+    <main className={`workspace workspace-panel-${mobilePanel}`}>
       <aside className="library">
         <h2>Tài liệu</h2>
         <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
@@ -215,6 +227,7 @@ export default function App() {
       </aside>
       <section className="viewer" aria-label="Trang tài liệu">
         <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
+        {answer && <button type="button" className="mobile-return-answer" onClick={() => setMobilePanel('conversation')}>← Quay lại câu trả lời</button>}
         {selected ? <>
           <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
         </> : <div className="empty viewer-empty"><h1>Đọc tài liệu cùng bằng chứng</h1><p>Chọn PDF bên trái. Khi có câu trả lời, bấm vào bằng chứng để xem vùng nguồn.</p></div>}
@@ -225,7 +238,7 @@ export default function App() {
           <button className="primary" disabled={!selected || !question.trim() || !!busy || !!jobId || archivedView}>Tìm câu trả lời</button></form>
         <div role="status" aria-live="polite">{busy || notice}</div>
         {jobId && <button disabled={!!busy && !error} onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
-        {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null);}}>{n}</button>)}</div>}
+        {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null); setMobilePanel('viewer');}}>{n}</button>)}</div>}
         {error && <p role="alert" className="error">{error}</p>}
         {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
           {answer.metadata?.synthesis && <section className="synthesis" aria-label="Dẫn chứng cho câu trả lời">

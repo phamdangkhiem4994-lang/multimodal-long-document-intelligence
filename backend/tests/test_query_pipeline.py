@@ -2806,6 +2806,91 @@ def test_query_pipeline_rejects_obviously_unrelated_vlm_output():
     assert result["metadata"]["multimodal_validation_rejection"] == "unsupported_output"
 
 
+def test_multimodal_validation_recognizes_explicit_evidence_refusals():
+    evidence = [_visual_evidence()]
+    refusals = (
+        "Chưa đủ bằng chứng.",
+        "  KHÔNG ĐỦ BẰNG CHỨNG!  ",
+        "Không có đủ bằng chứng để trả lời.",
+        "Tài liệu không cung cấp đủ thông tin.",
+        "I don't have enough evidence.",
+        "Insufficient evidence!",
+    )
+    for answer in refusals:
+        assert QueryPipeline._multimodal_rejection_reason(
+            "Biểu đồ cho thấy gì?", {"answer": answer}, evidence
+        ) == "insufficient_evidence", answer
+
+
+def test_multimodal_validation_keeps_valid_answer_mentioning_missing_evidence():
+    answer = (
+        "Biểu đồ ghi nhận nhóm A không đủ bằng chứng để kết luận, "
+        "trong khi nhóm B tăng 25%."
+    )
+    evidence = [{
+        **_visual_evidence(),
+        "caption": answer,
+    }]
+    assert QueryPipeline._multimodal_rejection_reason(
+        "Biểu đồ ghi nhận nhóm A và nhóm B thế nào?",
+        {"answer": answer},
+        evidence,
+    ) is None
+
+
+def test_query_pipeline_rejects_vlm_insufficient_evidence_without_false_citations():
+    class RefusingMultimodalReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": "Chưa đủ bằng chứng.",
+                "grounding_status": "grounded",
+                "pages": [11],
+                "evidence": evidence,
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    result = QueryPipeline(
+        StaticRetriever([_visual_evidence()]),
+        multimodal_reasoner=RefusingMultimodalReasoner(),
+    ).run("Số điện thoại người chịu trách nhiệm bàn giao là gì?")
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["pages"] == []
+    assert result["evidence"] == []
+    assert result["metadata"]["multimodal_validation_rejection"] == "insufficient_evidence"
+    assert result["metadata"]["answer_evidence_ids"] == []
+
+
+def test_vlm_refusal_overrides_optimistic_text_sufficiency():
+    class RefusingMultimodalReasoner:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": "Insufficient evidence.",
+                "grounding_status": "grounded",
+                "pages": [11],
+                "evidence": evidence,
+            }
+
+    question = "Biểu đồ cho thấy doanh thu thay đổi thế nào?"
+    evidence = [_visual_evidence()]
+    assert assess_evidence_sufficiency(question, evidence)["sufficient"] is True
+
+    result = QueryPipeline(
+        StaticRetriever(evidence),
+        multimodal_reasoner=RefusingMultimodalReasoner(),
+    ).run(question)
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["pages"] == []
+    assert result["evidence"] == []
+    assert result["metadata"]["evidence_sufficiency"]["multimodal_refusal"] is True
+    assert result["metadata"]["multimodal_validation_rejection"] == "insufficient_evidence"
+
+
 def test_query_pipeline_skips_multimodal_reasoner_for_text_only_evidence():
     class ExplodingReasoner:
         enabled = True

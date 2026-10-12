@@ -66,9 +66,15 @@ class LocalVisionTextEmbedder:
 
     @staticmethod
     def _normalized(vector: Any) -> list[float]:
+        # Transformers 5.x SigLIP get_*_features returns model output, with
+        # projected text/image features in pooler_output (not last_hidden_state).
+        if hasattr(vector, "pooler_output"):
+            vector = vector.pooler_output
         if hasattr(vector, "detach"):
             vector = vector.detach().cpu().numpy()
         values = np.asarray(vector, dtype=float).reshape(-1)
+        if not values.size or not np.isfinite(values).all():
+            raise ValueError("Visual model returned an invalid feature vector")
         norm = np.linalg.norm(values)
         if norm:
             values = values / norm
@@ -88,7 +94,19 @@ class LocalVisionTextEmbedder:
         import torch
 
         model, processor = self._load()
-        inputs = self._move(processor(text=[text], return_tensors="pt", padding=True))
+        options: dict[str, Any] = {
+            "text": [text], "return_tensors": "pt",
+            "padding": "max_length" if self.provider == "siglip" else True,
+        }
+        if self.provider == "siglip":
+            text_config = getattr(getattr(model, "config", None), "text_config", None)
+            limit = getattr(text_config, "max_position_embeddings", None)
+            if not isinstance(limit, int) or not 0 < limit < 100_000:
+                limit = getattr(getattr(processor, "tokenizer", None), "model_max_length", None)
+            if not isinstance(limit, int) or not 0 < limit < 100_000:
+                limit = 64
+            options.update(truncation=True, max_length=limit)
+        inputs = self._move(processor(**options))
         with torch.no_grad():
             vector = model.get_text_features(**inputs)
         return self._normalized(vector)

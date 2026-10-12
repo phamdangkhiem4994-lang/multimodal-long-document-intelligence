@@ -164,6 +164,21 @@ class QueryPipeline:
             return "unsupported_output"
 
         normalized_answer = " ".join(answer.casefold().split())
+        # A VLM refusal cannot be grounded merely because visual evidence exists.
+        # Match complete refusal responses so quoted/analytical mentions of
+        # "không đủ bằng chứng" inside a substantive answer remain valid.
+        refusal = " ".join(re.findall(r"\w+", normalized_answer, flags=re.UNICODE))
+        if re.fullmatch(
+            r"(?:"
+            r"(?:chưa|không(?: có)?) đủ bằng chứng(?: để (?:trả lời|kết luận|xác định))?"
+            r"|tài liệu(?: này)? không cung cấp đủ (?:thông tin|bằng chứng)(?: để trả lời)?"
+            r"|i don t have enough evidence"
+            r"|insufficient evidence"
+            r"|(?:there is )?not enough (?:evidence|information)"
+            r")",
+            refusal,
+        ):
+            return "insufficient_evidence"
         if len(re.findall(r"\[\s*trả\s*lời\s*\]", answer, flags=re.IGNORECASE | re.UNICODE)) >= 2:
             return "prompt_echo"
         if any(
@@ -598,6 +613,11 @@ class QueryPipeline:
                     )
                     if multimodal_validation_rejection is None:
                         answer = candidate
+                    elif multimodal_validation_rejection == "insufficient_evidence":
+                        # Textual sufficiency can be optimistic for an image:
+                        # never replace a VLM refusal with an uncited guess.
+                        sufficiency["sufficient"] = False
+                        sufficiency["multimodal_refusal"] = True
             except Exception as exc:
                 multimodal_error = str(exc)
 
