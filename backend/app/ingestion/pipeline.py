@@ -8,6 +8,8 @@ from app.ingestion.preflight import preflight_pdf
 from .layout import extract_native, extract_tables
 from .routing import text_quality
 from .structure import build_structure
+from .scan_layout import analyze_scan_layout
+from .table_reconstruction import reconstruct_ruled_tables
 
 
 class DocumentIngestionPipeline:
@@ -40,7 +42,28 @@ class DocumentIngestionPipeline:
                         ocr_elements = self.ocr.extract(page)
                         if ocr_elements:
                             extracted = [e for e in extracted if e["type"] == "figure"]
-                            extracted.extend(ocr_elements)
+                            scanned = analyze_scan_layout(ocr_elements, page.rect.width)
+                            # Conservative scan-table extraction. Failure is isolated to this
+                            # optional enhancement; text OCR stays available.
+                            try:
+                                tables = reconstruct_ruled_tables(page, self.ocr)
+                                if tables:
+                                    def inside_table(item):
+                                        bb = item.get("bbox")
+                                        if not bb:
+                                            return False
+                                        cx = (bb["x0"] + bb["x1"]) / 2
+                                        cy = (bb["y0"] + bb["y1"]) / 2
+                                        return any(t["bbox"]["x0"] <= cx <= t["bbox"]["x1"] and
+                                                   t["bbox"]["y0"] <= cy <= t["bbox"]["y1"]
+                                                   for t in tables)
+                                    scanned = [e for e in scanned if not inside_table(e)]
+                                    scanned.extend(tables)
+                                    scanned.sort(key=lambda e: (e["bbox"]["y0"], e["bbox"]["x0"]))
+                                    page_metadata["scan_tables"] = len(tables)
+                            except (ImportError, RuntimeError, ValueError) as exc:
+                                page_metadata["table_warning"] = str(exc)
+                            extracted.extend(scanned)
                         page_metadata["ocr_applied"] = bool(ocr_elements)
                         if not ocr_elements:
                             page_metadata["ocr_error"] = "OCR returned no text"

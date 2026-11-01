@@ -21,6 +21,7 @@ from app.models.api import QueryRequest, IngestRequest
 from app.models.answer import Answer
 from app.models.document import DocumentIR
 from app.api.state import AppState
+from app.storage.workspace import DocumentWorkspace
 
 app = FastAPI(title="Multimodal Long-Document Intelligence")
 settings = Settings.from_env()
@@ -37,6 +38,7 @@ indexer = (
 )
 upload_dir = Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
+document_workspace = DocumentWorkspace(settings.data_dir)
 application_state.recover_interrupted_jobs()
 processing_lock = RLock()
 
@@ -93,6 +95,15 @@ def _parse(path):
         raise HTTPException(400, f'Không xử lý được PDF: {exc}')
 
 
+
+def _persist_document(document: dict, original_path: str | Path) -> dict:
+    """Keep the PDF and complete DocumentIR together for later recovery."""
+    source = document_workspace.save_source(document["document_id"], original_path)
+    document["source_path"] = str(source.resolve())
+    document_workspace.save_ir(DocumentIR.model_validate(document))
+    return document
+
+
 def _ingest_and_index(path: str | Path, stage=None) -> dict:
     if stage:
         stage('parsing')
@@ -100,6 +111,7 @@ def _ingest_and_index(path: str | Path, stage=None) -> dict:
     if stage:
         stage('indexing')
     with processing_lock:
+        _persist_document(document, path)
         indexed = indexer.index(document)
         _save_index()
     return {
