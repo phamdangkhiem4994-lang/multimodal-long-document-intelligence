@@ -113,6 +113,56 @@ def test_sentence_transformer_embedder_supports_query_and_document_prefixes(tmp_
     assert encoded == ["passage: doanh thu tăng", "query: doanh thu năm nay"]
 
 
+def test_sentence_transformer_batches_document_embeddings_and_preserves_prefix(tmp_path):
+    import numpy as np
+
+    calls = []
+
+    class FakeModel:
+        def encode(self, texts, **kwargs):
+            calls.append((texts, kwargs))
+            return np.array([[len(text), 1.0] for text in texts], dtype=float)
+
+    embedder = SentenceTransformerTextEmbedder(
+        tmp_path, document_prefix="passage: ",
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    assert embedder.encode_documents([]) == []
+    result = embedder.encode_documents(["doanh thu", "lợi nhuận"])
+    assert result == [[len("passage: doanh thu"), 1.0], [len("passage: lợi nhuận"), 1.0]]
+    assert len(calls) == 1
+    assert calls[0][0] == ["passage: doanh thu", "passage: lợi nhuận"]
+    assert calls[0][1] == {"batch_size": 16, "convert_to_numpy": True, "normalize_embeddings": True}
+
+
+def test_indexer_batches_text_without_losing_evidence_and_reports_progress():
+    class BatchEmbedder:
+        def __init__(self):
+            self.batches = []
+
+        def encode_documents(self, texts):
+            self.batches.append(list(texts))
+            return [[1.0, float("Revenue" in value)] for value in texts]
+
+        def encode_query(self, text):
+            return [1.0, float("Revenue" in text)]
+
+    embedder = BatchEmbedder()
+    indexer = HierarchicalIndexer(embedder=embedder)
+    progress = []
+    document = {"document_id": "large", "elements": [
+        {"element_id": f"e{i}", "content": f"Revenue item {i}", "page": i + 1}
+        for i in range(35)
+    ]}
+    result = indexer.index(document, progress=lambda *args: progress.append(args))
+
+    assert result["elements"] == 35
+    assert [len(batch) for batch in embedder.batches] == [16, 16, 3]
+    assert progress == [("text", 16, 35), ("text", 32, 35), ("text", 35, 35)]
+    assert len(indexer.vectors.vectors) == 35
+    assert indexer.search_text("Revenue item 14")[0]["document_id"] == "large"
+
+
 def test_indexer_uses_document_and_query_embedding_modes():
     class ProfileEmbedder:
         identifier = "profile:test"

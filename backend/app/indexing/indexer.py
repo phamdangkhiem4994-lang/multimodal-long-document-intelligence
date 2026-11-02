@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Callable
 
 import pymupdf
 
@@ -154,13 +155,16 @@ class HierarchicalIndexer:
             derived.append(child)
         return derived
 
-    def _add_index_item(self, key: str, item: dict) -> None:
+    def _add_index_item(self, key: str, item: dict, deferred: list[tuple[str, str]] | None = None) -> None:
         self.elements[key] = item
         self._element_keys[(item["document_id"], item["evidence_id"])] = key
         retrieval_text = self._retrieval_text(item)
         self.lexical.add(key, retrieval_text)
         if self.embedder is not None and retrieval_text.strip():
-            self.vectors.add(key, self._encode_document(retrieval_text))
+            if deferred is not None:
+                deferred.append((key, retrieval_text))
+            else:
+                self.vectors.add(key, self._encode_document(retrieval_text))
 
     @staticmethod
     def _page_bbox(page: dict) -> dict[str, float]:
@@ -228,27 +232,57 @@ class HierarchicalIndexer:
         pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.0, 1.0), clip=rect, alpha=False)
         return pixmap.tobytes("png")
 
-    def _index_visual_document(self, document: dict) -> int:
+    def _index_visual_document(self, document: dict, progress: Callable[[int, int], None] | None = None) -> int:
         if not self._visual_enabled():
             return 0
         source_path = document.get("source_path")
         if not source_path or not Path(source_path).exists():
             return 0
         indexed = 0
+        candidates = self._visual_candidates(document)
+        pending: list[tuple[int, str, dict, bytes]] = []
+
+        def flush_pending() -> None:
+            nonlocal indexed
+            if not pending:
+                return
+            encode_many = getattr(self.visual_embedder, 'encode_images', None)
+            images = [entry[3] for entry in pending]
+            vectors = encode_many(images) if callable(encode_many) else [
+                self.visual_embedder.encode_image(image) for image in images
+            ]
+            if len(vectors) != len(pending):
+                raise ValueError('Visual embedder returned an incomplete batch')
+            for (_, key, item, _), vector in zip(pending, vectors):
+                self.visual_elements[key] = item
+                self.visual_vectors.add(key, vector)
+                indexed += 1
+            if progress is not None:
+                progress(pending[-1][0], len(candidates))
+            pending.clear()
+
         with pymupdf.open(source_path) as pdf:
-            for key, item in self._visual_candidates(document):
+            for position, (key, item) in enumerate(candidates, start=1):
                 page_number = int(item.get("page", 0))
                 if page_number < 1 or page_number > len(pdf):
+                    flush_pending()
+                    if progress is not None:
+                        progress(position, len(candidates))
                     continue
                 image = self._render_region(pdf[page_number - 1], item.get("bbox") or {})
                 if not image:
+                    flush_pending()
+                    if progress is not None:
+                        progress(position, len(candidates))
                     continue
-                self.visual_elements[key] = item
-                self.visual_vectors.add(key, self.visual_embedder.encode_image(image))
-                indexed += 1
+                pending.append((position, key, item, image))
+                # Bound peak image/activation memory on laptops without a large GPU.
+                if len(pending) >= 4:
+                    flush_pending()
+            flush_pending()
         return indexed
 
-    def index(self, document: dict) -> dict:
+    def index(self, document: dict, progress: Callable[[str, int, int], None] | None = None) -> dict:
         document_id = document["document_id"]
         self.documents[document_id] = document
         context_paths = self._context_paths(document)
@@ -262,6 +296,7 @@ class HierarchicalIndexer:
                 element.setdefault("page", page.get("number"))
                 elements_by_id[element["element_id"]] = element
 
+        deferred: list[tuple[str, str]] = []
         for element in elements_by_id.values():
             evidence_id = element["element_id"]
             key = f"{document_id}:{evidence_id}"
@@ -274,11 +309,28 @@ class HierarchicalIndexer:
                     "context_path": context_paths.get(evidence_id, []),
                 }
             )
-            self._add_index_item(key, stored)
+            self._add_index_item(key, stored, deferred)
             for child in self._item_level_evidence(stored):
                 child_key = f"{document_id}:{child['evidence_id']}"
-                self._add_index_item(child_key, child)
-        visual_elements = self._index_visual_document(document)
+                self._add_index_item(child_key, child, deferred)
+        # Keep batches small to bound RAM use with local E5 models.
+        batch_size = 16
+        for start in range(0, len(deferred), batch_size):
+            batch = deferred[start:start + batch_size]
+            if hasattr(self.embedder, "encode_documents"):
+                vectors = self.embedder.encode_documents([item[1] for item in batch])
+            else:
+                vectors = [self._encode_document(item[1]) for item in batch]
+            if len(vectors) != len(batch):
+                raise ValueError("Text embedder returned an incomplete batch")
+            for (key, _), vector in zip(batch, vectors):
+                self.vectors.add(key, vector)
+            if progress:
+                progress('text', min(start + batch_size, len(deferred)), len(deferred))
+        visual_elements = self._index_visual_document(
+            document,
+            progress=(lambda done, total: progress('visual', done, total)) if progress else None,
+        )
         return {
             "document_id": document_id,
             "indexed": True,
@@ -288,6 +340,11 @@ class HierarchicalIndexer:
 
     def search_text(self, query: str, k: int = 5, document_id: str | None = None) -> list[dict]:
         hits = self.lexical.search(query, max(k, len(self.elements)))
+        return self._hydrate(hits, k, document_id)
+
+    def search_text_coverage(self, query: str, k: int = 5,
+                             document_id: str | None = None) -> list[dict]:
+        hits = self.lexical.search_coverage(query, max(k, len(self.elements)))
         return self._hydrate(hits, k, document_id)
 
     def search_vector(self, query: str, k: int = 5, document_id: str | None = None) -> list[dict]:

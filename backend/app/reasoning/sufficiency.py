@@ -3,7 +3,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .answer_selection import focus_tokens, select_table_growth
+from .answer_selection import (
+    entity_percentage_request,
+    focus_tokens,
+    select_entity_percentage_cells,
+    select_table_growth,
+)
 
 
 _REPORT_YEAR_PATTERNS = (
@@ -657,6 +662,9 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
     comparison_required = _requires_quantitative_comparison(query)
     comparison_sides = _comparison_side_texts(query) if comparison_required else None
     missing: list[str] = []
+
+    if entity_percentage_request(query) and select_entity_percentage_cells(query, evidence) is None:
+        missing.append("đúng pháp nhân và cả hai tỷ lệ trong cùng hàng bảng")
 
     for year in requested_years:
         if not any(

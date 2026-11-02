@@ -97,6 +97,31 @@ class CandidateReranker:
         )
         return 0.36 if direct_pair else 0.0
 
+    @classmethod
+    def _module_inventory_bonus(cls, query: str, candidate: dict) -> float:
+        """Prioritize a cited, explicit module inventory for inventory questions.
+
+        A narrative with many query words is not necessarily an answer to a
+        "which modules" question. Require an inventory header and at least
+        two sequential numbered entries, not merely incidental list items.
+        """
+        question = re.sub(r"\s+", " ", query.casefold())
+        if not (re.search(r"\b(?:modules?|components?|mô[-\s]?đun)\b", question)
+                and any(word in question for word in (
+                    "nào", "những", "gồm", "liệt kê", "which", "what", "list", "include"
+                ))):
+            return 0.0
+        content = re.sub(r"\s+", " ", str(candidate.get("content") or "")).casefold()
+        header = re.search(
+            r"\b(?:modules?|components?|mô[-\s]?đun)\b(?:\s+\w+){0,3}\s*:", content
+        )
+        if not header:
+            return 0.0
+        numbered = [int(n) for n in re.findall(r"\((\d{1,2})\)", content[header.end():])]
+        if len(numbered) < 2 or numbered[:2] != [1, 2]:
+            return 0.0
+        return 0.75
+
     @staticmethod
     def _is_structural_query(query: str) -> bool:
         lowered = query.lower()
@@ -242,7 +267,19 @@ class CandidateReranker:
             components['answer_selection'] = answer_selection
             comparison_bonus = self._explicit_comparison_bonus(query, candidate)
             components["explicit_comparison"] = comparison_bonus
-            score += answer_selection + comparison_bonus
+            module_inventory_bonus = self._module_inventory_bonus(query, candidate)
+            components["module_inventory"] = module_inventory_bonus
+            score += answer_selection + comparison_bonus + module_inventory_bonus
+            # A complete enumerated answer beats isolated mentions of a topic.
+            if (re.search(r"\b(?:ba|3)\s+(?:lĩnh vực|trụ cột)\b", query.casefold())
+                    and any(word in query.casefold() for word in ("trọng tâm", "chính", "trụ cột"))
+                    and re.search(r"\bba\s+trụ\s+cột\s+chính\s*:", self._candidate_text(candidate).casefold())):
+                score += 2.5
+            for metric in ("lợi nhuận sau thuế", "lợi nhuận trước thuế", "doanh thu thuần"):
+                if (metric in query.casefold()
+                        and re.match(rf"^{re.escape(metric)}\s*\n\s*[-+]?\d", str(candidate.get("content") or "").casefold())):
+                    score += 1.0
+                    break
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]
@@ -361,7 +398,9 @@ class CrossEncoderReranker:
             components['answer_selection'] = answer_selection
             comparison_bonus = self.fallback._explicit_comparison_bonus(query, candidate)
             components["explicit_comparison"] = comparison_bonus
-            score += answer_selection + comparison_bonus
+            module_inventory_bonus = self.fallback._module_inventory_bonus(query, candidate)
+            components["module_inventory"] = module_inventory_bonus
+            score += answer_selection + comparison_bonus + module_inventory_bonus
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]

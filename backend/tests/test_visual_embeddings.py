@@ -91,3 +91,47 @@ def test_siglip_truncates_long_queries_to_model_text_limit(tmp_path):
     assert processor.options["padding"] == "max_length"
     assert processor.options["truncation"] is True
     assert processor.options["max_length"] == 64
+
+
+def test_siglip_model_is_recognized_when_caller_requested_clip(tmp_path):
+    """Model metadata must override an incorrect CLI provider label."""
+    class FakeSiglip:
+        config = SimpleNamespace(model_type="siglip", text_config=SimpleNamespace(max_position_embeddings=64))
+
+        def get_text_features(self, **inputs):
+            assert inputs["input_ids"].shape[1] == 64
+            return SimpleNamespace(pooler_output=torch.tensor([[1.0, 0.0]]))
+
+    class FakeProcessor:
+        def __call__(self, *, text, **options):
+            assert options["padding"] == "max_length"
+            assert options["truncation"] is True
+            assert options["max_length"] == 64
+            return {"input_ids": torch.zeros((1, 64), dtype=torch.int64)}
+
+    embedder = create_visual_embedder("clip", model_path=tmp_path)
+    embedder._model_factory = lambda *args, **kwargs: FakeSiglip()
+    embedder._processor_factory = lambda *args, **kwargs: FakeProcessor()
+    assert np.allclose(embedder.encode_query("very long query" * 30), [1.0, 0.0])
+
+
+def test_siglip_batches_images_with_individual_normalization(tmp_path):
+    class FakeSiglip:
+        def get_image_features(self, **inputs):
+            assert inputs['pixel_values'].shape[0] == 2
+            return SimpleNamespace(pooler_output=torch.tensor([[3.0, 4.0], [0.0, 5.0]]))
+
+    class FakeProcessor:
+        def __call__(self, *, images, return_tensors):
+            assert len(images) == 2
+            assert all(image.mode == 'RGB' for image in images)
+            return {'pixel_values': torch.zeros((len(images), 3, 8, 8))}
+
+    embedder = create_visual_embedder('siglip', model_path=tmp_path)
+    embedder._model_factory = lambda *args, **kwargs: FakeSiglip()
+    embedder._processor_factory = lambda *args, **kwargs: FakeProcessor()
+    with BytesIO() as stream:
+        Image.new('RGB', (8, 8), 'white').save(stream, format='PNG')
+        payload = stream.getvalue()
+    assert embedder.encode_images([]) == []
+    assert np.allclose(embedder.encode_images([payload, payload]), [[0.6, 0.8], [0.0, 1.0]])

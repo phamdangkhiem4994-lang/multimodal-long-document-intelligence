@@ -21,6 +21,25 @@ def test_knowledge_graph_reasoning_is_not_chart_intent():
     assert CandidateReranker._is_visual_query("Trong hình minh họa đồ thị tri thức có những nút nào?")
 
 
+def test_explicit_numbered_module_inventory_beats_high_overlap_overview():
+    candidates = [
+        _candidate('overview', 'Hệ thống xử lý tài liệu có kiến trúc module phân tích và quản lý.', 0.98),
+        _candidate('inventory', 'Hệ thống gồm ba module chính: (1) Parser, (2) Indexer, (3) Search UI.', 0.31),
+    ]
+    ranked = CandidateReranker().rerank('Hệ thống xử lý tài liệu có những module chính nào?', candidates, 1)
+    assert ranked[0]['evidence_id'] == 'inventory'
+    assert ranked[0]['component_scores']['module_inventory'] > 0
+
+
+def test_module_inventory_bonus_does_not_steer_unrelated_questions():
+    candidates = [
+        _candidate('related', 'Hệ thống xử lý tài liệu nhanh bằng bộ nhớ đệm.', 0.95),
+        _candidate('inventory', 'Hệ thống gồm hai module: (1) Parser, (2) Indexer.', 0.3),
+    ]
+    ranked = CandidateReranker().rerank('Hệ thống tăng tốc bằng cách nào?', candidates, 1)
+    assert ranked[0]['evidence_id'] == 'related'
+
+
 
 def test_cross_encoder_reranker_loads_local_model_and_reorders_candidates(tmp_path):
     calls = []

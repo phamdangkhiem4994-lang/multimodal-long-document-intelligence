@@ -331,6 +331,9 @@ def test_local_multimodal_reasoner_keeps_explicit_figure_target_before_truncatio
     assert result["answer"] == "Backend API"
     assert loaded == ["figure-3"]
     assert backend.images == [b"figure-3"]
+    assert result["pages"] == [3]
+    assert [item["evidence_id"] for item in result["evidence"]] == ["figure-3"]
+    assert result["metadata"]["answer_evidence_ids"] == ["figure-3"]
 
 
 def test_local_multimodal_reasoner_omits_text_context_for_explicit_figure_target():

@@ -34,6 +34,170 @@ def _number(raw: str) -> Decimal | None:
         return None
 
 
+def _vietnamese_report_number(raw: str) -> Decimal | None:
+    """Parse report amounts with dotted thousands and comma decimals.
+
+    This is deliberately scoped to explicit Vietnamese narrative units; table
+    selectors retain their existing decimal conventions.
+    """
+    value = str(raw).strip()
+    if re.fullmatch(r"[-+]?\d{1,3}(?:\.\d{3})+", value):
+        return Decimal(value.replace(".", ""))
+    if re.fullmatch(r"[-+]?\d+(?:,\d+)?", value):
+        return Decimal(value.replace(",", "."))
+    return None
+
+
+def _format_vietnamese_report_number(value: Decimal) -> str:
+    whole, _, fraction = format(value, "f").partition(".")
+    displayed = f"{int(whole):,}".replace(",", ".")
+    fraction = fraction.rstrip("0")
+    return f"{displayed},{fraction}" if fraction else displayed
+
+
+def _narrative_growth_claim(query: str, evidence: list[dict], document_id: str | None,
+                            ordinal: int) -> tuple[dict | None, str]:
+    """Prove year-over-year growth from an adjacent, explicitly dated report paragraph.
+
+    Source blocks must belong to the same document/page, name the requested
+    metric, cite both years, and arithmetically agree with any compact metric
+    row on that page. Derived facts never claim physical PDF cells.
+    """
+    periods = _periods(query)
+    if not periods:
+        return None, "missing_period"
+    target_year, baseline_year = periods
+    grouped: dict[tuple[str, int], dict[int, dict]] = {}
+    for item in evidence:
+        if item.get("type") not in {"text", "paragraph"}:
+            continue
+        if document_id and item.get("document_id") != document_id:
+            continue
+        block = re.search(r":block:(\d+)$", str(item.get("evidence_id") or ""))
+        if not block or not item.get("page") or not item.get("document_id"):
+            continue
+        key = (item["document_id"], int(item["page"]))
+        grouped.setdefault(key, {})[int(block[1])] = item
+
+    unit_pattern = r"(?:tỷ|triệu|nghìn)\s+(?:đồng|vnd|vnđ)"
+    pattern = re.compile(
+        rf"^(?P<metric>[^\n]{{5,85}}?)\s+đạt\s+(?P<target>[\d.,]+)\s+"
+        rf"(?P<unit>{unit_pattern})\s*,?\s*tăng\s+(?P<delta>[\d.,]+)\s+"
+        rf"(?P<delta_unit>{unit_pattern})\s*\(tương đương\s+"
+        rf"(?P<percentage>[\d.,]+)\s*%\)\s+so với năm\s+"
+        rf"(?P<baseline>(?:19|20)\d{{2}})\b", re.I,
+    )
+    candidates = []
+    for blocks in grouped.values():
+        for number, item in blocks.items():
+            # Text extraction may keep the sentence intact or split it into
+            # several consecutive lines; use the shortest sufficient span.
+            segment = []
+            match = None
+            for offset in range(4):
+                part = blocks.get(number + offset)
+                if part is None:
+                    break
+                segment.append(part)
+                passage = " ".join(" ".join(str(p["content"]).split()) for p in segment)
+                match = pattern.search(passage)
+                if match:
+                    break
+            if not match or match["baseline"] != baseline_year:
+                continue
+            metric = " ".join(match["metric"].split())
+            if metric.casefold() not in " ".join(query.split()).casefold():
+                continue
+            heading = [blocks.get(number - distance) for distance in range(1, 5)]
+            dated = [x for x in heading if x is not None and re.search(
+                rf"\bnăm\s+{re.escape(target_year)}\b", str(x.get("content") or ""), re.I)]
+            if not dated:
+                continue
+            target = _vietnamese_report_number(match["target"])
+            delta = _vietnamese_report_number(match["delta"])
+            reported = _vietnamese_report_number(match["percentage"])
+            unit = " ".join(match["unit"].split())
+            if (target is None or delta is None or reported is None or delta <= 0
+                    or target <= delta or _unit(unit) != _unit(match["delta_unit"])):
+                continue
+            expected_unit = _unit_signature(query)
+            if expected_unit and _unit(unit) != ":".join(expected_unit):
+                continue
+            baseline = target - delta
+            actual_rate = delta / baseline * Decimal("100")
+            precision = Decimal("0.1") if "," in match["percentage"] else Decimal("1")
+            if actual_rate.quantize(precision, rounding=ROUND_HALF_UP) != reported:
+                continue
+
+            # Check the independent text representation of a tabular row when
+            # present. It carries actual values but no claim to cell bboxes.
+            row_sources = []
+            row_conflict = False
+            for row in blocks.values():
+                lines = [line.strip() for line in str(row.get("content") or "").splitlines()
+                         if line.strip()]
+                if len(lines) < 3 or " ".join(lines[0].split()).casefold() != metric.casefold():
+                    continue
+                values = [_vietnamese_report_number(value) for value in lines[1:3]]
+                if values == [target, baseline]:
+                    row_sources.append(row)
+                elif all(value is not None for value in values):
+                    row_conflict = True
+            if row_conflict:
+                continue
+            support = list(dict.fromkeys(x["evidence_id"] for x in
+                                              [*dated[:1], *segment, *row_sources]))
+            candidates.append((metric, unit, target, baseline, delta, reported, support,
+                               match["target"], match["delta"], match["percentage"]))
+
+    unique = {(metric.casefold(), unit.casefold(), target, baseline, delta, reported):
+              (metric, unit, target, baseline, delta, reported, sources, raw_target, raw_delta, raw_rate)
+              for metric, unit, target, baseline, delta, reported, sources,
+                  raw_target, raw_delta, raw_rate in candidates}
+    if len(unique) != 1:
+        return None, "ambiguous_narrative_growth" if unique else "unverified_narrative_growth"
+
+    metric, unit, target, baseline, delta, reported, sources, raw_target, raw_delta, raw_rate = next(iter(unique.values()))
+    by_id = {item["evidence_id"]: item for item in evidence}
+    refs = [_source(by_id[source_id]) for source_id in sources]
+    first_source = refs[0]
+    facts = [
+        {"fact_id": f"f{ordinal}-1", "metric": metric, "period": target_year,
+         "value": _format_decimal(target), "raw_value": raw_target, "unit": unit,
+         "entity": first_source["document_id"], "source_refs": refs},
+        {"fact_id": f"f{ordinal}-2", "metric": metric, "period": baseline_year,
+         "value": _format_decimal(baseline), "raw_value": None, "unit": unit,
+         "entity": first_source["document_id"], "derived": True,
+         "derived_from_fact_ids": [f"f{ordinal}-1", f"f{ordinal}-3"],
+         "source_refs": refs},
+        {"fact_id": f"f{ordinal}-3", "metric": f"{metric} tăng", "period": target_year,
+         "value": _format_decimal(delta), "raw_value": raw_delta, "unit": unit,
+         "entity": first_source["document_id"], "source_refs": refs},
+        {"fact_id": f"f{ordinal}-4", "metric": f"{metric} tăng (%)", "period": target_year,
+         "value": _format_decimal(reported), "raw_value": raw_rate, "unit": "percent",
+         "entity": first_source["document_id"], "source_refs": refs},
+    ]
+    calculations = [
+        {"calculation_id": f"calc-{2 * ordinal - 1}", "operation": "subtract",
+         "operand_fact_ids": [f"f{ordinal}-1", f"f{ordinal}-2"],
+         "result": _format_decimal(delta), "unit": unit, "validation_status": "valid"},
+        {"calculation_id": f"calc-{2 * ordinal}", "operation": "relative_growth",
+         "operand_fact_ids": [f"f{ordinal}-1", f"f{ordinal}-2"],
+         "result": _format_decimal(reported), "unit": "percent", "validation_status": "valid"},
+    ]
+    text = (f"{metric} năm {target_year}: {_format_vietnamese_report_number(target)} {unit}; "
+            f"năm {baseline_year}: {_format_vietnamese_report_number(baseline)} {unit}; "
+            f"tăng {_format_vietnamese_report_number(delta)} {unit} "
+            f"(tương đương {_format_vietnamese_report_number(reported)}%).")
+    return {
+        "claim": {"claim_id": f"s{ordinal}", "requirement_id": f"r{ordinal}",
+                  "text": text, "status": "supported", "evidence_ids": sources,
+                  "source_refs": refs, "calculation_ids": [c["calculation_id"] for c in calculations]},
+        "facts": facts, "calculations": calculations, "selected_cells": [],
+        "legacy_calculation": None,
+    }, ""
+
+
 def _unit(unit: str) -> str:
     signature = _unit_signature(unit)
     if signature:
@@ -185,6 +349,12 @@ def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, or
     elif is_growth:
         operands, error = _operands(query, evidence, document_id)
         if operands is None:
+            if error == "missing_or_incompatible_operands":
+                recovered, recovery_error = _narrative_growth_claim(query, evidence, document_id, ordinal)
+                if recovered is not None:
+                    return recovered, ""
+                if recovery_error == "ambiguous_narrative_growth":
+                    return None, recovery_error
             return None, error
         operation = "relative_growth"
     else:
@@ -310,8 +480,18 @@ def synthesize(question: str, evidence: list[dict], *, document_id: str | None =
     if not any(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause) or
                "điểm phần trăm" in clause.casefold() for clause in clauses):
         return None
-    if not any(item.get("type") == "table" for item in evidence):
-        return None
+    if evidence and not any(item.get("type") == "table" for item in evidence):
+        # Ordinary prose can state a growth rate directly without exposing
+        # operands. Keep that on the extractive path. Only the report-specific
+        # amount/delta form opts text evidence into strict numeric proof below;
+        # malformed or contradictory instances still fail that proof.
+        passage = " ".join(" ".join(str(item.get("content") or "").split())
+                           for item in evidence)
+        if not re.search(
+            r"đạt\s+[\d.,]+\s+(?:tỷ|triệu|nghìn)\b.*?"
+            r"\btăng\s+[\d.,]+\s+(?:tỷ|triệu|nghìn)\b", passage, re.I,
+        ):
+            return None
     requirements = []
     claims = []
     facts = []

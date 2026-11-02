@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
@@ -94,11 +95,13 @@ class LocalVisionTextEmbedder:
         import torch
 
         model, processor = self._load()
+        model_type = str(getattr(getattr(model, "config", None), "model_type", "")).lower()
+        is_siglip = self.provider == "siglip" or model_type.startswith("siglip")
         options: dict[str, Any] = {
             "text": [text], "return_tensors": "pt",
-            "padding": "max_length" if self.provider == "siglip" else True,
+            "padding": "max_length" if is_siglip else True,
         }
-        if self.provider == "siglip":
+        if is_siglip:
             text_config = getattr(getattr(model, "config", None), "text_config", None)
             limit = getattr(text_config, "max_position_embeddings", None)
             if not isinstance(limit, int) or not 0 < limit < 100_000:
@@ -122,6 +125,32 @@ class LocalVisionTextEmbedder:
         with torch.no_grad():
             vector = model.get_image_features(**inputs)
         return self._normalized(vector)
+
+    def encode_images(self, images: list[bytes]) -> list[list[float]]:
+        """Run a small image batch through one model inference, preserving order."""
+        if not images:
+            return []
+        import torch
+        from PIL import Image
+
+        model, processor = self._load()
+        with ExitStack() as stack:
+            rgb_images = []
+            for image in images:
+                source = stack.enter_context(Image.open(BytesIO(image)))
+                rgb_images.append(stack.enter_context(source.convert('RGB')))
+            inputs = self._move(processor(images=rgb_images, return_tensors='pt'))
+            with torch.no_grad():
+                vectors = model.get_image_features(**inputs)
+        if hasattr(vectors, 'pooler_output'):
+            vectors = vectors.pooler_output
+        if hasattr(vectors, 'detach'):
+            vectors = vectors.detach().cpu().numpy()
+        values = np.asarray(vectors, dtype=float)
+        if values.ndim != 2 or values.shape[0] != len(images) or not np.isfinite(values).all():
+            raise ValueError('Visual model returned an invalid image embedding batch')
+        norms = np.linalg.norm(values, axis=1, keepdims=True)
+        return (values / np.where(norms == 0, 1.0, norms)).tolist()
 
 
 def create_visual_embedder(

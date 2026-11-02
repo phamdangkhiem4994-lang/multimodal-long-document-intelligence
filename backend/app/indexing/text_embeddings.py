@@ -87,6 +87,21 @@ class SentenceTransformerTextEmbedder:
     def encode_document(self, text: str) -> list[float]:
         return self._encode_text(f"{self.document_prefix}{text}")
 
+    def encode_documents(self, texts: list[str]) -> list[list[float]]:
+        """Batch document inference to avoid one model call per PDF block."""
+        if not texts:
+            return []
+        vectors = self._load().encode(
+            [f"{self.document_prefix}{text}" for text in texts],
+            batch_size=16,
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+        )
+        values = np.asarray(vectors, dtype=float)
+        if values.ndim != 2 or values.shape[0] != len(texts):
+            raise ValueError("Text model returned an invalid embedding batch")
+        return values.tolist()
+
     def encode_query(self, text: str) -> list[float]:
         return self._encode_text(f"{self.query_prefix}{text}")
 

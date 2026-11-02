@@ -430,6 +430,7 @@ class LocalMultimodalReasoner:
 
     def generate(self, question: str, evidence: list[dict[str, Any]]) -> dict[str, Any] | None:
         images: list[bytes] = []
+        rendered_items: list[dict[str, Any]] = []
         visual_items = [
             item
             for item in evidence
@@ -440,17 +441,18 @@ class LocalMultimodalReasoner:
             payload = self.image_loader(item)
             if payload:
                 images.append(payload)
+                rendered_items.append(item)
 
         if not images:
             return None
 
         explicit_figure_target = any(
             kind == "figure" for kind, _ in self._requested_visual_refs(question)
-        ) and bool(selected_items) and bool(self._visual_rank(question, selected_items[0])[0])
+        ) and bool(rendered_items) and bool(self._visual_rank(question, rendered_items[0])[0])
         focused_formula_target = (
             self._is_formula_query(question)
-            and bool(selected_items)
-            and "formula_label_anchor" in (selected_items[0].get("provenance") or [])
+            and bool(rendered_items)
+            and "formula_label_anchor" in (rendered_items[0].get("provenance") or [])
         )
         context = "" if explicit_figure_target or focused_formula_target else self._context(evidence)
 
@@ -463,19 +465,26 @@ class LocalMultimodalReasoner:
         if not answer:
             return None
 
-        pages = sorted({item.get("page") for item in evidence if item.get("page") is not None})
+        # For a named figure or anchored formula the model receives only the
+        # focused crop (and no text context), so other retrieved pages cannot
+        # legitimately be cited as supporting the generated answer.
+        cited_evidence = rendered_items if (explicit_figure_target or focused_formula_target) else evidence
+        pages = sorted({item.get("page") for item in cited_evidence if item.get("page") is not None})
         return {
             "answer": answer,
-            "grounding_status": "grounded" if evidence else "unsupported",
+            "grounding_status": "grounded" if cited_evidence else "unsupported",
             "reasoning_type": "multimodal",
             "pages": pages,
-            "evidence": evidence,
+            "evidence": cited_evidence,
             "metadata": {
                 "query": question,
                 "generator": "local-vlm",
                 "vlm_model": self.model_name,
                 "vlm_device": getattr(self.backend, "device", None),
                 "image_count": len(images),
+                "answer_evidence_ids": [
+                    item["evidence_id"] for item in cited_evidence if item.get("evidence_id")
+                ],
             },
         }
 

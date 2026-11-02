@@ -4,12 +4,16 @@ from difflib import SequenceMatcher
 import re
 
 from app.reasoning.answer_selection import (
+    entity_ownership_row_match,
+    entity_percentage_request,
+    select_entity_percentage_cells,
     select_metric_row,
     select_percentage_point_difference,
     select_table_growth,
     select_year_cells,
 )
 from app.reasoning.generator import GroundedAnswerGenerator
+from app.reasoning.document_summary import is_document_summary_query, summarize_document
 from app.reasoning.multimodal_reasoner import (
     DisabledMultimodalReasoner,
     VISUAL_EVIDENCE_TYPES,
@@ -40,11 +44,97 @@ class QueryPipeline:
     _BILLION_VND_QUERY_HINTS = ("tỷ vnđ", "tỷ vnd", "tỷ đồng")
     _FORMULA_QUERY_HINTS = ("công thức", "formula", "phương trình", "equation")
 
+    @classmethod
+    def _native_formula_answer(cls, question: str, evidence: list[dict],
+                               retrieval_metadata: dict, claims: list[dict] | None):
+        """Answer a specifically named formula from decoded original PDF glyphs.
+
+        Native glyph decoding is separate from VLM generation, so it can
+        ground exact math without certifying an unverified VLM guess.
+        Ambiguous formula requests still use the normal reasoning pipeline.
+        """
+        if claims or not any(hint in question.casefold() for hint in cls._FORMULA_QUERY_HINTS):
+            return None
+        named = re.search(
+            r"(?:công\s+thức|formula|phương\s+trình|equation)"
+            r"(?:\s+(?:tính|của|cho|for|of|the))?\s+([\w-]+)",
+            question.casefold(), flags=re.UNICODE,
+        )
+        if not named:
+            return None
+        wanted = named.group(1)
+        # A single-formula shortcut must not answer only the first part of
+        # requests like "Công thức Precision và Recall ...".
+        if re.match(r"\s*(?:và|and|&|,)\s+[\w-]+", question.casefold()[named.end():]):
+            return None
+        requested_pages = HybridRetrievalService.requested_pages(question)
+        matches = []
+        for item in evidence:
+            if requested_pages and int(item.get("page") or 0) not in requested_pages:
+                continue
+            if item.get("type") != "formula":
+                continue
+            metadata = item.get("metadata") or {}
+            # Retrieval fusion reserves ``provenance`` for search channels
+            # and keeps the original PDF extraction chain separately.
+            source_provenance = (item["source_provenance"]
+                                 if "source_provenance" in item
+                                 else item.get("provenance")) or []
+            if (metadata.get("transcription_status") != "native_math_glyphs"
+                    or "pdf_native:embedded_math_glyphs" not in source_provenance):
+                continue
+            label = str(item.get("content") or "").split(":", 1)[0]
+            canonical_label = re.split(r"[\s-]", label.casefold(), maxsplit=1)[0]
+            if wanted == canonical_label and metadata.get("transcription"):
+                matches.append(item)
+        if len(matches) != 1:
+            return None
+        source = matches[0]
+        expression = source["metadata"]["transcription"]
+        page = int(source.get("page") or 0)
+        return {
+            "answer": expression,
+            "grounding_status": "grounded",
+            "pages": [page] if page > 0 else [],
+            "evidence": [source],
+            "metadata": {
+                "query": question,
+                "generator": "native-math-glyphs",
+                "answer_evidence_ids": [source["evidence_id"]],
+                "formula_proof": {
+                    "status": "verified_pdf_glyph_mapping",
+                    "equation_number": source["metadata"].get("equation_number"),
+                    "transcription": expression,
+                },
+                "retrieval": retrieval_metadata,
+            },
+            "claims": [],
+        }
+
     def __init__(self, retriever: HybridRetrievalService, *, multimodal_reasoner=None) -> None:
         self.retriever = retriever
         self.reasoning = ReasoningPipeline()
         self.generator = GroundedAnswerGenerator()
         self.multimodal_reasoner = multimodal_reasoner or DisabledMultimodalReasoner()
+
+    def _enrich_ownership_evidence(self, question: str, evidence: list[dict]) -> list[dict]:
+        """Restore legacy external headers before ownership sufficiency checks.
+
+        Only open PDF pages containing an exact legal-name row. This avoids
+        rescanning unrelated tables in every retrieval/expansion result.
+        """
+        if not entity_percentage_request(question):
+            return evidence
+        complete_headers = getattr(self.retriever, "complete_table_column_headers", None)
+        if not callable(complete_headers):
+            return evidence
+        matches = [item for item in evidence if entity_ownership_row_match(question, item)]
+        if not matches:
+            return evidence
+        hydrated = {
+            item["evidence_id"]: item for item in complete_headers(matches)
+        }
+        return [hydrated.get(item.get("evidence_id"), item) for item in evidence]
 
     @classmethod
     def _text_support_coverage(cls, question: str, evidence: list[dict]) -> float:
@@ -210,6 +300,15 @@ class QueryPipeline:
             asks_formula = any(
                 hint in normalized_question for hint in cls._FORMULA_QUERY_HINTS
             )
+            if asks_formula and any(
+                item.get("type") == "formula"
+                and (item.get("metadata") or {}).get("transcription_status") == "visual_only"
+                for item in evidence
+            ):
+                # A vector equation label (e.g. "F1-score: (4)") proves only
+                # where the formula is drawn. The VLM's own guess is not an
+                # independent transcription, so do not certify it as grounded.
+                return "unverified_formula"
             if asks_formula and not (
                 re.search(r"[=≈≃]", answer)
                 and re.search(r"[+\-*/×÷]", answer)
@@ -278,7 +377,14 @@ class QueryPipeline:
         top_k: int = 5,
         claims: list[dict] | None = None,
     ) -> dict:
+        if is_document_summary_query(question) and not claims:
+            return summarize_document(question, self.retriever, document_id)
         retrieval = self.retriever.search(question, top_k=top_k, document_id=document_id)
+        formula_answer = self._native_formula_answer(
+            question, retrieval.evidence, retrieval.metadata, claims,
+        )
+        if formula_answer is not None:
+            return formula_answer
         # Explicit conjunctions separate independently answerable clauses.
         # Retain the original seeds (including selected tables) and add a bounded
         # number of clause hits before evidence-graph expansion.
@@ -320,6 +426,7 @@ class QueryPipeline:
                 page_ids = {item["evidence_id"] for item in page_evidence}
                 seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
         context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
+        context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
         sufficiency = assess_evidence_sufficiency(question, context["evidence"])
         sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
         supplemental_retrieval = False
@@ -361,6 +468,7 @@ class QueryPipeline:
                     page_ids = {item["evidence_id"] for item in page_evidence}
                     seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
+            context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
             sufficiency = assess_evidence_sufficiency(question, context["evidence"])
             sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
             supplemental_retrieval = True
@@ -412,6 +520,14 @@ class QueryPipeline:
             and structured_synthesis["status"] == "supported"
             and caller_claims_supported
         ):
+            # The conservative lexical assessor may miss operands distributed
+            # across a financial table and adjacent narrative blocks. A fully
+            # verified structured proof resolves those missing requirements.
+            # Caller-supplied unsupported claims and incomplete proofs never
+            # reach this branch, so they keep their refusal metadata.
+            sufficiency["sufficient"] = True
+            sufficiency["missing"] = []
+            sufficiency["verified_by"] = "structured_synthesis"
             answer_ids = structured_synthesis["answer_evidence_ids"]
             evidence_by_id = {
                 item["evidence_id"]: item
@@ -545,9 +661,14 @@ class QueryPipeline:
             context["evidence"],
             context["claims"],
         )
+        if entity_percentage_request(question):
+            complete_headers = getattr(self.retriever, "complete_table_column_headers", None)
+            if callable(complete_headers):
+                answer_evidence = complete_headers(answer_evidence)
         text_support = self._text_support_coverage(question, answer_evidence)
         structured_table_answer = (
-            select_percentage_point_difference(question, answer_evidence)
+            select_entity_percentage_cells(question, answer_evidence)
+            or select_percentage_point_difference(question, answer_evidence)
             or select_table_growth(question, answer_evidence)
             or select_year_cells(question, answer_evidence)
             or select_metric_row(question, answer_evidence)
@@ -555,7 +676,8 @@ class QueryPipeline:
         if structured_table_answer is None:
             for subquery in subqueries:
                 structured_table_answer = (
-                    select_percentage_point_difference(subquery, answer_evidence)
+                    select_entity_percentage_cells(subquery, answer_evidence)
+                    or select_percentage_point_difference(subquery, answer_evidence)
                     or select_table_growth(subquery, answer_evidence)
                     or select_year_cells(subquery, answer_evidence)
                     or select_metric_row(subquery, answer_evidence)
@@ -613,7 +735,9 @@ class QueryPipeline:
                     )
                     if multimodal_validation_rejection is None:
                         answer = candidate
-                    elif multimodal_validation_rejection == "insufficient_evidence":
+                    elif multimodal_validation_rejection in {
+                        "insufficient_evidence", "unverified_formula",
+                    }:
                         # Textual sufficiency can be optimistic for an image:
                         # never replace a VLM refusal with an uncited guess.
                         sufficiency["sufficient"] = False

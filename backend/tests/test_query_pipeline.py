@@ -4,6 +4,7 @@ from app.api.main import app, reset_index
 from app.api import main as api_main
 from app.indexing.indexer import HierarchicalIndexer
 from app.query.pipeline import QueryPipeline
+from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.sufficiency import assess_evidence_sufficiency
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import CandidateReranker
@@ -69,6 +70,33 @@ def test_hybrid_retrieval_fuses_sources_and_preserves_provenance():
     assert first["page"] == 11
     assert first["bbox"]["x0"] == 10
     assert first["component_scores"]["fusion"] > 0
+
+
+def test_hybrid_retrieval_recovers_long_evidence_excluded_by_bm25_top_40():
+    """Term coverage must contribute candidates before reranking long evidence."""
+    elements = []
+    for n in range(45):
+        elements.extend([
+            {"element_id": f"short-{n}", "type": "text", "content": "revenue 2024 profit", "page": 1},
+            {"element_id": f"margin-{n}", "type": "text", "content": "margin", "page": 1},
+        ])
+    target_bbox = {"x0": 20, "y0": 40, "x1": 400, "y1": 600}
+    elements.append({
+        "element_id": "long-complete", "type": "text", "page": 7,
+        "bbox": target_bbox,
+        "content": "revenue 2024 profit margin " + "filler " * 200,
+    })
+    indexer = HierarchicalIndexer()
+    indexer.index({"document_id": "coverage-report", "pages": [], "elements": elements})
+    query = "revenue 2024 profit margin"
+    assert all(hit["evidence_id"] != "long-complete"
+               for hit in indexer.search_text(query, 40, "coverage-report"))
+
+    result = HybridRetrievalService(indexer).search(query, document_id="coverage-report")
+    target = next(item for item in result.evidence if item["evidence_id"] == "long-complete")
+    assert target["bbox"] == target_bbox
+    assert target["document_id"] == "coverage-report"
+    assert "lexical_coverage" in target["provenance"]
 
 
 def test_focused_render_evidence_expands_bbox_clamps_to_page_and_filters_target_pages():
@@ -256,10 +284,12 @@ def test_focused_render_evidence_tightens_formula_crop_around_matching_label():
 
 def test_formula_label_crop_uses_higher_render_scale_than_normal_evidence():
     formula = {"provenance": ["visual:evidence_crop", "formula_label_anchor"]}
+    vector_formula = {"type": "formula", "provenance": ["visual:vector_formula_region"]}
     diagram = {"provenance": ["visual:evidence_crop", "explicit_figure_caption"]}
     normal = {"provenance": ["visual:evidence_crop", "bbox_anchor"]}
 
     assert api_main._evidence_render_scale(formula) == 3.0
+    assert api_main._evidence_render_scale(vector_formula) == 3.0
     assert api_main._evidence_render_scale(diagram) == 1.0
     assert api_main._evidence_render_scale(normal) == 1.5
 
@@ -1959,7 +1989,113 @@ def test_query_pipeline_retries_missing_compound_clause_with_larger_clause_searc
 
     assert result["grounding_status"] == "grounded"
     assert all(value in result["answer"] for value in ("92%", "57%", "97%", "91%", "81%"))
+    assert result["pages"] == [2, 7]
+    assert set(result["metadata"]["answer_evidence_ids"]) == {"comparison", "depth"}
     assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
+
+
+def test_compound_causal_question_cites_method_and_error_instead_of_hop_metrics():
+    question = (
+        "Phương pháp Bi-MM nhận diện thực thể dựa vào gì, và phần thảo luận "
+        "xác định nguyên nhân chính của lỗi nhận diện thực thể như thế nào?"
+    )
+    evidence = [
+        {
+            "evidence_id": "method", "page": 5, "type": "text", "score": 0.6,
+            "content": (
+                "Lưu ý: Bi-MM phụ thuộc vào conceptDictionary; hệ thống sẽ chuyển sang "
+                "chế độ keyword fallback nếu đầu vào chứa từ không có trong từ điển."
+            ),
+        },
+        {
+            "evidence_id": "hop-metrics", "page": 7, "type": "text", "score": 0.8,
+            "content": (
+                "Phân tích theo độ sâu suy luận cho thấy F1 đạt 97% ở 1-hop, "
+                "91% ở 2-hop và 81% ở 3-hop do Bi-MM khó nhận diện đủ thực thể."
+            ),
+        },
+        {
+            "evidence_id": "error", "page": 8, "type": "text", "score": 0.7,
+            "content": (
+                "Lỗi nhận diện thực thể (~50% lỗi): Do thuật toán Bi-MM phụ thuộc "
+                "vào từ điển, các câu hỏi có biểu đạt tự nhiên phức tạp khiến "
+                "hệ thống không nhận diện đủ thực thể và phải chuyển sang "
+                "chế độ keyword fallback."
+            ),
+        },
+    ]
+    result = GroundedAnswerGenerator().generate(question, evidence)
+    assert result["grounding_status"] == "grounded"
+    assert "conceptDictionary" in result["answer"]
+    assert "biểu đạt tự nhiên phức tạp" in result["answer"]
+    assert "97%" not in result["answer"]
+    assert result["pages"] == [5, 8]
+    assert set(result["metadata"]["answer_evidence_ids"]) == {"method", "error"}
+
+
+def test_compound_causal_question_prefers_native_method_note_over_abstract_metrics():
+    """A native PDF splits the method heading and dictionary note into blocks."""
+    question = (
+        "Phương pháp Bi-MM nhận diện thực thể dựa vào gì, và phần thảo luận "
+        "xác định nguyên nhân chính của lỗi nhận diện thực thể như thế nào?"
+    )
+    evidence = [
+        {
+            "evidence_id": "abstract", "page": 1, "type": "text", "score": 0.9,
+            "content": (
+                "Đánh giá thực nghiệm trên một tập hợp 50 câu hỏi chuẩn cho thấy "
+                "hệ thống đạt điểm F1-score là 92% (tăng 35% so với các phương "
+                "pháp tra cứu dựa trên từ khóa), thời gian phản hồi trung bình 150 ms."
+            ),
+        },
+        {
+            "evidence_id": "method-heading", "page": 5, "type": "text", "score": 0.35,
+            "content": (
+                "Giai đoạn 2: Tách thực thể bằng thuật toán so khớp tối đa hai chiều "
+                "(Bi-MM). Để nhận diện chính xác các khái niệm trong câu hỏi tiếng Việt, "
+                "hệ thống thực hiện so khớp xuôi và so khớp ngược."
+            ),
+        },
+        {
+            "evidence_id": "method-note", "page": 5, "type": "text", "score": 0.35,
+            "content": (
+                "Lưu ý: Bi-MM phụ thuộc vào conceptDictionary; hệ thống sẽ chuyển sang "
+                "chế độ keyword fallback nếu đầu vào chứa từ không có trong từ điển."
+            ),
+        },
+        {
+            "evidence_id": "discussion", "page": 8, "type": "text", "score": 0.8,
+            "content": (
+                "Lỗi nhận diện thực thể (~50% lỗi): Do thuật toán Bi-MM phụ thuộc "
+                "vào từ điển, các câu hỏi có biểu đạt tự nhiên phức tạp khiến "
+                "hệ thống không nhận diện đủ thực thể và phải chuyển sang "
+                "chế độ keyword fallback."
+            ),
+        },
+    ]
+    result = GroundedAnswerGenerator().generate(question, evidence)
+    assert "conceptDictionary" in result["answer"]
+    assert "biểu đạt tự nhiên phức tạp" in result["answer"]
+    assert "92%" not in result["answer"]
+    assert result["pages"] == [5, 8]
+    assert set(result["metadata"]["answer_evidence_ids"]) == {"method-note", "discussion"}
+
+    # Native extraction combines the method heading and the next explanatory
+    # line into one block without a sentence boundary after the method name.
+    # The direct dictionary dependency remains a separate, lower-ranked block.
+    evidence[1]["content"] = (
+        "Giai đoạn 2: Tách thực thể bằng thuật toán so khớp tối đa hai chiều "
+        "(Bi-MM) \nĐể nhận diện chính xác các khái niệm trong câu hỏi tiếng Việt "
+        "(vốn có cấu trúc phức tạp), hệ thống thực hiện:"
+    )
+    evidence[2]["content"] = (
+        "Lưu ý: Bi-MM phụ thuộc vào conceptDictionary; hệ thống sẽ chuyển sang "
+        "chế độ keyword fallback nếu đầu vào chứa từ không có trong từ điển "
+        "(ví dụ: từ lóng hoặc lỗi chính tả ngoài tập đã chuẩn hóa)."
+    )
+    result = GroundedAnswerGenerator().generate(question, evidence)
+    assert "conceptDictionary" in result["answer"]
+    assert set(result["metadata"]["answer_evidence_ids"]) == {"method-note", "discussion"}
 
 
 def test_index_and_query_api_run_end_to_end():
@@ -2761,6 +2897,54 @@ def test_multimodal_validation_accepts_formula_expression_with_requested_variabl
     )
 
     assert reason is None
+
+
+def test_visual_only_formula_cannot_verify_plausible_vlm_math():
+    """A VLM expression is not independent proof of an image-only equation."""
+    question = "Công thức F1 theo Precision P và Recall R được viết thế nào?"
+    evidence = [{
+        **_visual_evidence(),
+        "evidence_id": "formula-4",
+        "type": "formula",
+        "content": "F1-score: (4)",
+        "metadata": {"transcription_status": "visual_only", "equation_number": "4"},
+    }]
+    for answer in (
+        "P.R + P.R + P.R = 2.5",
+        "F1 = 2 * P * R / (P + R)",
+    ):
+        assert QueryPipeline._multimodal_rejection_reason(
+            question, {"answer": answer}, evidence,
+        ) == "unverified_formula"
+
+
+def test_unverified_visual_formula_has_no_grounded_answer_or_citations():
+    class GuessingVLM:
+        enabled = True
+
+        def generate(self, question, evidence):
+            return {
+                "answer": "P.R + P.R + P.R = 2.5",
+                "grounding_status": "grounded",
+                "evidence": evidence,
+                "pages": [7],
+                "metadata": {"generator": "fake-vlm"},
+            }
+
+    formula = {
+        **_visual_evidence(),
+        "page": 7,
+        "type": "formula",
+        "content": "F1-score: (4)",
+        "metadata": {"transcription_status": "visual_only"},
+    }
+    result = QueryPipeline(
+        StaticRetriever([formula]), multimodal_reasoner=GuessingVLM(),
+    ).run("Công thức F1 theo Precision P và Recall R được viết thế nào?")
+    assert result["grounding_status"] == "unsupported"
+    assert result["pages"] == []
+    assert result["evidence"] == []
+    assert result["metadata"]["multimodal_validation_rejection"] == "unverified_formula"
 
 
 def test_multimodal_validation_rejects_pathological_long_digit_spam():

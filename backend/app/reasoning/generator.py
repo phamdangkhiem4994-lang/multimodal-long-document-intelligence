@@ -3,8 +3,10 @@ from __future__ import annotations
 import re
 from typing import Any
 from .answer_selection import (
+    entity_percentage_request,
     focus_tokens,
     selection_bonus,
+    select_entity_percentage_cells,
     select_metric_row,
     select_percentage_point_difference,
     select_table_growth,
@@ -18,6 +20,199 @@ class GroundedAnswerGenerator:
         r"^\s*([A-ZĐÀ-Ỹ][A-ZĐÀ-Ỹ0-9_-]{1,20})\s+(.+?)\s*$",
         flags=re.UNICODE,
     )
+
+    @staticmethod
+    def _enumerated_components(query: str, evidence: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """Prefer explicit component inventories over a lexical overview.
+
+        A PDF parser can split one numbered list between neighboring blocks.
+        Only join blocks on the same document/page with sequential block IDs.
+        """
+        lowered = query.casefold()
+        if not (re.search(r'\b(?:modules?|components?|mô[- ]đun)\b', lowered)
+                and any(word in lowered for word in ('nào', 'gồm', 'những', 'which', 'what', 'include'))):
+            return None
+
+        by_location: dict[tuple[Any, Any, int], dict[str, Any]] = {}
+        def block_number(item: dict) -> int | None:
+            match = re.search(r':block:(\d+)$', str(item.get('evidence_id', '')))
+            return int(match[1]) if match else None
+
+        for item in evidence:
+            number = block_number(item)
+            if number is not None:
+                by_location[item.get('document_id'), item.get('page'), number] = item
+
+        for item in evidence:
+            content = str(item.get('content') or '')
+            if not re.search(r'\b(?:modules?|components?|mô[- ]đun)\s+(?:\w+\s*){0,2}:', content, re.I):
+                continue
+            members = [item]
+            text = re.sub(r'\s+', ' ', content).strip()
+            current = block_number(item)
+            expected_match = re.search(
+                r'\b(two|three|four|five|six|hai|ba|bốn|bon|năm|nam|sáu|sau|[2-6])\s+'
+                r'(?:modules?|components?|mô[- ]đun)\b', text, re.I)
+            counts = {'two': 2, 'hai': 2, 'three': 3, 'ba': 3,
+                      'four': 4, 'bốn': 4, 'bon': 4, 'five': 5,
+                      'năm': 5, 'nam': 5, 'six': 6, 'sáu': 6, 'sau': 6}
+            expected = (counts.get(expected_match[1].casefold(), int(expected_match[1])
+                                   if expected_match[1].isdigit() else None)
+                        if expected_match else None)
+            for _ in range(3):
+                numbers = re.findall(r'\((\d{1,2})\)', text)
+                unfinished = bool(re.search(r'\(\d{1,2}\)\s*$', text))
+                if not unfinished and (expected is None or len(numbers) >= expected):
+                    break
+                if current is None:
+                    break
+                neighbor = by_location.get((item.get('document_id'), item.get('page'), current + 1))
+                if neighbor is None:
+                    break
+                members.append(neighbor)
+                text += ' ' + re.sub(r'\s+', ' ', str(neighbor.get('content') or '')).strip()
+                current += 1
+            matches = list(re.finditer(r'\((\d{1,2})\)\s*(.*?)(?=\s*\(\d{1,2}\)|$)', text))
+            if len(matches) < 2 or (expected and len(matches) != expected):
+                continue
+            if [int(m[1]) for m in matches] != list(range(1, len(matches) + 1)):
+                continue
+            parts = []
+            for match in matches:
+                label = match[2].strip().rstrip(',; .')
+                # Keep list labels, excluding conjunctions and prose that
+                # explains how the complete inventory is organized.
+                label = re.split(
+                    r',\s+(?=(?:tổ chức|triển khai|được|nhằm|theo|để|sử dụng)\b)',
+                    label, maxsplit=1, flags=re.I,
+                )[0].strip()
+                label = re.sub(r'\s+(?:và|and)$', '', label, flags=re.I)
+                if not label or len(label) > 140:
+                    break
+                parts.append(f'({match[1]}) {label}')
+            if len(parts) == len(matches):
+                return 'Các module chính gồm: ' + '; '.join(parts) + '.', [
+                    member['evidence_id'] for member in members]
+        return None
+
+    @staticmethod
+    def _three_tier_response_route(query: str, evidence: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """Describe a response's intermediate layer only when all layers are documented."""
+        lowered = query.casefold()
+        if not (all(term in lowered for term in ('kết quả', 'hiển thị'))
+                and any(term in lowered for term in ('sau khi', 'trước khi', 'before displaying'))):
+            return None
+        for item in evidence:
+            content = str(item.get('content') or '')
+            # PDF line wrapping can split even a single layer name in two.
+            normalized = re.sub(r'\s+', ' ', content).strip()
+            source = normalized.casefold()
+            if not (re.search(r'\b(?:kiến trúc\s+(?:web\s+)?ba\s+lớp|three[- ]tier)\b', source)
+                    and 'lớp dịch vụ ứng dụng' in source
+                    and 'lớp giao diện người dùng' in source
+                    and 'lớp dữ liệu' in source
+                    and 'api' in source):
+                continue
+            database = next((db for db in ('Neo4j', 'PostgreSQL', 'MySQL', 'MongoDB')
+                             if db.casefold() in lowered and db.casefold() in source), None)
+            if database is None:
+                continue
+            endpoint = re.search(r'(?<!\w)/api/[\w/-]+', normalized, re.I)
+            api_name = 'API ' + endpoint[0] if endpoint else 'API'
+            return (f'Sau khi {database} xử lý truy vấn, kết quả đi qua lớp dịch vụ ứng dụng '
+                    f'({api_name}), rồi trở về lớp giao diện người dùng (UI) để hiển thị.',
+                    [item['evidence_id']])
+        return None
+
+    @staticmethod
+    def _enumerated_pillars(query: str, evidence: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """Join contiguous PDF text blocks when an explicit three-part list spans lines."""
+        lowered = query.casefold()
+        if not (re.search(r"\b(?:ba|3)\s+(?:lĩnh vực|trụ cột)\b", lowered)
+                and any(term in lowered for term in ("trọng tâm", "chính", "trụ cột"))):
+            return None
+        for item in evidence:
+            source = str(item.get("content") or "")
+            if not re.search(r"\bba\s+trụ\s+cột\s+chính\s*:", source, re.I):
+                continue
+            members = [item]
+            match = re.search(r"\bba\s+trụ\s+cột\s+chính\s*:\s*(.+)", source, re.I | re.S)
+            tail = match.group(1).strip() if match else ""
+            # PDF line boxes are distinct evidence records; only adjacent blocks
+            # on the same document/page may complete the source sentence.
+            def block_number(candidate: dict) -> int | None:
+                found = re.search(r":block:(\d+)$", str(candidate.get("evidence_id") or ""))
+                return int(found[1]) if found else None
+            current = block_number(item)
+            for _ in range(3):
+                if "." in tail or ("," in tail and " và " in tail.casefold()):
+                    break
+                if current is None:
+                    break
+                nxt = next((other for other in evidence
+                            if other.get("document_id") == item.get("document_id")
+                            and other.get("page") == item.get("page")
+                            and block_number(other) == current + 1), None)
+                if nxt is None:
+                    break
+                members.append(nxt)
+                current += 1
+                tail += " " + str(nxt.get("content") or "").strip()
+            tail = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", tail), maxsplit=1)[0]
+            tail = re.split(r"\.\s*", tail, maxsplit=1)[0].strip(" .")
+            if len(tail.split(",", 1)) == 2 and re.search(r"\s+và\s+", tail, re.I):
+                return f"Ba trụ cột chính: {tail}.", [part["evidence_id"] for part in members]
+        return None
+
+    @staticmethod
+    def _financial_narrative_fact(query: str, evidence: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """Read a metric and its value across adjacent PDF line boxes."""
+        requested = next((name for name in ("lợi nhuận sau thuế", "lợi nhuận trước thuế", "doanh thu thuần")
+                          if name in query.casefold()), None)
+        if not requested or any(mark in query.casefold() for mark in ("so sánh", "so với", "chênh lệch", "tăng bao nhiêu")):
+            return None
+        years = re.findall(r"\b(?:19|20)\d{2}\b", query)
+        if len(set(years)) > 1:
+            return None
+        for item in evidence:
+            if item.get("type") not in {"text", "paragraph"}:
+                continue
+            if requested not in str(item.get("content") or "").casefold():
+                continue
+            found = re.search(r":block:(\d+)$", str(item.get("evidence_id") or ""))
+            if not found:
+                continue
+            block = int(found[1])
+            def neighbor(position: int):
+                return next((part for part in evidence if part.get("page") == item.get("page")
+                             and part.get("document_id") == item.get("document_id")
+                             and str(part.get("evidence_id") or "").endswith(f":block:{position}")), None)
+            following = [part for part in (item, neighbor(block + 1), neighbor(block + 2)) if part]
+            source = " ".join(str(part.get("content") or "").strip() for part in following)
+            source = re.sub(r"\s+", " ", source)
+            match = re.search(rf"\b{re.escape(requested)}\s+(?:của\s+[^,.]{{1,70}}?\s+)?đạt\s+([\d.,]+)\s+tỷ\s+đồng\b", source, re.I)
+            if not match:
+                continue
+            if "tập đoàn" in query.casefold() and "tập đoàn" not in match.group(0).casefold():
+                continue
+            preceding = neighbor(block - 1)
+            year_context = " ".join(str(part.get("content") or "") for part in [preceding, *following] if part)
+            if years:
+                # A comparison baseline does not date the reported amount.
+                # Require a single reporting year after removing baseline dates;
+                # ambiguous or undated passages use the regular table/span path.
+                reporting_context = re.sub(
+                    r"(?:so với|compared (?:with|to))\s+(?:năm\s+|year\s+)?(?:19|20)\d{2}\b",
+                    "", year_context, flags=re.I,
+                )
+                reporting_years = set(re.findall(r"\b(?:19|20)\d{2}\b", reporting_context))
+                if reporting_years != set(years):
+                    continue
+            ids = [part["evidence_id"] for part in following]
+            if years and preceding:
+                ids.insert(0, preceding["evidence_id"])
+            return f"{requested.capitalize()}: {match[1]} tỷ đồng.", list(dict.fromkeys(ids))
+        return None
 
     @staticmethod
     def _asks_for_locator(query: str) -> bool:
@@ -383,6 +578,74 @@ class GroundedAnswerGenerator:
         lowered_span = span.casefold()
         bonus = 0.0
 
+        # For compound questions, each clause needs its own *kind* of answer.
+        # Shared terms such as "nhận diện" should not make a numeric result
+        # about hop depth outrank an explicit explanation of an error.
+        asks_for_basis = bool(re.search(
+            r"(?:dựa\s+(?:vào|trên)\s+(?:điều\s+)?gì|"
+            r"based\s+on\s+what|what\s+does\s+.+\s+rely\s+on)",
+            lowered_query,
+        ))
+        if asks_for_basis:
+            # A sentence about a *different* method can share "phương pháp"
+            # and "dựa trên" with the question. Keep named identifiers tied
+            # to their own supporting claim, even when that claim is a short
+            # note in another PDF block rather than the highest-ranked page.
+            identifiers = re.findall(
+                r"(?<!\w)(?:[A-Z]{2,}[A-Z0-9]*|"
+                r"[A-Z][a-z]+[-‐‑–][A-Z][A-Za-z]+)(?!\w)",
+                query,
+            )
+            if identifiers:
+                canonical_span = re.sub(r"[‐‑–]", "-", lowered_span)
+                matching_identifiers = sum(
+                    re.sub(r"[‐‑–]", "-", name.casefold()) in canonical_span
+                    for name in identifiers
+                )
+                bonus += 1.5 if matching_identifiers else -2.0
+            if re.search(
+                r"(?:dựa\s+(?:vào|trên)|phụ\s+thuộc\s+vào|"
+                r"sử\s+dụng|based\s+on|relies?\s+on|uses?)",
+                lowered_span,
+            ):
+                bonus += 1.6
+            if re.search(
+                r"(?:\blỗi\s+(?:nhận\s+diện|nhận\s+dạng|thực\s+thể|"
+                r"trích\s+xuất)|\b(?:errors?|failures?)\b)",
+                lowered_span,
+            ):
+                # Penalize discussion of recognition failures, not incidental
+                # examples such as "lỗi chính tả" in a method dependency note.
+                # The latter directly answers which resource a method relies on.
+                bonus -= 2.5
+
+        asks_for_cause = bool(re.search(
+            r"(?:nguyên\s+nhân|lý\s+do|tại\s+sao|vì\s+sao|"
+            r"why|root\s+cause|reason\s+for|cause\s+of)",
+            lowered_query,
+        ))
+        if asks_for_cause:
+            if re.search(
+                r"(?:\bdo\b|\bvì\b|\bbởi\b|khiến|gây\s+ra|"
+                r"dẫn\s+(?:đến|tới)|because|caused\s+by|due\s+to)",
+                lowered_span,
+            ):
+                bonus += 0.8
+            if any(term in lowered_span for term in ("nguyên nhân", "lỗi", "cause", "error")):
+                bonus += 1.3
+            if not re.search(r"\bhop\b", lowered_query) and re.search(
+                r"\b\d+\s*[-‑–‐]?\s*hop\b", lowered_span
+            ):
+                bonus -= 1.1
+
+        if (
+            ('lĩnh vực' in lowered_query or 'trụ cột' in lowered_query)
+            and ('trọng tâm' in lowered_query or 'định hướng' in lowered_query or 'trụ cột' in lowered_query)
+            and ('trụ cột' in lowered_span or 'lĩnh vực' in lowered_span or 'pillars' in lowered_span)
+            and re.search(r'(?:trụ cột|lĩnh vực|pillars)[^:]{0,45}:\s*[^,;]+[,;][^.;]+(?:và|and)\s+', lowered_span)
+        ):
+            bonus += 3.0
+
         query_words = re.findall(r"\w+", lowered_query, flags=re.UNICODE)
         span_words = re.findall(r"\w+", lowered_span, flags=re.UNICODE)
         interrogatives = {"nào", "gì", "ai", "which", "what", "who", "where", "how"}
@@ -658,7 +921,17 @@ class GroundedAnswerGenerator:
         selected_cells = []
         calculation = None
         compound_answer = None
-        answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
+        enumeration = (self._enumerated_components(query, evidence)
+                       or self._three_tier_response_route(query, evidence)
+                       or self._enumerated_pillars(query, evidence))
+        if enumeration:
+            answer, answer_ids = enumeration
+        else:
+            financial_fact = self._financial_narrative_fact(query, evidence)
+            if financial_fact:
+                answer, answer_ids = financial_fact
+        if not answer:
+            answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
         if not answer:
             answer = self._answer_who_from_dialogue(query, evidence) or ""
 
@@ -691,7 +964,9 @@ class GroundedAnswerGenerator:
                 answer_ids = [evidence_id]
 
         if not answer:
-            table_answer = select_year_cells(query, evidence) or select_metric_row(query, evidence)
+            table_answer = (select_entity_percentage_cells(query, evidence)
+                            or select_year_cells(query, evidence)
+                            or select_metric_row(query, evidence))
             if table_answer:
                 answer, evidence_id, selected_cells = table_answer
                 answer_ids = [evidence_id]
@@ -700,13 +975,13 @@ class GroundedAnswerGenerator:
             if compound_answer:
                 answer, answer_ids, selected_cells, calculation, _ = compound_answer
 
-        if not answer:
+        if not answer and not entity_percentage_request(query):
             answer = self._best_matching_span(query, evidence) or ""
             if answer:
                 answer_ids = [item['evidence_id'] for item in evidence
                               if answer in self._candidate_spans(item.get('content', '') or item.get('caption', ''))][:1]
 
-        if not answer:
+        if not answer and not entity_percentage_request(query):
             snippets = [
                 item.get("content", "") or item.get("caption", "")
                 for item in evidence[:3]
@@ -719,6 +994,17 @@ class GroundedAnswerGenerator:
             answer_ids = []
             selected_cells = []
             calculation = None
+
+        # Cite the pages that support the selected answer. Retrieval often
+        # includes distractor pages for similarly named companies or metrics.
+        if answer_ids:
+            selected_ids = set(answer_ids)
+            answer_pages = sorted({
+                item["page"] for item in evidence
+                if item.get("evidence_id") in selected_ids and item.get("page") is not None
+            })
+            if answer_pages:
+                pages = answer_pages
 
         metadata = {"query": query, "generator": "offline-template",
                     "answer_evidence_ids": answer_ids, "selected_cells": selected_cells}

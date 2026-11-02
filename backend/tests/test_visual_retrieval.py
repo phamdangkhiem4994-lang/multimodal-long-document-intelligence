@@ -77,6 +77,27 @@ def test_indexer_builds_page_and_element_visual_vectors(tmp_path, provider):
     assert text_hit["score"] > 0
 
 
+def test_visual_batch_keeps_candidate_order_and_search_results(tmp_path):
+    class RecordingBatchVisualEmbedder(OrderedVisualEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.batches = []
+
+        def encode_images(self, images):
+            self.batches.append(len(images))
+            return [[0.0, 1.0], [1.0, 0.0]]
+
+    embedder = RecordingBatchVisualEmbedder()
+    indexer = HierarchicalIndexer(visual_embedder=embedder)
+    progress = []
+    result = indexer.index(_visual_document(tmp_path), progress=lambda *args: progress.append(args))
+    assert result['visual_elements'] == 2
+    assert embedder.batches == [2]
+    assert embedder.images == 0
+    assert progress == [('visual', 2, 2)]
+    assert indexer.search_visual('biểu đồ doanh thu', k=2)[0]['evidence_id'] == 'figure-1'
+
+
 @pytest.mark.parametrize("provider", ["numpy", "faiss"])
 def test_visual_vectors_survive_index_round_trip(tmp_path, provider):
     if provider == "faiss":
@@ -110,3 +131,61 @@ def test_hybrid_retrieval_exposes_visual_source_and_keeps_bbox(tmp_path):
     figure = next(item for item in result.evidence if item["evidence_id"] == "figure-1")
     assert figure["bbox"]["x0"] == 60
     assert figure["component_scores"]["visual"] > 0
+
+
+@pytest.mark.parametrize("question", [
+    "Công thức F1 trong phần chỉ số đánh giá được viết thế nào theo Precision P và Recall R?",
+    "What is the formula for F1 using Precision and Recall?",
+])
+def test_named_formula_retrieval_survives_crowded_lexical_results(question):
+    bbox = {"x0": 100, "y0": 200, "x1": 320, "y1": 240}
+    distractors = [
+        {
+            "element_id": f"distractor-{i}",
+            "page": 1,
+            "type": "text",
+            "content": (
+                "Công thức F1 trong phần chỉ số đánh giá được viết thế nào "
+                "theo Precision P và Recall R? Formula for F1 using Precision and Recall. "
+                f"Discussion {i}."
+            ),
+        }
+        for i in range(85)
+    ]
+    formulas = [
+        {
+            "element_id": "f1-evidence",
+            "page": 1,
+            "type": "formula",
+            "content": "F1-score: (4)",
+            "bbox": bbox,
+            "provenance": ["visual:vector_formula_region"],
+        },
+        {
+            "element_id": "f10-evidence",
+            "page": 1,
+            "type": "formula",
+            "content": "F10-score: (5)",
+            "bbox": {"x0": 100, "y0": 260, "x1": 320, "y1": 300},
+        },
+    ]
+    document = {
+        "document_id": "crowded-formulas",
+        "sections": [],
+        "pages": [{"number": 1, "width": 500, "height": 600,
+                   "elements": [*distractors, *formulas]}],
+        "elements": [],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+
+    result = HybridRetrievalService(indexer).search(
+        question, top_k=3, document_id=document["document_id"]
+    )
+
+    assert result.evidence[0]["evidence_id"] == "f1-evidence"
+    assert result.evidence[0]["bbox"] == bbox
+    assert "visual:vector_formula_region" in result.evidence[0]["source_provenance"]
+    assert result.evidence[0]["component_scores"]["formula_anchor"] == 1.0
+    assert "f10-evidence" not in [item["evidence_id"] for item in result.evidence]
+    assert "formula_anchor" in result.metadata["sources"]

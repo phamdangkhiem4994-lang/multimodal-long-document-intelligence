@@ -31,6 +31,11 @@ def selection_bonus(query, item, *, retrieval=False):
     if locator_query(query):
         return 0.0
     kind = item.get('type', '').lower()
+    if retrieval and entity_percentage_request(query) and kind == 'table':
+        # For ownership lookups, a complete legal-name match within a single
+        # numeric row is more discriminating than table-level keyword overlap.
+        # Legacy PDFs may not have column headers until the page is reopened.
+        return 1.0 if entity_ownership_row_match(query, item) else 0.0
     # Captions remain useful retrieval seeds for linked visual evidence.
     if retrieval and kind == 'caption':
         return 0.0
@@ -86,6 +91,114 @@ def _unit_signature(text):
     return scale, currency
 
 
+def _normalized_label(text):
+    """Normalize PDF cell line breaks and Vietnamese accents for exact labels."""
+    decomposed = unicodedata.normalize('NFD', str(text)).casefold().replace('đ', 'd')
+    plain = ''.join(char for char in decomposed if unicodedata.category(char) != 'Mn')
+    plain = re.sub(r'\bcong ty cp\b', 'cong ty co phan', plain)
+    return ' '.join(re.findall(r'\w+', plain))
+
+
+def entity_percentage_request(query):
+    normalized = _normalized_label(query)
+    return (
+        'ty le bieu quyet' in normalized
+        and 'ty le loi ich' in normalized
+        and ('cong ty' in normalized or 'company' in normalized)
+    )
+
+
+def entity_ownership_row_match(query, item):
+    """Find the requested legal entity and two numeric rates in one table row.
+
+    This is a retrieval hint, not proof of which rate belongs to which metric.
+    Sufficiency and answer generation require actual column headers as well.
+    """
+    if (not entity_percentage_request(query) or item.get('type') != 'table'
+            or not _table_matches(query, item)):
+        return False
+    rows = (item.get('metadata') or {}).get('rows') or []
+    query_name = _normalized_label(query)
+    for row in rows:
+        matched_names = [
+            index for index, value in enumerate(row)
+            if len(_normalized_label(value)) >= 18
+            and _normalized_label(value) in query_name
+        ]
+        if not matched_names:
+            continue
+        numeric_columns = [
+            index for index, value in enumerate(row)
+            if index not in matched_names
+            and re.fullmatch(r'\d{1,3}(?:[.,]\d{1,2})?%?', str(value).strip())
+        ]
+        if len(numeric_columns) >= 2:
+            return True
+    return False
+
+
+def select_entity_percentage_cells(query, evidence):
+    """Select two ownership rates only from the same, explicitly named entity row."""
+    if not entity_percentage_request(query):
+        return None
+    normalized_query = _normalized_label(query)
+    options = []
+    for rank, item in enumerate(evidence):
+        if item.get('type') != 'table' or not _table_matches(query, item):
+            continue
+        metadata = item.get('metadata') or {}
+        rows = metadata.get('rows') or []
+        if not rows:
+            continue
+        # PyMuPDF may expose table headers outside the extracted rows. Prefer
+        # the explicit column schema when present; don't assume rows[0] is it.
+        declared = metadata.get('column_headers') or []
+        headers = [_normalized_label(cell) for cell in (declared or rows[0])]
+        if len(headers) != len(rows[0]):
+            continue
+        voting = next((i for i, cell in enumerate(headers) if 'bieu quyet' in cell), None)
+        interest = next((i for i, cell in enumerate(headers) if 'loi ich' in cell), None)
+        if voting is None or interest is None or voting == interest:
+            continue
+        first_row_labels = [_normalized_label(cell) for cell in rows[0]]
+        header_in_rows = (
+            first_row_labels[voting] == headers[voting]
+            and first_row_labels[interest] == headers[interest]
+        )
+        for row_index, row in enumerate(rows[1:] if header_in_rows else rows,
+                                        start=1 if header_in_rows else 0):
+            if len(row) <= max(voting, interest):
+                continue
+            names = [
+                str(cell).strip() for i, cell in enumerate(row)
+                if i not in {voting, interest} and len(_normalized_label(cell)) >= 18
+            ]
+            matches = [name for name in names if _normalized_label(name) in normalized_query]
+            if not matches:
+                continue
+            company_name = max(matches, key=lambda name: len(_normalized_label(name)))
+            values = [str(row[col]).strip() for col in (voting, interest)]
+            if not all(re.fullmatch(r'\d{1,3}(?:[.,]\d{1,2})?%?', value) for value in values):
+                continue
+            options.append((len(_normalized_label(company_name)), -rank, item,
+                            row_index, company_name, (voting, interest), values))
+    if not options:
+        return None
+    _, _, item, row_index, company_name, columns, values = max(options, key=lambda result: result[:2])
+    boxes = (item.get('metadata') or {}).get('cell_bboxes') or []
+    cells = []
+    for col, metric, value in zip(columns, ('Tỷ lệ biểu quyết', 'Tỷ lệ lợi ích'), values):
+        box = boxes[row_index][col] if row_index < len(boxes) and col < len(boxes[row_index]) else None
+        cells.append({
+            'evidence_id': item['evidence_id'], 'page': item.get('page'),
+            'row_index': row_index, 'column_index': col, 'header': metric,
+            'label': company_name, 'value': value, 'unit': '%', 'bbox': box,
+        })
+    answer = (f'{company_name}: tỷ lệ biểu quyết {values[0].rstrip("%")}% '
+              f'và tỷ lệ lợi ích {values[1].rstrip("%")}%.')
+    return answer, item['evidence_id'], cells
+
+
 def _table_matches(query, item):
     if not _scope_matches(query, item):
         return False
@@ -118,6 +231,20 @@ def span_matches_constraints(query, span, item):
     years = set(requested_years(query))
     source_years = set(re.findall(r'\b(?:19|20)\d{2}\b', span))
     if years and source_years and not years & source_years:
+        # "up 156% compared with 2023" is a 2024 result with 2023 as baseline.
+        baselines = set(re.findall(r'(?:so với|compared (?:with|to))\s+(?:năm\s+|year\s+)?((?:19|20)\d{2})\b', span, re.I))
+        if not (source_years <= baselines and all(str(int(year) + 1) in years for year in source_years)):
+            contextual_years = set(re.findall(r'\b(?:19|20)\d{2}\b',
+                ' '.join(str(part) for part in item.get('context_path', []) or [])))
+            if not years & contextual_years:
+                return False
+    normalized_query = _normalized_label(query)
+    normalized_span = _normalized_label(span)
+    if ('loi nhuan sau thue' in normalized_query
+        and 'loi nhuan sau thue chua phan phoi' not in normalized_query
+        and 'loi nhuan sau thue chua phan phoi' in normalized_span):
+        return False
+    if entity_percentage_request(query) and item.get('type') != 'table':
         return False
     requested_unit = _unit_signature(query)
     declared_unit = _unit_signature(span)

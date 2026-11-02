@@ -7,6 +7,8 @@ from typing import Any
 
 import pymupdf
 
+from app.ingestion.layout import table_cell_bboxes, table_rows_match
+from app.reasoning.answer_selection import entity_ownership_row_match, entity_percentage_request
 from .chart_resolver import resolve_percentage_from_legend
 from .reranker import CandidateReranker
 
@@ -22,6 +24,96 @@ class HybridRetrievalService:
     def __init__(self, indexer: Any | None = None, reranker: CandidateReranker | None = None) -> None:
         self.indexer = indexer
         self.reranker = reranker or CandidateReranker()
+
+    @staticmethod
+    def _targeted_text_queries(query: str) -> list[str]:
+        """Recover exact report terminology lost in verbose/paraphrased questions."""
+        lowered = query.casefold()
+        variants = []
+        for phrase in ("lợi nhuận sau thuế", "lợi nhuận trước thuế", "doanh thu thuần"):
+            if phrase in lowered:
+                variants.append(phrase)
+        if (re.search(r"\b(?:ba|3)\s+(?:lĩnh vực|trụ cột)\b", lowered)
+                and any(term in lowered for term in ("trọng tâm", "chính", "kinh doanh", "trụ cột"))):
+            variants.append("ba trụ cột chính")
+        return variants
+
+    def _ownership_row_hits(self, query: str, document_id: str | None) -> list[dict]:
+        """Recall exact legal-entity table rows lost to BM25 length normalization.
+
+        These are candidate hints only: the answer pipeline still checks the
+        real table headers and cell values before grounding a percentage.
+        """
+        if self.indexer is None or not entity_percentage_request(query):
+            return []
+        hits = []
+        for key, item in getattr(self.indexer, "elements", {}).items():
+            if document_id is not None and item.get("document_id") != document_id:
+                continue
+            if not entity_ownership_row_match(query, item):
+                continue
+            hits.append({**item, "id": item["evidence_id"],
+                         "_index_key": key, "score": 1.0})
+        return hits
+
+    def complete_table_column_headers(self, evidence: list[dict]) -> list[dict]:
+        """Resolve legacy table headers and cell rectangles from the original PDF.
+
+        Match by page, bounding box and column count. Cell rectangles require
+        an additional exact row-grid match. All PDF data is copied while open.
+        """
+        if self.indexer is None:
+            return evidence
+        extracted: dict[tuple[str, int], list[tuple[tuple[float, ...], int, list[str], list, list | None]]] = {}
+        result = []
+        for item in evidence:
+            metadata = item.get("metadata") or {}
+            rows = metadata.get("rows") or []
+            bbox = item.get("bbox") or {}
+            if (item.get("type") != "table" or not rows or
+                    (metadata.get("column_headers") and metadata.get("cell_bboxes")) or not bbox):
+                result.append(item)
+                continue
+            document_id = str(item.get("document_id") or "")
+            page = int(item.get("page") or 0)
+            document = getattr(self.indexer, "documents", {}).get(document_id) or {}
+            source = document.get("source_path")
+            if not source or page < 1:
+                result.append(item)
+                continue
+            key = (str(source), page)
+            if key not in extracted:
+                extracted[key] = []
+                try:
+                    with pymupdf.open(source) as pdf:
+                        if page <= len(pdf):
+                            extracted[key] = [
+                                (tuple(table.bbox), table.col_count,
+                                 list(table.header.names), table.extract(),
+                                 table_cell_bboxes(table, table.extract()))
+                                for table in pdf[page - 1].find_tables().tables
+                            ]
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            corners = ("x0", "y0", "x1", "y1")
+            for table_bbox, column_count, headers, pdf_rows, cells in extracted[key]:
+                if (column_count != len(rows[0]) or
+                        any(c not in bbox for c in corners) or
+                        any(abs(float(bbox[c]) - table_bbox[n]) > 2
+                            for n, c in enumerate(corners))):
+                    continue
+                if len(headers) != len(rows[0]):
+                    continue
+                enriched = dict(metadata)
+                if not enriched.get("column_headers"):
+                    enriched["column_headers"] = headers
+                if (not enriched.get("cell_bboxes") and cells is not None
+                        and table_rows_match(pdf_rows, rows)):
+                    enriched["cell_bboxes"] = cells
+                item = {**item, "metadata": enriched}
+                break
+            result.append(item)
+        return result
 
     @staticmethod
     def requested_pages(query: str) -> set[int]:
@@ -65,6 +157,42 @@ class HybridRetrievalService:
             str(query),
             re.IGNORECASE,
         )
+
+    def _named_formula_hits(self, query: str, document_id: str | None) -> list[dict]:
+        """Recall indexed formula regions when a question names a formula.
+
+        The label must match a whole identifier (or its descriptive suffix),
+        so a request for F1 cannot accidentally anchor an F10 equation.
+        """
+        hint = self._formula_query_hint(query)
+        if hint is None or self.indexer is None:
+            return []
+        match = re.match(
+            r"\s*(?:(?:của|for|the|tính|để\s+tính)\s+)?([A-Za-z][A-Za-z0-9_.-]*)",
+            query[hint.end():],
+            re.IGNORECASE,
+        )
+        if match is None:
+            return []
+        target = match.group(1).casefold()
+        hits = []
+        for key, item in getattr(self.indexer, "elements", {}).items():
+            if item.get("type") != "formula":
+                continue
+            if document_id is not None and item.get("document_id") != document_id:
+                continue
+            labels = (item.get("content", ""), item.get("caption", ""))
+            if not any(
+                (label_match := re.match(r"\s*([A-Za-z][A-Za-z0-9_.-]*)", str(label)))
+                and (label_match.group(1).casefold() == target or
+                     any(label_match.group(1).casefold().startswith(target + sep)
+                         for sep in ("-", ".", "_")))
+                for label in labels
+            ):
+                continue
+            hits.append({**item, "id": item["evidence_id"],
+                         "_index_key": key, "score": 1.0})
+        return hits
 
     @classmethod
     def _matching_formula_anchor(cls, page: dict, query: str) -> dict | None:
@@ -205,6 +333,18 @@ class HybridRetrievalService:
         query: str,
         evidence: list[dict],
     ) -> dict | None:
+        explicit_chart = bool(re.search(
+            r"biểu\s*đồ|đồ\s*thị|(?<!\w)(?:chart|graph|plot|pie|donut)(?!\w)",
+            query, re.IGNORECASE,
+        ))
+        table_only = bool(re.search(r"(?<!\w)(?:bảng|table)(?!\w)", query, re.IGNORECASE))
+        if not explicit_chart and (table_only or not any(
+            str(item.get("type", "")).lower() in {"chart", "figure"}
+            for item in evidence
+        )):
+            # Table/formula/general visual questions should not OCR chart
+            # legends across many candidate pages.
+            return None
         if self.indexer is None:
             return None
         document = getattr(self.indexer, "documents", {}).get(document_id)
@@ -235,7 +375,9 @@ class HybridRetrievalService:
             for page in document.get("pages", [])
         }
         with pymupdf.open(source_path) as pdf:
-            for page_number in candidate_pages[:2]:
+            # A chart can rank behind surrounding narrative pages. Keep the
+            # search bounded, but inspect enough ranked candidates to reach it.
+            for page_number in candidate_pages[:8]:
                 if page_number < 1 or page_number > len(pdf):
                     continue
                 stored_page = page_map.get(page_number)
@@ -248,9 +390,6 @@ class HybridRetrievalService:
                     for element in stored_page.get("elements", [])
                     if element.get("bbox") and str(element.get("content", "")).strip()
                 ]
-                if not label_elements:
-                    continue
-
                 region_bboxes: list[dict] = []
                 seen_regions: set[tuple[float, float, float, float]] = set()
 
@@ -305,6 +444,9 @@ class HybridRetrievalService:
                         f"{document_id}:page:{page_number}:native-percent:"
                         f"{value_bbox['x0']:.2f}:{value_bbox['y0']:.2f}"
                     )
+                    source_provenance = list(resolved.get("provenance") or [
+                        "native_pdf_text", "raster_legend_marker", "legend_color_match",
+                    ])
                     return {
                         "answer": resolved["value_text"],
                         "page": page_number,
@@ -317,11 +459,7 @@ class HybridRetrievalService:
                             "caption": resolved["target_text"],
                             "bbox": value_bbox,
                             "level": "element",
-                            "provenance": [
-                                "native_pdf_text",
-                                "raster_legend_marker",
-                                "legend_color_match",
-                            ],
+                            "provenance": source_provenance,
                         },
                         "proof": resolved,
                     }
@@ -492,6 +630,57 @@ class HybridRetrievalService:
 
         return neighbors
 
+    def _metric_narrative_neighbors(self, evidence: list[dict], radius: int = 3) -> list[dict]:
+        """Join table-like metric text to its nearby narrative on the same page.
+
+        Reports often extract a financial table row and its explanatory
+        paragraph into distant block IDs. Require an exact metric label plus
+        an explicit narrative predicate before expanding; never use page IDs.
+        """
+        if self.indexer is None:
+            return []
+        documents = getattr(self.indexer, "documents", {})
+        evidence_fn = getattr(self.indexer, "evidence", None)
+        seen = {(item.get("document_id"), item.get("evidence_id")) for item in evidence}
+        neighbors = []
+        for seed in evidence:
+            if not self._is_contextual_text(seed):
+                continue
+            content = str(seed.get("content") or "")
+            lines = [line.strip() for line in content.splitlines() if line.strip()]
+            if len(lines) < 3 or not re.search(r"\d[\d.,]*", lines[1]):
+                continue
+            label = " ".join(lines[0].split())
+            if not (8 <= len(label) <= 75 and len(label.split()) <= 12):
+                continue
+            document_id = seed.get("document_id")
+            page_number = int(seed.get("page") or 0)
+            document = documents.get(document_id) or {}
+            page = next((p for p in document.get("pages", [])
+                         if int(p.get("number") or 0) == page_number), None)
+            if page is None:
+                continue
+            elements = page.get("elements", [])
+            predicate = re.compile(rf"^{re.escape(label)}\s+(?:đạt|reached|was)\b", re.I)
+            for position, item in enumerate(elements):
+                if not self._is_contextual_text(item) or not predicate.search(
+                        " ".join(str(item.get("content") or "").split())):
+                    continue
+                for sibling in elements[max(0, position - radius):position + radius + 1]:
+                    sibling_id = sibling.get("element_id")
+                    identity = (document_id, sibling_id)
+                    if not sibling_id or identity in seen or not self._is_contextual_text(sibling):
+                        continue
+                    hydrated = evidence_fn(document_id, sibling_id) if callable(evidence_fn) else None
+                    neighbor = dict(hydrated or sibling)
+                    neighbor.setdefault("evidence_id", sibling_id)
+                    neighbor.setdefault("document_id", document_id)
+                    neighbor.setdefault("page", page_number)
+                    neighbor.setdefault("level", "element")
+                    neighbors.append(neighbor)
+                    seen.add(identity)
+        return neighbors
+
     def search(
         self,
         query: str,
@@ -509,6 +698,14 @@ class HybridRetrievalService:
                 for hit in self.indexer.search_text(query, candidate_k, document_id)
                 if float(hit["score"]) > 0
             ],
+            "lexical_coverage": [
+                hit
+                for hit in (
+                    self.indexer.search_text_coverage(query, candidate_k, document_id)
+                    if hasattr(self.indexer, "search_text_coverage") else []
+                )
+                if float(hit["score"]) > 0
+            ],
             "dense": [
                 hit
                 for hit in self.indexer.search_vector(query, candidate_k, document_id)
@@ -524,7 +721,17 @@ class HybridRetrievalService:
                 if float(hit["score"]) > 0
             ],
             "page_anchor": self._page_anchor_hits(requested_pages, document_id),
+            "formula_anchor": self._named_formula_hits(query, document_id),
+            "ownership_row": self._ownership_row_hits(query, document_id),
         }
+        targeted_queries = self._targeted_text_queries(query)
+        if targeted_queries:
+            targeted_hits = {}
+            for targeted_query in targeted_queries:
+                for hit in self.indexer.search_text(targeted_query, candidate_k, document_id):
+                    if float(hit["score"]) > 0:
+                        targeted_hits.setdefault(hit.get("_index_key", hit["id"]), hit)
+            sources["targeted"] = list(targeted_hits.values())
         fused: dict[str, dict[str, Any]] = {}
         for source, hits in sources.items():
             maximum = max((max(float(hit["score"]), 0.0) for hit in hits), default=0.0)
@@ -549,21 +756,26 @@ class HybridRetrievalService:
                 candidate["provenance"].append(source)
 
         weights = (
-            {"dense": 0.30, "lexical": 0.20, "visual": 0.45}
+            {"dense": 0.30, "lexical": 0.08, "visual": 0.45}
             if visual_intent
-            else {"dense": 0.45, "lexical": 0.35, "visual": 0.15}
+            else {"dense": 0.45, "lexical": 0.15, "visual": 0.15}
         )
         for candidate in fused.values():
             components = candidate["component_scores"]
             candidate["component_scores"]["fusion"] = (
                 weights["dense"] * components.get("dense", 0.0)
                 + weights["lexical"] * components.get("lexical", 0.0)
+                + (0.32 if visual_intent else 0.50)
+                * components.get("lexical_coverage", 0.0)
                 + weights["visual"] * components.get("visual", 0.0)
                 + 0.75 * components.get("page_anchor", 0.0)
+                + 2.0 * components.get("formula_anchor", 0.0)
+                + 0.35 * components.get("ownership_row", 0.0)
+                + 0.35 * components.get("targeted", 0.0)
                 + 0.05
                 * sum(
                     components.get(f"{source}_rrf", 0.0)
-                    for source in ("dense", "lexical", "visual", "page_anchor")
+                    for source in ("dense", "lexical", "lexical_coverage", "visual", "page_anchor", "formula_anchor", "ownership_row", "targeted")
                 )
             )
 
@@ -577,6 +789,7 @@ class HybridRetrievalService:
                 "sources": [name for name, hits in sources.items() if hits],
                 "visual_intent": visual_intent,
                 "requested_pages": sorted(requested_pages),
+                "targeted_queries": targeted_queries,
                 "reranker": getattr(self.reranker, "mode", self.reranker.__class__.__name__),
             },
         )
@@ -585,7 +798,10 @@ class HybridRetrievalService:
         if self.indexer is None:
             return evidence
         seeds = [dict(item) for item in evidence]
-        text_neighbors = self._text_neighbors(seeds)
+        text_neighbors = [
+            *self._text_neighbors(seeds),
+            *self._metric_narrative_neighbors(seeds),
+        ]
         neighbors_by_page: dict[tuple[Any, int], list[str]] = {}
         for neighbor in text_neighbors:
             identity = (
