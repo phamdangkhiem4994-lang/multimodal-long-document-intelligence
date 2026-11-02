@@ -66,7 +66,7 @@ class AppState:
             rows = db.execute('SELECT job_id,payload FROM jobs').fetchall()
             for identity, payload in rows:
                 job = json.loads(payload)
-                if job['stage'] in {'queued', 'parsing', 'indexing'}:
+                if job['stage'] in {'queued', 'parsing', 'indexing', 'saving'}:
                     job.update(stage='failed', error='Ứng dụng dừng trước khi xử lý xong; tải lại PDF để thử lại.')
                     db.execute('UPDATE jobs SET payload=? WHERE job_id=?',
                                (json.dumps(job, ensure_ascii=False), identity))

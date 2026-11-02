@@ -54,3 +54,35 @@ def test_interrupted_upload_has_actionable_state_after_restart(tmp_path):
     restored.recover_interrupted_jobs()
     assert restored.job('j1')['stage'] == 'failed'
     assert 'tải lại' in restored.job('j1')['error']
+
+
+def test_upload_job_progress_resets_when_phase_changes(tmp_path, monkeypatch):
+    client = setup_app(tmp_path, monkeypatch)
+    stages = []
+    save_job = main.application_state.save_job
+
+    def record(job):
+        stages.append(dict(job))
+        save_job(job)
+
+    monkeypatch.setattr(main.application_state, 'save_job', record)
+
+    def fake_pipeline(path, stage):
+        stage('parsing')
+        stage('parsing', phase='pages', completed=1, total=2)
+        stage('indexing')
+        stage('indexing', phase='text', completed=16, total=32)
+        stage('indexing', phase='visual', completed=1, total=3)
+        stage('saving')
+        return {'document_id': 'd1', 'page_count': 2, 'status': 'ready'}
+
+    monkeypatch.setattr(main, '_ingest_and_index', fake_pipeline)
+    response = client.post('/document-jobs', files={'file': ('two.pdf', b'%PDF-demo')})
+    assert response.status_code == 202
+    final = client.get('/document-jobs/' + response.json()['job_id']).json()
+    assert final['stage'] == 'ready'
+    assert 'elapsed_seconds' in final
+    assert any(item.get('phase') == 'pages' and item.get('completed') == 1 for item in stages)
+    assert any(item.get('phase') == 'text' and item.get('total') == 32 for item in stages)
+    assert any(item.get('phase') == 'visual' and item.get('total') == 3 for item in stages)
+    assert any(item['stage'] == 'saving' and 'phase' not in item for item in stages)

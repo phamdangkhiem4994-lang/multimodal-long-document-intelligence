@@ -13,7 +13,32 @@ export const api = {
   history: (id: string) => request<HistoryItem[]>(`/documents/${id}/history`),
   archive: (id: string) => request(`/documents/${id}/archive`, {method: 'POST'}),
   restore: (id: string) => request(`/documents/${id}/restore`, {method: 'POST'}),
-  submit: (file: File) => { const form = new FormData(); form.append('file', file); return request<UploadJob>('/document-jobs', {method: 'POST', body: form}); },
+  submit: (file: File, onProgress?: (percent: number) => void): Promise<UploadJob> => new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('file', file);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/document-jobs');
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress?.(Math.min(100, Math.round(event.loaded * 100 / event.total)));
+      }
+    };
+    xhr.onload = () => {
+      let body: unknown;
+      try { body = JSON.parse(xhr.responseText); }
+      catch { reject(new Error('Backend trả về phản hồi không hợp lệ.')); return; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const detail = (body && typeof body === 'object' && 'detail' in body) ? body.detail : null;
+        reject(new Error(typeof detail === 'string' ? detail : `Yêu cầu không hợp lệ (${xhr.status})`));
+        return;
+      }
+      resolve(body as UploadJob);
+    };
+    xhr.onerror = () => reject(new Error('Không kết nối được backend khi tải PDF lên.'));
+    xhr.onabort = () => reject(new Error('Đã hủy tải PDF lên.'));
+    xhr.ontimeout = () => reject(new Error('Tải PDF lên quá thời gian chờ.'));
+    xhr.send(form);
+  }),
   job: (id: string) => request<UploadJob>(`/document-jobs/${id}`),
   page: (id: string, number: number) => request<Page>(`/documents/${id}/pages/${number}`),
   image: (id: string, number: number) => `/api/documents/${id}/pages/${number}/image`,

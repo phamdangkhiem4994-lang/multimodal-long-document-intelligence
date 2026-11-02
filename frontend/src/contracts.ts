@@ -72,7 +72,10 @@ export interface Answer {
 export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
 export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }
-export interface UploadJob { job_id: string; filename: string; stage: string; result?: UploadResult; error?: string }
+export interface UploadJob {
+  job_id: string; filename: string; stage: string; result?: UploadResult; error?: string;
+  phase?: 'pages' | 'text' | 'visual'; completed?: number; total?: number; elapsed_seconds?: number;
+}
 export interface ModelProfile {
   id: string; label: string; description: string; installed: boolean;
   missing_model_ids: string[]; download_size_mb: number;

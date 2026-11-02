@@ -6,7 +6,7 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import './pdf-viewer.css';
 import { api } from './api';
 import type { DocumentSummary, Evidence } from './contracts';
-import { pdfTextMatches } from './pdfSearch';
+import { pdfMatchingSpanIndices, pdfTextMatches } from './pdfSearch';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -87,8 +87,9 @@ export default function PDFViewer({document, pageNumber, highlight, onPage}: Pro
         layer = new TextLayer({textContentSource: await page.getTextContent(), container:nextText, viewport:view});
         await layer.render();
         if(!active) return;
-        if(searchedTerm) for(const span of layer.textDivs) {
-          if(span.textContent && pdfTextMatches(span.textContent, searchedTerm)) span.classList.add('pdf-search-match');
+        if(searchedTerm) {
+          const spanIndices = pdfMatchingSpanIndices(layer.textDivs.map(span => span.textContent || ''), searchedTerm);
+          for(const index of spanIndices) layer.textDivs[index]?.classList.add('pdf-search-match');
         }
         const visibleCanvas = canvas.current;
         const visibleText = textContainer.current;

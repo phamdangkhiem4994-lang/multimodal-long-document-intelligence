@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef } from './contracts';
+import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef, UploadJob } from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
 
 function readingState(id: string): {page?: number; question?: string; queryId?: string} {
@@ -11,6 +11,19 @@ const visualTypes = new Set(['page_image','figure','chart','table','formula']);
 const operationLabels: Record<string,string> = {subtract:'Hiệu',relative_growth:'Tăng trưởng tương đối'};
 const unitLabels: Record<string,string> = {percent:'%',percentage_point:'điểm phần trăm'};
 
+function uploadStageLabel(job: UploadJob): string {
+  const count = typeof job.completed === 'number' && typeof job.total === 'number' && job.total > 0
+    ? ` ${Math.min(job.completed, job.total)}/${job.total}` : '';
+  if (job.stage === 'parsing' && job.phase === 'pages') return `Phân tích trang${count}…`;
+  if (job.stage === 'indexing' && job.phase === 'text') return `Tạo embedding văn bản${count}…`;
+  if (job.stage === 'indexing' && job.phase === 'visual') return `Tạo embedding hình ảnh${count}…`;
+  const labels: Record<string, string> = {
+    queued: 'Đang chờ lượt xử lý…', parsing: 'Đang phân tích tài liệu…',
+    indexing: 'Đang lập chỉ mục…', saving: 'Đang lưu chỉ mục…',
+  };
+  return labels[job.stage] || 'Đang xử lý…';
+}
+
 export default function App() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
@@ -20,11 +33,14 @@ export default function App() {
   const [highlight, setHighlight] = useState<Evidence | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [libraryError, setLibraryError] = useState('');
   const [notice, setNotice] = useState('');
   const [search, setSearch] = useState('');
   const [archivedView, setArchivedView] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [jobProgress, setJobProgress] = useState<UploadJob | null>(null);
   const [warnings, setWarnings] = useState<number[]>([]);
   const [modelRuntime, setModelRuntime] = useState<ModelRuntime | null>(null);
   const [modelJobId, setModelJobId] = useState<string | null>(null);
@@ -33,13 +49,15 @@ export default function App() {
   const [modelError, setModelError] = useState('');
   const [mobilePanel, setMobilePanel] = useState<'library' | 'viewer' | 'conversation'>('library');
   const initialSelection = useRef(false);
+  const queryToken = useRef(0);
 
   function stopTracking() {
-    localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy('');
+    localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy('');
     setNotice('Đã đóng theo dõi. Tác vụ trên backend có thể vẫn đang xử lý.');
   }
 
   function selectDocument(document: DocumentSummary) {
+    queryToken.current++;
     const saved = readingState(document.document_id);
     setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, saved.page || 1))); setAnswer(null); setHighlight(null); setError('');
     setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
@@ -76,13 +94,15 @@ export default function App() {
   useEffect(() => {
     let active = true;
     api.documents(archivedView).then(d => {if(active) {
+      setLibraryError('');
       setDocuments(d);
       if(!initialSelection.current) {
         initialSelection.current = true;
         const last = d.find(doc => doc.document_id === localStorage.getItem('mldi-selected-document'));
         if(last) selectDocument(last);
       }
-    }}).catch(e => setError(e.message));
+    }}).catch(e => {if(active) setLibraryError((e as Error).message);});
+    queryToken.current++;
     setSelected(null); setHistory([]); setAnswer(null); setHighlight(null);
     return () => {active = false;};
   }, [archivedView]);
@@ -101,27 +121,27 @@ export default function App() {
     if(!jobId) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    const labels: Record<string,string> = {queued:'Đang chờ xử lý…', parsing:'Đang phân tích tài liệu…', indexing:'Đang lập chỉ mục…'};
     async function poll() {
       try {
         const job = await api.job(jobId!);
         if(!active) return;
+        setJobProgress(job);
         if(['ready','partial','failed'].includes(job.stage)) {
           if(job.stage === 'failed') {
-            localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy('');
+            localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy('');
             setError(job.error || 'Không xử lý được tài liệu.'); return;
           }
           if(job.result) {
             const docs = await api.documents();
             if(!active) return;
-            localStorage.removeItem('mldi-upload-job'); setJobId(null); setBusy(''); setError('');
+            localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy(''); setError('');
             setArchivedView(false); setDocuments(docs); selectDocument(job.result);
             setWarnings(job.result.warnings.map(w => w.page));
             setNotice(job.stage === 'partial' ? 'Tài liệu xử lý một phần. Kiểm tra các trang bên dưới.' : 'Tài liệu đã sẵn sàng.');
           }
           return;
         }
-        setBusy(labels[job.stage] || 'Đang xử lý…');
+        setBusy(uploadStageLabel(job));
       } catch(e) {if(active) {setBusy(''); setError(`Không đọc được trạng thái: ${(e as Error).message}. Đang thử lại…`);}}
       if(active) timer = setTimeout(poll, 1000);
     }
@@ -138,17 +158,37 @@ export default function App() {
 
   async function upload(file?: File) {
     if (!file) return;
-    setBusy('Đang phân tích và lập chỉ mục…'); setError(''); setNotice('');
+    setBusy('Đang tải PDF lên…'); setUploadProgress(0); setJobProgress(null); setError(''); setNotice('');
     try {
-      const job = await api.submit(file);
+      const job = await api.submit(file, percent => {
+        setUploadProgress(percent);
+        if (percent === 100) setBusy('Đã truyền xong PDF · đang đợi backend xác nhận…');
+      });
+      setUploadProgress(null); setBusy('Đã tải PDF lên · đang chờ xử lý…');
       localStorage.setItem('mldi-upload-job', job.job_id); setJobId(job.job_id);
-    } catch (e) { setError((e as Error).message); setBusy(''); }
+    } catch (e) { setError((e as Error).message); setUploadProgress(null); setBusy(''); }
   }
   async function ask() {
     if (!selected || !question.trim()) return;
-    setBusy('Đang truy xuất bằng chứng…'); setError(''); setHighlight(null);
-    try { setAnswer(await api.query(question, selected.document_id)); setHistory(await api.history(selected.document_id)); }
-    catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+    const token = ++queryToken.current;
+    const documentId = selected.document_id;
+    const prompt = question.trim();
+    setBusy('Đang truy xuất bằng chứng…'); setError(''); setHighlight(null); setAnswer(null);
+    try {
+      const result = await api.query(prompt, documentId);
+      if (queryToken.current !== token) return;
+      setAnswer(result);
+      try {
+        const updatedHistory = await api.history(documentId);
+        if (queryToken.current === token) setHistory(updatedHistory);
+      } catch (e) {
+        if (queryToken.current === token) setError(`Đã trả lời nhưng chưa tải được lịch sử: ${(e as Error).message}`);
+      }
+    } catch (e) {
+      if (queryToken.current === token) setError((e as Error).message);
+    } finally {
+      if (queryToken.current === token) setBusy('');
+    }
   }
   async function downloadProfile(profileId: string) {
     setModelError(''); setModelNotice(''); setModelBusy('Đang chuẩn bị tải model…');
@@ -183,8 +223,30 @@ export default function App() {
     if(!answer) return;
     const evidence = answer.evidence.find(item => item.evidence_id === source.evidence_id && (!source.document_id || item.document_id === source.document_id));
     if(!evidence) return;
-    locate({...evidence, page: source.page ?? evidence.page, bbox: source.bbox ?? null});
+    locate({...evidence, page: source.page ?? evidence.page, bbox: source.bbox ?? evidence.bbox ?? null});
   }
+
+  const activeProgress = uploadProgress !== null ? uploadProgress
+    : jobId && jobProgress && typeof jobProgress.total === 'number' && jobProgress.total > 0
+      && typeof jobProgress.completed === 'number'
+      ? Math.max(0, Math.min(100, Math.round(jobProgress.completed * 100 / jobProgress.total))) : null;
+
+  // The retriever returns extra candidates for reasoning; only the selected
+  // evidence IDs support the displayed answer. Keep the other candidates
+  // available for inspection without presenting them as verified citations.
+  const rawAnswerEvidenceIds: unknown = answer?.metadata?.answer_evidence_ids;
+  const citedIds = new Set<string>(
+    Array.isArray(rawAnswerEvidenceIds)
+      ? rawAnswerEvidenceIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [],
+  );
+  const citedEvidence = answer?.grounding_status === 'grounded'
+    ? answer.evidence.filter(item => citedIds.has(item.evidence_id)) : [];
+  const additionalEvidence = answer?.evidence.filter(item => !citedEvidence.includes(item)) || [];
+  const renderEvidence = (e: Evidence) => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
+    {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
+    <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span>
+  </button>;
 
   return <>
     <header><div><strong>DACN</strong><span>Tài liệu & bằng chứng</span></div><span className="subtle">Không gian làm việc offline</span></header>
@@ -196,11 +258,23 @@ export default function App() {
     <main className={`workspace workspace-panel-${mobilePanel}`}>
       <aside className="library">
         <h2>Tài liệu</h2>
+        {libraryError && <p role="alert" className="error">Không tải được thư viện: {libraryError}</p>}
         <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
           <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy || !!jobId || archivedView}
             onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
         </label>
         <p className="subtle">Báo cáo, paper, luận văn và tài liệu kỹ thuật.</p>
+        {(uploadProgress !== null || jobId) && <div className="upload-progress-panel" aria-label="Tiến độ tài liệu">
+          <strong>{busy || 'Đang kết nối backend…'}</strong>
+          {activeProgress !== null && <>
+            <div className="upload-progress-track" role="progressbar" aria-label={uploadProgress !== null ? 'Tiến độ tải file' : 'Tiến độ bước xử lý'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={activeProgress}>
+              <div className="upload-progress-fill" style={{width: `${activeProgress}%`}} />
+            </div>
+            <small>{activeProgress}% {uploadProgress !== null ? 'đã truyền' : 'của bước hiện tại'}</small>
+          </>}
+          {jobId && jobProgress?.elapsed_seconds !== undefined && <small>Thời gian xử lý: {jobProgress.elapsed_seconds} giây</small>}
+        </div>}
+        {!modelRuntime && modelError && <p role="alert" className="error">Không tải được cấu hình model: {modelError}</p>}
         {modelRuntime && <details className="model-manager">
           <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
           <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
@@ -237,7 +311,7 @@ export default function App() {
         <form onSubmit={e => {e.preventDefault(); void ask();}}><textarea aria-label="Câu hỏi" placeholder="Bạn muốn tìm điều gì trong tài liệu?" value={question} onChange={e => setQuestion(e.target.value)} disabled={!!busy}/>
           <button className="primary" disabled={!selected || !question.trim() || !!busy || !!jobId || archivedView}>Tìm câu trả lời</button></form>
         <div role="status" aria-live="polite">{busy || notice}</div>
-        {jobId && <button disabled={!!busy && !error} onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
+        {jobId && <button onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
         {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null); setMobilePanel('viewer');}}>{n}</button>)}</div>}
         {error && <p role="alert" className="error">{error}</p>}
         {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
@@ -268,9 +342,15 @@ export default function App() {
               </article>;
             })}
           </section>}
-          <h3>Bằng chứng · {answer.evidence.length}</h3>{answer.evidence.map(e => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
-            {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
-            <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span></button>)}</>}
+          {citedEvidence.length > 0 && <section aria-label="Bằng chứng được trích dẫn">
+            <h3>Bằng chứng được dùng · {citedEvidence.length}</h3>
+            {citedEvidence.map(renderEvidence)}
+          </section>}
+          {additionalEvidence.length > 0 && <details className="retrieval-extra">
+            <summary>Ngữ cảnh truy xuất thêm · {additionalEvidence.length}</summary>
+            <p className="subtle">Các đoạn này được tìm thấy khi truy xuất nhưng chưa được xác nhận là nguồn cho câu trả lời.</p>
+            {additionalEvidence.map(renderEvidence)}
+          </details>}</>}
         {highlight && <section className="evidence-detail"><h3>{typeLabels[highlight.type] || highlight.type} · trang {highlight.page}</h3>
           {highlight.caption && <strong>{highlight.caption}</strong>}<p>{highlight.content || 'Bằng chứng hình ảnh: xem vùng được tô trên PDF.'}</p>
           <button onClick={() => setHighlight(null)}>Đóng chi tiết</button></section>}

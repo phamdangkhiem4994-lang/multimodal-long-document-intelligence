@@ -1,0 +1,26 @@
+/* Keep the three desktop panes scrollable within the viewport. */
+@media (min-width: 851px) {
+  main.workspace {
+    height: calc(100vh - 66px);
+    height: calc(100dvh - 66px);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  main.workspace > .library,
+  main.workspace > .conversation {
+    min-width: 0;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  /* Keep PDF controls reachable when the toolbar needs extra lines. */
+  main.workspace > .viewer {
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+}

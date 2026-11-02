@@ -1,6 +1,8 @@
 .worktrees/
 __pycache__/
 .pytest_cache/
+.pytest_tmp/
+PPT/
 .test-tmp-all/
 .playwright-mcp/
 .venv/

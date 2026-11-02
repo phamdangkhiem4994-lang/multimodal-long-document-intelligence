@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from uuid import uuid4
+from time import monotonic
 import pymupdf
 from threading import RLock
 
@@ -92,7 +93,8 @@ indexer = (
 
 def _evidence_render_scale(evidence: dict) -> float:
     provenance = evidence.get('provenance') or []
-    if 'formula_label_anchor' in provenance:
+    if ('formula_label_anchor' in provenance
+            or 'visual:vector_formula_region' in provenance):
         return 3.0
     if 'explicit_figure_caption' in provenance:
         return 1.0
@@ -369,9 +371,9 @@ def _ingestion_pipeline():
     ))
 
 
-def _parse(path):
+def _parse(path, progress=None):
     try:
-        return _ingestion_pipeline().ingest(path)
+        return _ingestion_pipeline().ingest(path, progress=progress)
     except FileNotFoundError:
         raise HTTPException(404, 'Không tìm thấy PDF')
     except (pymupdf.FileDataError, RuntimeError, ValueError) as exc:
@@ -381,11 +383,21 @@ def _parse(path):
 def _ingest_and_index(path: str | Path, stage=None) -> dict:
     if stage:
         stage('parsing')
-    document = _parse(path)
+    document = _parse(
+        path,
+        progress=(lambda done, total: stage('parsing', phase='pages', completed=done, total=total))
+        if stage else None,
+    )
     if stage:
         stage('indexing')
     with processing_lock:
-        indexed = indexer.index(document)
+        indexed = indexer.index(
+            document,
+            progress=(lambda phase, done, total: stage('indexing', phase=phase, completed=done, total=total))
+            if stage else None,
+        )
+        if stage:
+            stage('saving')
         _save_index()
     return {
         "document_id": document["document_id"],
@@ -419,9 +431,20 @@ async def upload_document(file: UploadFile = File(...)) -> dict:
 
 def _process_upload(job_id, target):
     job = application_state.job(job_id)
-    def stage(value):
+    started = monotonic()
+    last_saved = [0.0]
+    def stage(value, **detail):
+        changed = job['stage'] != value or job.get('phase') != detail.get('phase')
         job['stage'] = value
-        application_state.save_job(job)
+        if changed:
+            for field in ('phase', 'completed', 'total'):
+                job.pop(field, None)
+        job.update(detail)
+        now = monotonic()
+        if changed or now - last_saved[0] >= 1.0:
+            job['elapsed_seconds'] = round(now - started)
+            application_state.save_job(job)
+            last_saved[0] = now
     try:
         # Serialize processing to bound RAM usage on the demo laptop.
         with processing_lock:
@@ -429,6 +452,7 @@ def _process_upload(job_id, target):
         job.update(stage=result['status'], result=result)
     except Exception as exc:
         job.update(stage='failed', error=exc.detail if isinstance(exc, HTTPException) else str(exc))
+    job['elapsed_seconds'] = round(monotonic() - started)
     application_state.save_job(job)
 
 
