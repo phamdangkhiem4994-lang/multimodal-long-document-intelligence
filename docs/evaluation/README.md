@@ -108,9 +108,31 @@ là từ chối đúng, lỗi chạy hoặc trả grounded là thất bại. EM/
 Khi chạy tài liệu 213 trang, tầng lexical cũ tính document frequency bằng cách
 tokenize lại toàn bộ corpus bên trong vòng lặp từng ứng viên. Thống kê tần suất và
 độ dài hiện được cập nhật khi thêm/thay đoạn văn; truy vấn chỉ tokenize câu hỏi.
-Công thức điểm và thứ tự xếp hạng được giữ nguyên. Tên lớp `BM25Index` hiện vẫn
-dùng điểm IDF đơn giản, **chưa phải BM25 đầy đủ** có chuẩn hóa độ dài và TF saturation.
-Không ghi baseline này thành BM25 chuẩn trong báo cáo học thuật.
+Từ 15/10/2026, `BM25Index` sử dụng Okapi BM25 với document term frequency,
+TF saturation, IDF và chuẩn hóa độ dài tài liệu. Bộ kiểm thử bao gồm thay thế
+tài liệu, độ dài, lặp từ và corpus rỗng. Các benchmark chạy trước thay đổi này
+sử dụng bộ chấm IDF cũ, vì vậy không nên gộp các kết quả cũ và mới thành một
+phép so sánh không có ghi chú phiên bản. Phiên benchmark nhỏ 16 câu ghi nhận
+giảm page recall sau khi chuyển sang BM25; cần hiệu chỉnh fusion trên tập
+development khác và đánh giá lại bằng tập held-out có nhãn độc lập.
+
+### Kiểm thử hồi quy bằng báo cáo cục bộ
+
+Các bài kiểm tra tổng hợp chạy độc lập với PDF và chỉ mục riêng trên máy.
+Kiểm thử báo cáo thật chỉ chạy khi được bật rõ ràng bằng biến môi trường:
+
+```powershell
+$env:MLDI_RUN_CORPUS_TESTS = '1'
+$env:MLDI_VINGROUP_INDEX_PATH = 'E:\fixtures\vingroup-index.json'
+python -m pytest backend/tests/test_vingroup_index_recall.py -q
+
+$env:FPT_REPORT_PDF = 'E:\fixtures\fpt-2024-vi.pdf'
+python -m pytest backend/tests/test_chart_resolver.py -q -k real_pdf
+```
+
+Các đường dẫn trên là ví dụ; thay bằng fixture tương ứng trên máy. Không đưa
+PDF hoặc chỉ mục vào Git. Không dùng chỉ mục ứng dụng hiện tại để tự kích hoạt
+các kiểm thử báo cáo này.
 
 ### Giới hạn số lần gọi OCR trên trang phức hợp
 

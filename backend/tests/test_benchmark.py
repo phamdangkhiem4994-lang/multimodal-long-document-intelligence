@@ -6,14 +6,110 @@ from app.query.pipeline import QueryPipeline
 from app.retrieval.service import RetrievalResult
 
 
+def test_page_rank_metrics_use_evidence_positions_without_double_counting_pages():
+    import math
+
+    class Retriever:
+        def search(self, question, *, top_k, document_id):
+            return RetrievalResult(evidence=[
+                {'evidence_id': 'irrelevant', 'page': 9},
+                {'evidence_id': 'first-relevant', 'page': 2},
+                {'evidence_id': 'same-page-again', 'page': 2},
+                {'evidence_id': 'second-relevant', 'page': 4},
+            ])
+
+    class Pipeline:
+        retriever = Retriever()
+
+        def run(self, question, **kwargs):
+            return {'answer': 'yes', 'pages': [2], 'evidence': [], 'metadata': {}}
+
+    report = evaluate_cases(Pipeline(), [{
+        'id': 'ranked', 'document_id': 'doc', 'question': 'question',
+        'answers': ['yes'], 'pages': [2, 4], 'category': 'ranked',
+    }], top_k=4, measure_retrieval=True)
+    row = report['rows'][0]
+    assert row['retrieval_ranked_pages'] == [9, 2, 2, 4]
+    assert row['retrieval_page_recall_at_k'] == 1.0
+    assert row['retrieval_page_mrr_at_k'] == 0.5
+    dcg = 1 / math.log2(3) + 1 / math.log2(5)
+    ideal = 1 + 1 / math.log2(3)
+    assert row['retrieval_page_ndcg_at_k'] == pytest.approx(dcg / ideal)
+    assert report['summary']['retrieval_page_recall_at_k'] == 1.0
+
+
+def test_unavailable_retriever_yields_null_rank_metrics_without_changing_answer():
+    class Pipeline:
+        def run(self, question, **kwargs):
+            return {'answer': 'yes', 'pages': [2], 'evidence': [], 'metadata': {}}
+
+    report = evaluate_cases(Pipeline(), [{
+        'id': 'no-retriever', 'document_id': 'doc', 'question': 'q',
+        'answers': ['yes'], 'pages': [2],
+    }], measure_retrieval=True)
+    assert report['rows'][0]['retrieval_page_recall_at_k'] is None
+    assert report['summary']['retrieval_page_mrr_at_k'] is None
+    assert report['summary']['exact_match'] == 1.0
+
+
+def test_retriever_error_is_reported_separately_from_answer_failure():
+    class Retriever:
+        def search(self, question, **kwargs):
+            raise RuntimeError('retrieval offline')
+
+    class Pipeline:
+        retriever = Retriever()
+
+        def run(self, question, **kwargs):
+            return {'answer': 'yes', 'pages': [2], 'evidence': [], 'metadata': {}}
+
+    report = evaluate_cases(Pipeline(), [{
+        'id': 'retrieval-error', 'document_id': 'doc', 'question': 'q',
+        'answers': ['yes'], 'pages': [2],
+    }], measure_retrieval=True)
+    assert report['rows'][0]['retrieval_error'] == 'retrieval offline'
+    assert report['rows'][0]['retrieval_page_recall_at_k'] is None
+    assert report['summary']['exact_match'] == 1.0
+
+
+@pytest.mark.parametrize('invalid', [
+    {'answer': ['yes'], 'pages': [2]},
+    {'answer': 'yes', 'pages': [2.0]},
+    {'answer': 'yes', 'pages': [True]},
+    {'answer': 'yes', 'pages': [-2]},
+])
+def test_malformed_pipeline_values_cannot_score_as_correct(invalid):
+    class Pipeline:
+        def run(self, question, **kwargs):
+            return {**invalid, 'evidence': [], 'metadata': {}}
+
+    report = evaluate_cases(Pipeline(), [{
+        'id': 'case', 'document_id': 'doc', 'question': 'q',
+        'answers': ['yes'], 'pages': [2],
+    }])
+    assert report['summary']['failed_cases'] == 1
+    assert report['summary']['exact_match'] == 0.0
+    assert report['summary']['page_hit_rate'] == 0.0
+    assert report['rows'][0]['error']
+
+
 def test_benchmark_visual_renderer_uses_runtime_scale_for_formula_crops():
     formula = {'provenance': ['visual:evidence_crop', 'formula_label_anchor']}
+    vector_formula = {'type': 'formula', 'provenance': ['visual:vector_formula_region']}
     diagram = {'provenance': ['visual:evidence_crop', 'explicit_figure_caption']}
     normal = {'provenance': ['visual:evidence_crop', 'bbox_anchor']}
 
     assert benchmark_module._evidence_render_scale(formula) == 3.0
+    assert benchmark_module._evidence_render_scale(vector_formula) == 3.0
     assert benchmark_module._evidence_render_scale(diagram) == 1.0
     assert benchmark_module._evidence_render_scale(normal) == 1.5
+
+
+def test_benchmark_uses_local_model_family_for_visual_provider(tmp_path):
+    (tmp_path / 'config.json').write_text('{"model_type":"siglip"}', encoding='utf-8')
+    assert benchmark_module._visual_model_provider(tmp_path) == 'siglip'
+    (tmp_path / 'config.json').write_text('{"model_type":"clip"}', encoding='utf-8')
+    assert benchmark_module._visual_model_provider(tmp_path) == 'clip'
 
 
 def test_benchmark_scores_alternate_answers_and_keeps_failures_in_denominator():
