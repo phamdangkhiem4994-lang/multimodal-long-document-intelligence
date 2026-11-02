@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 import pymupdf
 
 from app.ingestion.preflight import preflight_pdf
-from .layout import extract_native, extract_tables
+from .layout import extract_native, extract_tables, extract_vector_formulas
 from .routing import text_quality
 from .structure import build_structure
 
@@ -16,7 +17,7 @@ class DocumentIngestionPipeline:
     def __init__(self, ocr=None):
         self.ocr = ocr
 
-    def ingest(self, path: str | Path) -> dict:
+    def ingest(self, path: str | Path, progress: Callable[[int, int], None] | None = None) -> dict:
         report = preflight_pdf(path)
         pages: list[dict] = []
         elements: list[dict] = []
@@ -61,11 +62,27 @@ class DocumentIngestionPipeline:
                             tuple(figure["bbox"][k] for k in ("x0", "y0", "x1", "y1"))
                             for figure in figures]
                         page_metadata['ocr_mode'] = 'page' if len(figures) > 8 else 'regions'
-                        for region in ocr_regions:
+                        try:
+                            if self.ocr is None:
+                                raise RuntimeError("OCR provider is not configured")
+                            if len(ocr_regions) > 1 and hasattr(self.ocr, "extract_many"):
+                                region_results = self.ocr.extract_many(page, ocr_regions)
+                                if len(region_results) != len(ocr_regions):
+                                    raise RuntimeError("OCR returned an unexpected number of regions")
+                            else:
+                                region_results = []
+                                for region in ocr_regions:
+                                    try:
+                                        region_results.append(self.ocr.extract(page, clip=region))
+                                    except Exception as exc:
+                                        region_results.append(exc)
+                        except Exception as exc:
+                            region_results = [exc]
+                        for region_result in region_results:
                             try:
-                                if self.ocr is None:
-                                    raise RuntimeError("OCR provider is not configured")
-                                extracted.extend(self.ocr.extract(page, clip=region))
+                                if isinstance(region_result, Exception):
+                                    raise region_result
+                                extracted.extend(region_result)
                                 page_metadata["ocr_applied"] = True
                             except Exception as exc:
                                 page_metadata["ocr_error"] = str(exc)
@@ -73,6 +90,7 @@ class DocumentIngestionPipeline:
                         extracted.extend(extract_tables(page))
                     except Exception as exc:
                         page_metadata["layout_error"] = str(exc)
+                extracted.extend(extract_vector_formulas(page))
                 for block_index, item in enumerate(extracted):
                     element = {**item,
                                "element_id": f"{report.sha256}:page:{page_number}:block:{block_index}",
@@ -89,6 +107,8 @@ class DocumentIngestionPipeline:
                         "elements": page_elements,
                     }
                 )
+                if progress is not None:
+                    progress(page_number, report.page_count)
 
         sections, relations = build_structure(report.sha256, elements, report.page_count)
         return {

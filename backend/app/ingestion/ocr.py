@@ -5,9 +5,16 @@ import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from .layout import box
+
+
+# Bound Tesseract CPU/memory usage across concurrent upload requests as well as
+# within a single page. The backend currently runs in one process.
+_OCR_PROCESS_SLOTS = BoundedSemaphore(2)
 
 
 class TesseractOCR:
@@ -17,26 +24,73 @@ class TesseractOCR:
         self.dpi = dpi
         self.timeout = timeout
         self.tessdata_dir = tessdata_dir
+        self._languages_checked = False
 
     def extract(self, page, clip=None):
+        result = self.extract_many(page, [clip])[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def extract_many(self, page, clips):
+        """Keep at most two rendered crops in flight while OCR runs.
+
+        A failed crop returns an exception in its slot, leaving other crops intact.
+        """
+        if not clips:
+            return []
         command = [str(self.executable or "tesseract")]
         config = ["--tessdata-dir", str(self.tessdata_dir)] if self.tessdata_dir else []
         kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
                   "timeout": self.timeout, "check": True}
-        available = set(subprocess.run(command + config + ["--list-langs"], **kwargs)
-                        .stdout.splitlines()[1:])
-        missing = set(self.language.split("+")) - available
-        if missing:
-            raise RuntimeError("Missing Tesseract languages: " + ", ".join(sorted(missing)))
+        if not self._languages_checked:
+            available = set(subprocess.run(command + config + ["--list-langs"], **kwargs)
+                            .stdout.splitlines()[1:])
+            missing = set(self.language.split("+")) - available
+            if missing:
+                raise RuntimeError("Missing Tesseract languages: " + ", ".join(sorted(missing)))
+            self._languages_checked = True
         import pymupdf
-        region = (pymupdf.Rect(clip) & page.rect) if clip is not None else page.rect
-        pixmap = page.get_pixmap(dpi=self.dpi, alpha=False, clip=region)
+        results = [None] * len(clips)
         with tempfile.TemporaryDirectory(prefix="mldi-ocr-") as temporary:
-            image_path = Path(temporary) / "page.png"
-            pixmap.save(str(image_path))
-            result = subprocess.run(command + [str(image_path), "stdout", "-l", self.language]
-                                    + config + ["-c", "tessedit_create_tsv=1"], **kwargs)
-        rows = list(csv.DictReader(io.StringIO(result.stdout), delimiter="\t", quoting=csv.QUOTE_NONE))
+            pending = {}
+
+            def collect_completed():
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    index, image_path, x, y = pending.pop(future)
+                    try:
+                        results[index] = self._parse_tsv(future.result().stdout, x, y)
+                    except Exception as exc:
+                        results[index] = exc
+                    finally:
+                        image_path.unlink(missing_ok=True)
+
+            def run_ocr(image_path):
+                with _OCR_PROCESS_SLOTS:
+                    return subprocess.run(
+                        command + [str(image_path), "stdout", "-l", self.language]
+                        + config + ["-c", "tessedit_create_tsv=1"], **kwargs,
+                    )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for index, clip in enumerate(clips):
+                    try:
+                        region = (pymupdf.Rect(clip) & page.rect) if clip is not None else page.rect
+                        pixmap = page.get_pixmap(dpi=self.dpi, alpha=False, clip=region)
+                        image_path = Path(temporary) / f"region-{index}.png"
+                        pixmap.save(str(image_path))
+                        pending[pool.submit(run_ocr, image_path)] = (index, image_path, pixmap.x, pixmap.y)
+                        if len(pending) >= 2:
+                            collect_completed()
+                    except Exception as exc:
+                        results[index] = exc
+                while pending:
+                    collect_completed()
+        return results
+
+    def _parse_tsv(self, output, origin_x, origin_y):
+        rows = list(csv.DictReader(io.StringIO(output), delimiter="\t", quoting=csv.QUOTE_NONE))
         fields = ("text", "conf", "block_num", "par_num", "line_num", "left", "top", "width", "height")
         data = {field: [row[field] if field == "text" else float(row[field]) for row in rows]
                 for field in fields}
@@ -57,8 +111,8 @@ class TesseractOCR:
             elements.append({
                 "type": "paragraph",
                 "content": " ".join(data["text"][i] for i in indices),
-                "bbox": box(((left + pixmap.x) * scale_x, (top + pixmap.y) * scale_y,
-                             (right + pixmap.x) * scale_x, (bottom + pixmap.y) * scale_y)),
+                "bbox": box(((left + origin_x) * scale_x, (top + origin_y) * scale_y,
+                             (right + origin_x) * scale_x, (bottom + origin_y) * scale_y)),
                 "provenance": ["ocr:tesseract"],
                 "metadata": {"confidence": sum(float(data["conf"][i]) for i in indices)
                              / len(indices) / 100, "language": self.language},

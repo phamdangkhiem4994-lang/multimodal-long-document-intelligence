@@ -77,6 +77,115 @@ def test_native_headings_captions_and_ruled_table_are_extracted(tmp_path):
     assert any(e["type"] == "caption" for e in ir["elements"])
 
 
+def test_vector_equations_with_numbered_labels_have_visual_formula_evidence(tmp_path):
+    """A drawn equation may be visible even when the PDF text layer omits it."""
+    target = tmp_path / "vector-formulas.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=600)
+        page.insert_text((65, 90), "Evaluation metrics")
+        for y, name, number in ((170, "Precision:", "(2)"), (275, "F1-score:", "(4)")):
+            page.insert_text((70, y), name)
+            page.insert_text((495, y), number)
+            # Draw a fraction where the text layer contains no formula glyphs.
+            page.draw_line((230, y - 5), (400, y - 5), color=(0, 0, 0))
+            page.draw_rect(pymupdf.Rect(270, y - 27, 290, y - 14))
+            page.draw_rect(pymupdf.Rect(270, y + 3, 290, y + 16))
+        doc.save(target)
+
+    ir = DocumentIngestionPipeline().ingest(target)
+    formulas = [item for item in ir["elements"] if item["type"] == "formula"]
+    assert len(formulas) == 2
+    assert {item["content"] for item in formulas} == {"Precision: (2)", "F1-score: (4)"}
+    assert all("visual:vector_formula_region" in item["provenance"] for item in formulas)
+    assert all(item["element_id"] and item["page"] == 1 for item in formulas)
+    assert formulas[0]["bbox"]["x0"] < 230 < formulas[0]["bbox"]["x1"]
+    assert formulas[0]["bbox"]["y0"] < 150 < formulas[0]["bbox"]["y1"]
+    assert formulas[0]["bbox"]["y1"] < formulas[1]["bbox"]["y0"]
+
+    # The evidence must also survive indexing and remain retrievable by name.
+    indexer = HierarchicalIndexer()
+    indexer.index(ir)
+    matches = HybridRetrievalService(indexer).search(
+        "Công thức F1-score được viết thế nào?",
+        top_k=5,
+        document_id=ir["document_id"],
+    ).evidence
+    assert any(item["evidence_id"] == formulas[1]["element_id"]
+               and item["bbox"] == formulas[1]["bbox"] for item in matches)
+
+
+def test_numbered_prose_without_vector_math_is_not_detected_as_formula(tmp_path):
+    target = tmp_path / "prose.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=400)
+        page.insert_text((70, 100), "Note:")
+        page.insert_text((500, 100), "(4)")
+        page.insert_text((70, 150), "Section notes and numbered references")
+        doc.save(target)
+
+    ir = DocumentIngestionPipeline().ingest(target)
+    assert all(element["type"] != "formula" for element in ir["elements"])
+
+
+def test_numbered_formula_with_single_fraction_bar_and_offset_label(tmp_path):
+    """A fraction bar is sometimes the only get_drawings() item in a PDF equation."""
+    target = tmp_path / "native-fraction.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=400)
+        page.insert_text((70, 170), "F1-score:")
+        page.insert_text((495, 189), "(4)")
+        page.draw_line((270, 184), (312, 184))
+        doc.save(target)
+
+    ir = DocumentIngestionPipeline().ingest(target)
+    formulas = [item for item in ir["elements"] if item["type"] == "formula"]
+    assert len(formulas) == 1
+    assert formulas[0]["content"] == "F1-score: (4)"
+    assert formulas[0]["bbox"]["x0"] <= 70
+    assert formulas[0]["bbox"]["x1"] >= 495
+    assert formulas[0]["bbox"]["y1"] >= 189
+
+
+def test_close_numbered_formulas_exclude_previous_fraction_and_following_prose(tmp_path):
+    """A formula crop must isolate neighboring equations in a dense paper."""
+    target = tmp_path / "close-formulas.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=450)
+        for y, label, number in (
+            (206, "Precision:", "(2)"),
+            (244, "Recall:", "(3)"),
+            (282, "F1-score:", "(4)"),
+        ):
+            page.insert_text((106, y), label)
+            page.insert_text((503, y + 19), number)
+            page.draw_line((275, y + 14), (316, y + 14))
+            page.draw_rect(pymupdf.Rect(281, y - 3, 297, y + 7))
+            page.draw_rect(pymupdf.Rect(282, y + 17, 297, y + 22))
+        page.insert_text((99, 318), "Following body text should be excluded.")
+        doc.save(target)
+
+    with pymupdf.open(target) as doc:
+        from app.ingestion.layout import extract_vector_formulas
+
+        items = extract_vector_formulas(doc[0])
+    assert len(items) == 3
+    f1 = next(item for item in items if item["content"] == "F1-score: (4)")
+    assert f1["bbox"]["y0"] > 260  # Prior Recall fraction at y=258.
+    assert f1["bbox"]["y1"] < 306  # Body text starts above y=307.
+
+
+def test_full_width_rule_near_numbered_prose_is_not_fraction(tmp_path):
+    target = tmp_path / "ruled-prose.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=400)
+        page.insert_text((70, 170), "Note:")
+        page.insert_text((495, 189), "(4)")
+        page.draw_line((70, 184), (495, 184))
+        doc.save(target)
+    ir = DocumentIngestionPipeline().ingest(target)
+    assert all(item["type"] != "formula" for item in ir["elements"])
+
+
 def test_chart_caption_promotes_linked_image_region_to_chart(tmp_path):
     with pymupdf.open() as source:
         page = source.new_page(width=220, height=140)
