@@ -9,6 +9,8 @@ from app.ingestion.preflight import preflight_pdf
 from .layout import extract_native, extract_tables, extract_vector_formulas
 from .routing import text_quality
 from .structure import build_structure
+from .scan_layout import analyze_scan_layout
+from .table_reconstruction import reconstruct_ruled_tables
 
 
 class DocumentIngestionPipeline:
@@ -41,7 +43,18 @@ class DocumentIngestionPipeline:
                         ocr_elements = self.ocr.extract(page)
                         if ocr_elements:
                             extracted = [e for e in extracted if e["type"] == "figure"]
-                            extracted.extend(ocr_elements)
+                            scanned = analyze_scan_layout(ocr_elements, page.rect.width)
+                            # Conservative scan-table extraction. Failure is isolated to this
+                            # optional enhancement; text OCR stays available.
+                            try:
+                                tables = reconstruct_ruled_tables(page, self.ocr)
+                                if tables:
+                                    scanned.extend(tables)
+                                    scanned.sort(key=lambda e: (e["bbox"]["y0"], e["bbox"]["x0"]))
+                                    page_metadata["scan_tables"] = len(tables)
+                            except (ImportError, RuntimeError, ValueError) as exc:
+                                page_metadata["table_warning"] = str(exc)
+                            extracted.extend(scanned)
                         page_metadata["ocr_applied"] = bool(ocr_elements)
                         if not ocr_elements:
                             page_metadata["ocr_error"] = "OCR returned no text"

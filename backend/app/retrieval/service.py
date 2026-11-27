@@ -9,6 +9,7 @@ import pymupdf
 
 from app.ingestion.layout import table_cell_bboxes, table_rows_match
 from app.reasoning.answer_selection import entity_ownership_row_match, entity_percentage_request
+from .context_expansion import expand_context
 from .chart_resolver import resolve_percentage_from_legend
 from .reranker import CandidateReranker
 
@@ -793,6 +794,43 @@ class HybridRetrievalService:
                 "reranker": getattr(self.reranker, "mode", self.reranker.__class__.__name__),
             },
         )
+
+    def expand_adjacent(self, evidence: list[dict], seed_ids: list[str]) -> list[dict]:
+        """Add bounded same-page context for an insufficient retrieval result."""
+        lookup = getattr(self.indexer, "evidence", None)
+        if not callable(lookup):
+            return evidence
+        items = {item["evidence_id"]: item for item in evidence}
+        candidates = dict(items)
+        for seed_id in seed_ids:
+            seed = items.get(seed_id)
+            if not seed:
+                continue
+            match = re.fullmatch(r"(.+:page:\d+:block:)(\d+)", seed_id)
+            if not match:
+                continue
+            for block in (int(match[2]) - 1, int(match[2]) + 1):
+                if block < 0:
+                    continue
+                neighbor_id = f"{match[1]}{block}"
+                if neighbor_id not in candidates:
+                    neighbor = lookup(seed.get("document_id"), neighbor_id)
+                    if neighbor and neighbor.get("type") in {"heading", "caption", "text", "paragraph"}:
+                        candidates[neighbor_id] = neighbor
+        result = expand_context(seed_ids, candidates)
+        additions = [item for item in result["context_elements"] if item["evidence_id"] not in items]
+        if not additions:
+            return evidence
+        output = []
+        for item in evidence:
+            if item["evidence_id"] in seed_ids:
+                related = [neighbor["evidence_id"] for neighbor in additions
+                           if neighbor.get("document_id") == item.get("document_id")
+                           and neighbor.get("page") == item.get("page")]
+                item = {**item, "related_evidence_ids": list(dict.fromkeys([
+                    *(item.get("related_evidence_ids") or []), *related]))}
+            output.append(item)
+        return [*output, *additions]
 
     def expand(self, evidence: list[dict]) -> list[dict]:
         if self.indexer is None:

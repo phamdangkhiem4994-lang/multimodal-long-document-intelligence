@@ -378,6 +378,7 @@ class QueryPipeline:
         document_id: str | None = None,
         top_k: int = 5,
         claims: list[dict] | None = None,
+        enable_context_expansion: bool = True,
     ) -> dict:
         if is_document_summary_query(question) and not claims:
             return summarize_document(question, self.retriever, document_id)
@@ -459,6 +460,9 @@ class QueryPipeline:
                     expanded = page_evidence
                     page_ids = {item["evidence_id"] for item in page_evidence}
                     seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
+            expand_adjacent = getattr(self.retriever, "expand_adjacent", None)
+            if enable_context_expansion and callable(expand_adjacent):
+                expanded = expand_adjacent(expanded, seed_ids)
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
             context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
             sufficiency = assess_evidence_sufficiency(question, context["evidence"])

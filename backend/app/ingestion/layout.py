@@ -1,7 +1,10 @@
 """Native PDF layout baseline. Coordinates are PDF points, not image pixels."""
+
 import re
 import statistics
 from .aligned_tables import extract_aligned_tables
+
+import pymupdf
 
 
 def box(rect):
@@ -49,28 +52,60 @@ def table_cell_bboxes(table, rows):
 
 def extract_native(page):
     blocks = page.get_text("dict")["blocks"]
-    sizes = [span["size"] for block in blocks if block["type"] == 0
-             for line in block["lines"] for span in line["spans"]
-             for _ in span["text"]]
+
+    sizes = [
+        span["size"]
+        for block in blocks
+        if block["type"] == 0
+        for line in block["lines"]
+        for span in line["spans"]
+        for _ in span["text"]
+    ]
+
     body_size = statistics.median(sizes) if sizes else 11
     elements = []
+
     for block in blocks:
         if block["type"] == 1:
-            elements.append({"type": "figure", "content": "", "bbox": box(block["bbox"]),
-                             "provenance": ["pdf_native:image_region"]})
+            elements.append({
+                "type": "figure",
+                "content": "",
+                "bbox": box(block["bbox"]),
+                "provenance": ["pdf_native:image_region"],
+            })
             continue
-        text = "\n".join("".join(s["text"] for s in line["spans"])
-                         for line in block["lines"]).strip()
+
+        text = "\n".join(
+            "".join(span["text"] for span in line["spans"])
+            for line in block["lines"]
+        ).strip()
+
         if not text:
             continue
-        maximum = max(s["size"] for line in block["lines"] for s in line["spans"])
+
+        maximum = max(
+            span["size"]
+            for line in block["lines"]
+            for span in line["spans"]
+        )
+
         kind = "text"
         if re.match(r"^(?:table|figure|fig\.|chart|plot|bảng|hình|biểu\s+đồ)\s*\d", text, re.I):
             kind = "caption"
+
         elif maximum >= body_size * 1.3 and len(text) < 200:
             kind = "heading"
-        elements.append({"type": kind, "content": text, "bbox": box(block["bbox"]),
-                         "provenance": ["pdf_native:block", "layout:font_heuristic"]})
+
+        elements.append({
+            "type": kind,
+            "content": text,
+            "bbox": box(block["bbox"]),
+            "provenance": [
+                "pdf_native:block",
+                "layout:font_heuristic",
+            ],
+        })
+
     return elements
 
 
@@ -258,15 +293,90 @@ def declared_table_unit(bbox, lines):
     return next(iter(units)) if len(units) == 1 else ''
 
 
+def normalize_table_rows(rows):
+    """Remove wholly empty columns, preserving gaps in populated columns."""
+    if not rows:
+        return []
+
+    normalized = [
+        [str(cell) if cell is not None else "" for cell in row]
+        for row in rows
+    ]
+
+    column_count = max(len(row) for row in normalized)
+
+    for row in normalized:
+        row.extend([""] * (column_count - len(row)))
+
+    populated_columns = [
+        index
+        for index in range(column_count)
+        if any(row[index].strip() for row in normalized)
+    ]
+
+    if not populated_columns:
+        return normalized
+
+    return [
+        [row[index] for index in populated_columns]
+        for row in normalized
+    ]
+
+
+def _extract_table_rows_by_cell(page, table):
+    """Use detected table geometry but read native text directly in each cell.
+
+    `table.extract()` sometimes breaks words in Vietnamese / English PDFs,
+    even though `page.get_text(..., clip=cell)` reads them correctly.
+    """
+    table_rows = getattr(table, "rows", None)
+    if table_rows is None:
+        # Keep compatibility with table-like objects exposing only extract().
+        return table.extract()
+
+    rows = []
+    for row in table_rows:
+        cells = getattr(row, "cells", None)
+        if cells is None:
+            return table.extract()
+
+        values = []
+        for cell in cells:
+            if cell is None:
+                # Merged/absent cells have no independent text box.
+                values.append("")
+                continue
+            text = page.get_text(
+                "text", clip=pymupdf.Rect(cell), sort=True
+            )
+            values.append(text.strip())
+        rows.append(values)
+
+    return rows
+
+
 def extract_tables(page):
     elements = []
+
     for table in page.find_tables().tables:
-        rows = [[str(cell or "") for cell in row] for row in table.extract()]
+        raw_rows = _extract_table_rows_by_cell(page, table)
+        rows = normalize_table_rows(raw_rows)
+        columns = [i for i in range(max(map(len, raw_rows), default=0))
+                   if any(i < len(row) and str(row[i] or "").strip() for row in raw_rows)]
+        if not columns and rows:
+            columns = list(range(len(rows[0])))
+        headers = list(getattr(getattr(table, "header", None), "names", []) or [])
+        grid = getattr(table, "rows", None)
+        cells = None
+        if grid is not None and len(grid) == len(rows) and all(
+                all(i < len(row.cells) for i in columns) for row in grid):
+            cells = [[box(row.cells[i]) if row.cells[i] is not None else None
+                      for i in columns] for row in grid]
         elements.append({"type": "table", "bbox": box(table.bbox),
                          "content": "\n".join(" | ".join(row) for row in rows),
                          "metadata": {"rows": rows,
-                                      "column_headers": list(table.header.names),
-                                      "cell_bboxes": table_cell_bboxes(table, rows),
+                                      "column_headers": [headers[i] for i in columns] if all(i < len(headers) for i in columns) else [],
+                                      "cell_bboxes": cells,
                                       "unit": _native_table_unit(page, table.bbox),
                                       "format": "row_serialization"},
                          "provenance": ["pdf_native:table"]})
