@@ -8,6 +8,43 @@ from app.retrieval.reranker import CandidateReranker
 from app.reasoning.sufficiency import assess_evidence_sufficiency
 
 
+def test_emissions_quantity_recovers_unit_from_adjacent_line():
+    question = "Năm 2024, tổng lượng khí nhà kính phát thải theo Phạm vi 1 và Phạm vi 2 của Vingroup là bao nhiêu?"
+    evidence = [
+        {"evidence_id": "report:page:100:block:30", "document_id": "report", "page": 100,
+         "type": "text", "content": question.replace("bao nhiêu?", "787.615"),
+         "bbox": {"x0": 168, "y0": 100, "x1": 555, "y1": 112}},
+        {"evidence_id": "report:page:100:block:31", "document_id": "report", "page": 100,
+         "type": "text", "content": "tCO2e, trong đó, phát thải theo Phạm vi 1 chiếm 27,8%.",
+         "bbox": {"x0": 168, "y0": 113, "x1": 555, "y1": 127}},
+        {"evidence_id": "table", "document_id": "report", "page": 99,
+         "type": "table", "content": "Tổng các Phạm vi | 2024", "metadata": {
+             "rows": [["Chỉ tiêu", "2024"], ["Tổng các Phạm vi", "218.876"]]}},
+    ]
+    generator = GroundedAnswerGenerator()
+    answer = generator.generate(question, evidence)
+    assert "787.615 tCO2e" in answer["answer"]
+    assert answer["pages"] == [100]
+    assert answer["metadata"]["answer_evidence_ids"] == [item["evidence_id"] for item in evidence[:2]]
+    assert answer["metadata"]["selected_cells"] == []
+    for paraphrase in (
+        "Tổng phát thải khí nhà kính của Vingroup theo Phạm vi 1 và 2 năm 2024 là bao nhiêu?",
+        "Năm 2024 Vingroup có tổng lượng khí nhà kính phát thải theo Phạm vi 1 và Phạm vi 2 là bao nhiêu?",
+        "Tổng lượng phát thải khí nhà kính theo Phạm vi 2 và Phạm vi 1 của Vingroup năm 2024 đạt bao nhiêu tCO2e?",
+    ):
+        result = generator.generate(paraphrase, evidence)
+        assert "787.615 tCO2e" in result["answer"]
+        assert result["pages"] == [100]
+    for different in (question.replace("2024", "2023"), question.replace("Vingroup", "VinFast"),
+                      question.replace(" và Phạm vi 2", ""), question.replace("bao nhiêu?", "bao nhiêu kgCO2e?"),
+                      question.replace("bao nhiêu?", "bao nhiêu so với 2023?")):
+        assert generator._split_emissions_fact(different, evidence) is None
+    for invalid in ({"page": 101}, {"document_id": "other"},
+                    {"bbox": {"x0": 168, "y0": 300, "x1": 555, "y1": 312}},
+                    {"content": "tCO2e/tỷ đồng"}):
+        assert generator._split_emissions_fact(question, [evidence[0], {**evidence[1], **invalid}]) is None
+
+
 def test_financial_shortcut_does_not_bind_value_to_comparison_baseline():
     evidence = [
         {**_text("annual:page:7:block:1", 7, "Kết quả kinh doanh năm 2024"), "document_id": "annual"},

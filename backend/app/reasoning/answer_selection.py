@@ -305,6 +305,68 @@ def select_year_cells(query, evidence):
     return answer, item['evidence_id'], cells
 
 
+def select_year_row(query, evidence):
+    """Look up a single metric when years are the table's row labels."""
+    years = requested_years(query)
+    if len(years) != 1 or locator_query(query):
+        return None
+    year = years[0]
+    normalized = _normalized_label(query)
+    # Only simple lookups qualify; comparisons and scoped metrics need other selectors.
+    subject = re.sub(r'\b(?:what|is|the|in|for|of|how|much|was|nam|la|bao|nhieu|year|cho|biet)\b', ' ', normalized)
+    subject = ' '.join(word for word in subject.split() if word != year)
+    aliases = {'revenue': 'doanh thu', 'doanh thu': 'doanh thu'}
+    target = aliases.get(subject, subject)
+    if not target:
+        return None
+    matches = []
+    for item in evidence:
+        if item.get('type') != 'table' or not _table_matches(query, item):
+            continue
+        metadata = item.get('metadata') or {}
+        rows = metadata.get('rows') or []
+        if len(rows) < 2:
+            continue
+        headers = [_normalized_label(cell) for cell in rows[0]]
+        year_columns = [i for i, header in enumerate(headers) if header in {'year', 'nam'}]
+        metric_columns = [i for i, header in enumerate(headers) if aliases.get(header, header) == target]
+        if len(year_columns) != 1 or len(metric_columns) != 1:
+            continue
+        year_col, metric_col = year_columns[0], metric_columns[0]
+        if year_col == metric_col:
+            continue
+        matching_rows = [(i, row) for i, row in enumerate(rows[1:], 1)
+                         if len(row) > max(year_col, metric_col) and str(row[year_col]).strip() == year]
+        if len(matching_rows) != 1:
+            continue
+        row_index, row = matching_rows[0]
+        raw = str(row[metric_col] or '').strip()
+        value_match = re.fullmatch(r'([-+]?\d[\d.,]*)(?:\s*(%|million(?: USD)?|billion(?: USD)?|thousand(?: USD)?|triệu(?: đồng| VNĐ)?|tỷ(?: đồng| VNĐ)?|nghìn(?: đồng| VNĐ)?))?', raw, re.I)
+        if not value_match:
+            continue
+        value, inline_unit = value_match.groups()
+        declared_unit = str(metadata.get('unit') or '').strip()
+        if inline_unit and declared_unit and _normalized_label(inline_unit) != _normalized_label(declared_unit):
+            continue
+        unit = inline_unit or declared_unit
+        boxes = metadata.get('cell_bboxes') or []
+        bbox = boxes[row_index][metric_col] if row_index < len(boxes) and metric_col < len(boxes[row_index]) else None
+        label = str(rows[0][metric_col]).strip()
+        cell = {'evidence_id': item['evidence_id'], 'page': item.get('page'),
+                'row_index': row_index, 'column_index': metric_col, 'header': label,
+                'label': year, 'value': value, 'unit': unit, 'bbox': bbox}
+        matches.append((item, label, value, unit, cell))
+    if not matches or len({(match[2], match[3]) for match in matches}) != 1:
+        return None
+    item, label, value, unit, cell = matches[0]
+    vietnamese = bool(re.search(r'\b(?:nam|la|bao nhieu|cho biet|doanh thu)\b', normalized))
+    display_label = 'Doanh thu' if vietnamese and target == 'doanh thu' else label
+    display_unit = {'million': 'triệu', 'billion': 'tỷ', 'thousand': 'nghìn'}.get(unit.casefold(), unit) if vietnamese else unit
+    display_value = value + (display_unit if display_unit == '%' else f' {display_unit}' if display_unit else '')
+    answer = f'{display_label} năm {year} là {display_value}.' if vietnamese else f'{label} in {year} was {display_value}.'
+    return answer, item['evidence_id'], [cell]
+
+
 def select_metric_row(query, evidence):
     if locator_query(query) or any(s in query.casefold() for s in ('cao hơn', 'so với', 'tăng', 'giảm', 'so sánh')):
         return None

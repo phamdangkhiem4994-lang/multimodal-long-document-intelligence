@@ -1,4 +1,8 @@
 from fastapi.testclient import TestClient
+import asyncio
+import base64
+import json
+import pymupdf
 from app.api import main
 from app.api.state import AppState
 
@@ -47,6 +51,139 @@ def test_upload_job_reports_real_completed_or_failed_state(tmp_path, monkeypatch
     assert client.get('/document-jobs/' + broken['job_id']).json()['stage'] == 'failed'
 
 
+def test_upload_request_id_reuses_completed_job(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    request_id = 'a' * 32
+    url = f'/document-jobs?request_id={request_id}'
+    first = client.post(url, files={'file': ('report.pdf', sample_native_pdf.read_bytes())})
+    assert first.status_code == 202
+    repeated = client.post(url, files={'file': ('report.pdf', sample_native_pdf.read_bytes())})
+    assert repeated.status_code == 202
+    assert repeated.json()['job_id'] == first.json()['job_id'] == request_id
+    assert repeated.json()['stage'] == 'ready'
+    assert len(list((tmp_path / 'uploads').iterdir())) == 1
+
+
+def test_workspace_query_scopes_document_sources(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    assert client.post('/auth/register', json={'email': 'demo@example.com', 'password': 'demo-password', 'display_name': 'Demo User'}).status_code == 201
+    first = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()['document_id']
+    other_path = tmp_path / 'second.pdf'
+    with pymupdf.open(sample_native_pdf) as pdf:
+        pdf[0].insert_text((72, 240), 'Revenue 180 in 2025')
+        pdf.save(other_path)
+    second = client.post('/ingest-and-index', json={'path': str(other_path)}).json()['document_id']
+    workspace = client.post('/workspaces', json={'name': 'Comparison'}).json()['workspace_id']
+    path = f'/workspaces/{workspace}'
+    assert client.post(f'{path}/documents/{first}').status_code == 200
+    payload = {'question': 'Revenue', 'document_ids': [first, second]}
+    assert client.post(f'{path}/query', json=payload).status_code == 422
+    assert client.post(f'{path}/documents/{second}').status_code == 200
+    response = client.post(f'{path}/query', json=payload)
+    assert response.status_code == 200
+    results = response.json()['results']
+    assert [result['document_id'] for result in results] == [first, second]
+    for result in results:
+        assert result['answer']['query_id']
+        assert result['answer']['evidence']
+        assert all(item['document_id'] == result['document_id'] for item in result['answer']['evidence'])
+    streamed = client.post(f'{path}/query/stream', json=payload)
+    assert streamed.status_code == 200
+    assert streamed.headers['content-type'].startswith('application/x-ndjson')
+    events = [json.loads(line) for line in streamed.iter_lines()]
+    assert [event['type'] for event in events] == ['progress', 'result', 'progress', 'result', 'progress', 'complete']
+    assert [events[i]['result']['document_id'] for i in (1, 3)] == [first, second]
+    assert events[4]['stage'] == 'synthesizing'
+    assert events[-1]['synthesis'] == response.json()['synthesis']
+    for event in (events[1], events[3]):
+        result = event['result']
+        assert all(item['document_id'] == result['document_id'] for item in result['answer']['evidence'])
+    assert len(main.application_state.history(first)) == 2
+    assert client.post(f'/documents/{second}/archive').status_code == 200
+    assert client.post(f'{path}/query', json=payload).status_code == 409
+    assert client.post(f'{path}/query/stream', json=payload).status_code == 409
+
+
+def test_workspace_compares_native_pdf_table_values(tmp_path, monkeypatch):
+    client = setup_app(tmp_path, monkeypatch)
+    assert client.post('/auth/register', json={'email': 'demo@example.com', 'password': 'demo-password', 'display_name': 'Demo User'}).status_code == 201
+    workspace = client.post('/workspaces', json={'name': 'Comparison'}).json()['workspace_id']
+    ids = []
+    for value in (120, 180):
+        path = tmp_path / f'{value}.pdf'
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((60, 65), 'Annual financial report 2025')
+            page.insert_text((60, 100), 'Unit: million VND')
+            for x in (60, 200, 300, 400):
+                page.draw_line((x, 130), (x, 190))
+            for y in (130, 160, 190):
+                page.draw_line((60, y), (400, y))
+            for y, row in ((150, ('Metric', '2024', '2025')), (180, ('Revenue', '100', str(value)))):
+                for x, text in zip((70, 210, 310), row):
+                    page.insert_text((x, y), text)
+            pdf.save(path)
+        response = client.post('/ingest-and-index', json={'path': str(path)})
+        assert response.status_code == 200
+        identity = response.json()['document_id']
+        ids.append(identity)
+        assert client.post(f'/workspaces/{workspace}/documents/{identity}').status_code == 200
+    response = client.post(f'/workspaces/{workspace}/query', json={
+        'question': 'What was Revenue in 2025 in million VND?', 'document_ids': ids})
+    assert response.status_code == 200
+    data = response.json()
+    comparisons = data['synthesis']['comparisons']
+    assert len(comparisons) == 1, data
+    comparison = comparisons[0]
+    assert comparison['metric'] == 'revenue'
+    assert comparison['period'] == '2025'
+    assert comparison['unit'] == 'million:vnd'
+    assert not comparison['same_value']
+    assert [item['value'] for item in comparison['values']] == ['120', '180']
+    assert comparison['numeric_summary']['difference'] == '60'
+    for identity, item in zip(ids, comparison['values']):
+        assert item['document_id'] == identity
+        assert item['source_refs'][0]['document_id'] == identity
+        assert item['source_refs'][0]['page'] == 1
+        assert item['source_refs'][0]['bbox']
+    question = 'Compare Revenue in 2025 in million VND across documents'
+    response = client.post(f'/workspaces/{workspace}/query', json={'question': question, 'document_ids': ids})
+    assert response.status_code == 200
+    assert response.json()['synthesis']['comparisons'][0]['numeric_summary']['difference'] == '60'
+    for identity in ids:
+        assert main.application_state.history(identity)[0]['question'] == question
+
+
+def test_workspace_stream_disconnect_skips_remaining_documents(monkeypatch):
+    monkeypatch.setattr(main, '_workspace_query_documents', lambda *args: ['first', 'second'])
+    calls = []
+
+    def document_result(identity, *args):
+        calls.append(identity)
+        return {'document_id': identity, 'error': 'test error'}
+
+    class Request:
+        disconnected = False
+
+        async def is_disconnected(self):
+            return self.disconnected
+
+    monkeypatch.setattr(main, '_workspace_document_result', document_result)
+    request = Request()
+    payload = main.WorkspaceQueryRequest(question='Revenue', document_ids=['first', 'second'])
+    response = main.stream_workspace_query('workspace', payload, request, {})
+
+    async def consume():
+        iterator = response.body_iterator
+        assert json.loads(await anext(iterator))['type'] == 'progress'
+        assert json.loads(await anext(iterator))['result']['error'] == 'test error'
+        request.disconnected = True
+        assert [event async for event in iterator] == []
+
+    asyncio.run(consume())
+    assert calls == ['first']
+
+
 def test_interrupted_upload_has_actionable_state_after_restart(tmp_path):
     state = AppState(tmp_path / 'app.sqlite')
     state.save_job({'job_id': 'j1', 'stage': 'parsing', 'filename': 'report.pdf'})
@@ -86,3 +223,95 @@ def test_upload_job_progress_resets_when_phase_changes(tmp_path, monkeypatch):
     assert any(item.get('phase') == 'text' and item.get('total') == 32 for item in stages)
     assert any(item.get('phase') == 'visual' and item.get('total') == 3 for item in stages)
     assert any(item['stage'] == 'saving' and 'phase' not in item for item in stages)
+
+
+def test_local_account_protects_existing_documents(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    identity = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()['document_id']
+    assert client.get('/documents').status_code == 200
+    credentials = {'email': 'demo@example.com', 'password': 'demo-password', 'display_name': 'Demo User'}
+    registered = client.post('/auth/register', json=credentials)
+    assert registered.status_code == 201
+    assert 'httponly' in registered.headers['set-cookie'].lower()
+    assert 'samesite=strict' in registered.headers['set-cookie'].lower()
+    token = registered.json()['token']
+    assert client.get('/auth/status').json()['authenticated'] is True
+    assert client.post('/auth/register', json=credentials).status_code == 409
+    assert client.get('/documents').json()[0]['document_id'] == identity
+    assert client.get(f'/documents/{identity}/pdf-data').status_code == 200
+    anonymous = TestClient(main.app)
+    for path in ('/documents', '/dashboard', '/history', '/knowledge', '/workspaces',
+                 f'/documents/{identity}/file', f'/documents/{identity}/pdf-data',
+                 f'/documents/{identity}/pages/1/image', f'/documents/{identity}/history',
+                 f'/documents/{identity}/evidence/example/image', '/document-jobs/example'):
+        assert anonymous.get(path).status_code == 401, path
+    for path in ('/query', '/index', '/ingest', '/ingest-and-index', '/document-jobs',
+                 f'/documents/{identity}/archive', f'/documents/{identity}/restore'):
+        assert anonymous.post(path, json={}).status_code == 401, path
+    assert anonymous.get('/documents', headers={'Authorization': 'Bearer invalid'}).status_code == 401
+    assert anonymous.get('/documents', headers={'Authorization': f'Bearer {token}'}).status_code == 200
+    assert client.post('/auth/logout').status_code == 200
+    assert client.get('/documents').status_code == 401
+    assert anonymous.get('/documents', headers={'Authorization': f'Bearer {token}'}).status_code == 401
+    assert client.post('/auth/login', json=credentials).status_code == 200
+    second_token = client.post('/auth/login', json=credentials).json()['token']
+    assert client.put('/profile/password', json={'current_password': 'wrong', 'new_password': 'changed-password'}).status_code == 400
+    assert client.put('/profile/password', json={'current_password': credentials['password'], 'new_password': 'changed-password'}).status_code == 200
+    assert client.get('/profile').status_code == 401
+    assert anonymous.get('/profile', headers={'Authorization': f'Bearer {second_token}'}).status_code == 401
+    assert client.post('/auth/login', json=credentials).status_code == 401
+    assert client.post('/auth/login', json={**credentials, 'password': 'changed-password'}).status_code == 200
+
+
+def test_account_workspace_knowledge_and_history_flow(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    assert client.post('/auth/register', json={'email': 'demo@example.com', 'password': 'demo-password', 'display_name': 'Demo User'}).status_code == 201
+    identity = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()['document_id']
+    answer = client.post('/query', json={'question': 'Revenue 120', 'document_id': identity}).json()
+    assert answer['evidence']
+    workspace = client.post('/workspaces', json={'name': 'Research', 'description': 'PDF reports'})
+    assert workspace.status_code == 201
+    path = '/workspaces/' + workspace.json()['workspace_id']
+    assert client.post(f'{path}/documents/{identity}').status_code == 200
+    assert client.get(path).json()['documents'][0]['document_id'] == identity
+    assert client.put(path, json={'name': 'Research updated', 'description': 'Reports'}).status_code == 200
+    note = client.post('/knowledge', json={'title': 'Revenue', 'content': answer['answer'], 'document_id': identity, 'source_query_id': answer['query_id']})
+    assert note.status_code == 201
+    note_path = '/knowledge/' + note.json()['entry_id']
+    assert client.put(note_path, json={'title': 'Revenue updated', 'content': answer['answer']}).status_code == 200
+    assert client.get('/knowledge', params={'search': 'Revenue updated'}).json()[0]['source_query_id'] == answer['query_id']
+    stored = client.get('/history', params={'search': 'Revenue 120'}).json()[0]['answer']
+    assert stored['query_id'] == answer['query_id']
+    assert stored['pages'] == answer['pages']
+    for original, restored in zip(answer['evidence'], stored['evidence'], strict=True):
+        for key in ('evidence_id', 'page', 'bbox', 'provenance'):
+            assert restored[key] == original[key]
+    metrics = client.get('/dashboard').json()['metrics']
+    assert metrics['documents'] == metrics['workspace_count'] == metrics['query_count'] == metrics['knowledge_count'] == 1
+    assert client.put('/settings', json={'theme': 'system', 'default_top_k': 7, 'auto_save_notes': False, 'reader_zoom': 125, 'restore_reading_page': False, 'note_sort': 'title'}).status_code == 200
+    assert client.put('/settings', json={'default_top_k': 21}).status_code == 422
+    for invalid in ({'reader_zoom': 126}, {'restore_reading_page': 'false'}, {'note_sort': 'invalid'}, {'default_top_k': True}):
+        assert client.put('/settings', json=invalid).status_code == 422
+    with pymupdf.open(sample_native_pdf) as doc:
+        raw = doc[0].get_pixmap(matrix=pymupdf.Matrix(0.2, 0.2)).tobytes('jpeg')
+    avatar = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')
+    assert client.put('/profile', json={'email': 'updated@example.com', 'display_name': 'Updated User', 'bio': 'Research notes', 'avatar': avatar}).status_code == 200
+    assert client.put('/profile', json={'email': 'updated@example.com', 'display_name': 'Updated User', 'avatar': 'data:image/jpeg;base64,invalid'}).status_code == 422
+    monkeypatch.setattr(main, 'application_state', AppState(tmp_path / 'app.sqlite'))
+    saved = client.get('/settings').json()
+    assert saved['default_top_k'] == 7 and saved['theme'] == 'system'
+    assert saved['reader_zoom'] == 125 and saved['restore_reading_page'] is False and saved['note_sort'] == 'title'
+    saved_profile = client.get('/profile').json()
+    assert saved_profile['display_name'] == 'Updated User' and saved_profile['bio'] == 'Research notes' and saved_profile['avatar'] == avatar
+    assert client.put('/profile', json={'email': 'updated@example.com', 'display_name': 'Updated User', 'avatar': ''}).json()['avatar'] == ''
+    storage = client.get('/settings/storage').json()
+    assert storage['pdf_bytes'] == sample_native_pdf.stat().st_size and storage['database_bytes'] > 0
+    assert client.post(f'/documents/{identity}/archive').status_code == 200
+    assert client.get('/documents').json() == []
+    assert client.get('/documents', params={'archived': 'true'}).json()[0]['document_id'] == identity
+    assert client.post(f'/documents/{identity}/restore').status_code == 200
+    assert client.delete(f'{path}/documents/{identity}').status_code == 200
+    assert client.get(path).json()['document_ids'] == []
+    assert client.delete(path).status_code == 200
+    assert client.delete(note_path).status_code == 200
+    assert client.get('/documents').json()[0]['document_id'] == identity

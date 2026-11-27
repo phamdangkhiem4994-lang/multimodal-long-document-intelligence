@@ -17,3 +17,7 @@ class QueryRequest(BaseModel):
 
 class IngestRequest(BaseModel):
     path: str = Field(min_length=1)
+
+
+class WorkspaceQueryRequest(QueryRequest):
+    document_ids: list[str] = Field(min_length=1, max_length=12)

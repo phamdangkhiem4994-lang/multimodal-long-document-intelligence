@@ -213,7 +213,24 @@ def _has_numeric_value(source: str, excluded_years: set[str]) -> bool:
     return False
 
 
-def _compound_clauses(query: str) -> list[str]:
+def coordinated_action_clauses(query: str) -> list[str]:
+    """Recognize shared-subject action questions without splitting noun lists."""
+    if not re.match(r"\s*(?:how\s+(?:do|does|did|can|could|will)|làm\s+sao|như\s+thế\s+nào)", query, re.I):
+        return []
+    parts = re.split(
+        r"\s+(?:and\s+(?=(?:help|enable|allow|prevent|reduce|improve|support|restore|recover|protect|ensure|maintain|increase|provide|avoid|detect|manage|create|save|retrieve)\b)|"
+        r"và\s+(?=(?:giúp|hỗ trợ|ngăn|giảm|tăng|bảo vệ|khôi phục|đảm bảo|duy trì|cải thiện|phát hiện|quản lý|lưu|truy xuất)\b))",
+        query.strip(), flags=re.I,
+    )
+    return parts if 1 < len(parts) <= 3 and all(len(focus_tokens(p)) >= 3 for p in parts) else []
+
+
+def action_clause_supported(clause: str, span: str) -> bool:
+    wanted = focus_tokens(clause)
+    return len(wanted & focus_tokens(span)) >= max(2, (len(wanted) + 1) // 2)
+
+
+def compound_clauses(query: str) -> list[str]:
     clauses = [
         part.strip()
         for part in re.split(
@@ -225,7 +242,7 @@ def _compound_clauses(query: str) -> list[str]:
         )
         if len(part.split()) >= 4
     ]
-    return clauses if 1 < len(clauses) <= 3 else []
+    return clauses if 1 < len(clauses) <= 3 else coordinated_action_clauses(query)
 
 
 def _clause_requires_performance_signal(clause: str) -> bool:
@@ -599,7 +616,7 @@ def _table_has_year_column_operands(query: str, evidence: list[dict[str, Any]]) 
 
 
 def _has_two_comparison_operands(query: str, evidence: list[dict[str, Any]]) -> bool:
-    growth_queries = [query, *_compound_clauses(query)]
+    growth_queries = [query, *compound_clauses(query)]
     if any(select_table_growth(candidate, evidence) is not None for candidate in growth_queries):
         return True
     if _table_has_year_column_operands(query, evidence):
@@ -654,7 +671,8 @@ def _clause_has_support(clause: str, sources: list[str]) -> bool:
 
 def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
     sources = [_evidence_text(item) for item in evidence]
-    compound_clauses = _compound_clauses(query)
+    clauses = compound_clauses(query)
+    action_clauses = coordinated_action_clauses(query)
     requested_years = _requested_years(query)
     year_topic_phrases = _requested_year_topic_phrases(query)
     requested_units = _requested_direct_units(query)
@@ -688,8 +706,13 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
             else:
                 missing.append(f"đơn vị {unit}")
 
-    for index, clause in enumerate(compound_clauses, 1):
-        if not _clause_has_support(clause, sources):
+    for index, clause in enumerate(clauses, 1):
+        if action_clauses and clauses == action_clauses:
+            supported = any(action_clause_supported(clause, span) for source in sources
+                            for span in re.split(r"(?<=[.!?])\s+", source))
+        else:
+            supported = _clause_has_support(clause, sources)
+        if not supported:
             missing.append(f"vế {index}")
 
     if comparison_required and not _has_two_comparison_operands(query, evidence):
@@ -698,7 +721,7 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
     return {
         "sufficient": not missing,
         "missing": missing,
-        "compound_clauses": compound_clauses,
+        "compound_clauses": clauses,
         "requested_years": requested_years,
         "year_topic_phrases": year_topic_phrases,
         "requested_units": requested_units,

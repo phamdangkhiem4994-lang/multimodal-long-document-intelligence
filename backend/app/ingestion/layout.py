@@ -206,6 +206,58 @@ def extract_vector_formulas(page):
     return result
 
 
+def _native_table_unit(page, bbox):
+    """Read an explicit unit declaration immediately above a native table."""
+    lines = ((line['bbox'], ''.join(span['text'] for span in line['spans']))
+             for block in page.get_text('dict').get('blocks', [])
+             for line in block.get('lines', []))
+    return declared_table_unit(bbox, lines)
+
+
+def declared_table_unit(bbox, lines):
+    """Resolve a nearby, unambiguous unit from text with PDF coordinates."""
+    x0, y0, x1, _ = bbox
+    preceding = []
+    for (left, top, right, bottom), content in lines:
+        if bottom <= y0 and y0 - bottom <= 80 and left < x1 and right > x0:
+            if content.strip():
+                preceding.append((bottom, content.strip()))
+    if not preceding:
+        return ''
+    # A nearby note about original currencies conflicts with a single table-wide unit.
+    if any(re.search(r'\btheo\s+nguyên\s+tệ\b', content, re.I)
+           for _, content in preceding):
+        return ''
+    nearest = max(preceding, key=lambda entry: entry[0])[0]
+    # Some financial PDFs place column labels outside the detected table bbox.
+    # Skip only a compact band consisting entirely of recognized header labels.
+    header_labels = re.compile(
+        r'(?:mã số|tài sản|chức danh|thuyết minh|năm nay|năm trước|'
+        r'số cuối năm|số đầu năm)', re.I
+    )
+    nearest_band = [content for bottom, content in preceding if nearest - bottom <= 2]
+    if y0 - nearest <= 12 and all(
+        header_labels.fullmatch(line.strip())
+        for content in nearest_band for line in content.splitlines() if line.strip()
+    ):
+        preceding = [(bottom, content) for bottom, content in preceding if nearest - bottom > 2]
+        if not preceding:
+            return ''
+        next_nearest = max(bottom for bottom, _ in preceding)
+        if nearest - next_nearest > 25:
+            return ''
+        nearest = next_nearest
+    units = set()
+    for bottom, content in preceding:
+        if nearest - bottom > 2:
+            continue
+        match = re.fullmatch(r'(?:đơn\s+vị(?:\s+tính)?|unit)\s*:\s*([^\r\n]+)', content, re.I)
+        if not match:
+            return ''
+        units.add(match[1].strip())
+    return next(iter(units)) if len(units) == 1 else ''
+
+
 def extract_tables(page):
     elements = []
     for table in page.find_tables().tables:
@@ -215,6 +267,7 @@ def extract_tables(page):
                          "metadata": {"rows": rows,
                                       "column_headers": list(table.header.names),
                                       "cell_bboxes": table_cell_bboxes(table, rows),
+                                      "unit": _native_table_unit(page, table.bbox),
                                       "format": "row_serialization"},
                          "provenance": ["pdf_native:table"]})
     for aligned in extract_aligned_tables(page):

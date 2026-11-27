@@ -454,7 +454,28 @@ class LocalMultimodalReasoner:
             and bool(rendered_items)
             and "formula_label_anchor" in (rendered_items[0].get("provenance") or [])
         )
-        context = "" if explicit_figure_target or focused_formula_target else self._context(evidence)
+        rendered_pages = {(item.get("document_id"), item.get("page")) for item in rendered_items}
+        normalized = question.casefold()
+        single_chart_percentage = (
+            len(rendered_pages) == 1
+            and len(self._requested_pages(question)) <= 1
+            and any(term in normalized for term in ("biểu đồ", "chart", "plot"))
+            and any(term in normalized for term in ("phần trăm", "percent", "%"))
+            and not re.search(r"\b(?:và|and|so sánh|so với|compare|versus|between|chênh lệch)\b", normalized)
+        )
+        context_items = evidence
+        if explicit_figure_target or focused_formula_target:
+            context_items = []
+        elif single_chart_percentage:
+            context_items = [
+                item for item in evidence
+                if (item.get("document_id"), item.get("page")) in rendered_pages
+            ]
+        context_items = [
+            item for item in context_items[:8]
+            if (item.get("content") or item.get("caption") or "").strip()
+        ]
+        context = self._context(context_items)
 
         answer = self.backend.generate(
             question=question,
@@ -465,10 +486,10 @@ class LocalMultimodalReasoner:
         if not answer:
             return None
 
-        # For a named figure or anchored formula the model receives only the
-        # focused crop (and no text context), so other retrieved pages cannot
-        # legitimately be cited as supporting the generated answer.
-        cited_evidence = rendered_items if (explicit_figure_target or focused_formula_target) else evidence
+        # Cite only evidence actually supplied to the model as image or text.
+        cited_evidence = [
+            item for item in evidence if item in rendered_items or item in context_items
+        ]
         pages = sorted({item.get("page") for item in cited_evidence if item.get("page") is not None})
         return {
             "answer": answer,

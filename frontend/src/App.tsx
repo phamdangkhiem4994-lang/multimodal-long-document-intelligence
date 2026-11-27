@@ -1,6 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef, UploadJob } from './contracts';
+import ChatAnswer from './ChatAnswer';
+import type {
+  Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef, UploadJob,
+  GlobalHistoryItem,
+} from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
 
 function readingState(id: string): {page?: number; question?: string; queryId?: string} {
@@ -24,7 +28,33 @@ function uploadStageLabel(job: UploadJob): string {
   return labels[job.stage] || 'Đang xử lý…';
 }
 
-export default function App() {
+function ChatIcon({kind}: {kind: 'bot' | 'user' | 'copy' | 'note' | 'send'}) {
+  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {kind === 'bot' && <><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3m-2 0h4M4 13H2m18 0h2M8 12h.01M16 12h.01M9 16h6"/></>}
+    {kind === 'user' && <><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2"/></>}
+    {kind === 'copy' && <><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></>}
+    {kind === 'note' && <><path d="M5 4h14v16l-7-4-7 4z"/><path d="M9 8h6m-6 3h6"/></>}
+    {kind === 'send' && <><path d="m4 11 16-7-7 16-2-7-7-2Z"/><path d="m11 13 9-9"/></>}
+  </svg>;
+}
+
+interface DocumentWorkspaceProps {
+  onSaveAnswer: (payload: {title: string; content: string; document_id?: string | null; source_query_id?: string | null}) => void;
+  onDataChanged: () => void;
+  historySelection: GlobalHistoryItem | null;
+  openDocumentId: string | null;
+  defaultTopK: number;
+  initialArchived: boolean;
+  autoSaveNotes: boolean;
+  readerZoom: number;
+  restoreReadingPage: boolean;
+  uploadFile: File | null;
+  onUploadHandled: (file: null) => void;
+  onUploadBusyChange: (busy: boolean) => void;
+  externalUploadBusy?: boolean;
+}
+
+export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection, openDocumentId, defaultTopK, initialArchived, autoSaveNotes, readerZoom, restoreReadingPage, uploadFile, onUploadHandled, onUploadBusyChange, externalUploadBusy = false}: DocumentWorkspaceProps) {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
@@ -36,8 +66,16 @@ export default function App() {
   const [libraryError, setLibraryError] = useState('');
   const [notice, setNotice] = useState('');
   const [search, setSearch] = useState('');
-  const [archivedView, setArchivedView] = useState(false);
+  const [archivedView, setArchivedView] = useState(initialArchived);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [pendingPrompt, setPendingPrompt] = useState('');
+  const [visibleTurns, setVisibleTurns] = useState(8);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [scrollRequest, setScrollRequest] = useState({target: '', version: 0});
+  const conversationBody = useRef<HTMLDivElement>(null);
+  function requestChatScroll(target = '') {
+    setScrollRequest(previous => ({target, version: previous.version + 1}));
+  }
   const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [jobProgress, setJobProgress] = useState<UploadJob | null>(null);
@@ -48,7 +86,10 @@ export default function App() {
   const [modelNotice, setModelNotice] = useState('');
   const [modelError, setModelError] = useState('');
   const [mobilePanel, setMobilePanel] = useState<'library' | 'viewer' | 'conversation'>('library');
+  const [conversationTab, setConversationTab] = useState<'answer' | 'history'>('answer');
+  const [uploadName, setUploadName] = useState('');
   const initialSelection = useRef(false);
+  const pendingHistory = useRef(historySelection);
   const queryToken = useRef(0);
 
   function stopTracking() {
@@ -59,10 +100,24 @@ export default function App() {
   function selectDocument(document: DocumentSummary) {
     queryToken.current++;
     const saved = readingState(document.document_id);
-    setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, saved.page || 1))); setAnswer(null); setHighlight(null); setError('');
+    setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, restoreReadingPage ? saved.page || 1 : 1))); setAnswer(null); setHighlight(null); setError('');
     setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
+    setHistory([]); setPendingPrompt(''); setVisibleTurns(8); setCopiedId(null);
+    setConversationTab('answer');
     setMobilePanel('conversation');
   }
+  useEffect(() => () => {queryToken.current++;}, []);
+  useEffect(() => {
+    onUploadBusyChange(uploadProgress !== null || !!jobId);
+  }, [uploadProgress, jobId, onUploadBusyChange]);
+  useEffect(() => {
+    if (!uploadFile) return;
+    if (busy || jobId || uploadProgress !== null) return;
+    if (archivedView) {setArchivedView(false); return;}
+    onUploadHandled(null);
+    setMobilePanel('library');
+    void upload(uploadFile);
+  }, [uploadFile, archivedView, busy, jobId, uploadProgress]);
   useEffect(() => {
     if(window.matchMedia('(max-width: 850px)').matches) window.scrollTo(0, 0);
   }, [mobilePanel]);
@@ -98,8 +153,21 @@ export default function App() {
       setDocuments(d);
       if(!initialSelection.current) {
         initialSelection.current = true;
-        const last = d.find(doc => doc.document_id === localStorage.getItem('mldi-selected-document'));
-        if(last) selectDocument(last);
+        const last = d.find(doc => doc.document_id === (historySelection?.document_id || openDocumentId || localStorage.getItem('mldi-selected-document')));
+        if(last) {
+          selectDocument(last);
+          if (historySelection) {
+            setHistory([historySelection]);
+            setAnswer(historySelection.answer);
+            setPageNumber(historySelection.answer.pages[0] || 1);
+            const focus = historySelection.focus_evidence;
+            if (focus?.document_id === last.document_id && focus.bbox && focus.page >= 1 && focus.page <= last.page_count) {
+              setPageNumber(focus.page);
+              setHighlight(focus);
+              setMobilePanel('viewer');
+            }
+          }
+        }
       }
     }}).catch(e => {if(active) setLibraryError((e as Error).message);});
     queryToken.current++;
@@ -108,12 +176,29 @@ export default function App() {
   }, [archivedView]);
   useEffect(() => {
     let active = true;
-    setHistory([]);
-    if(selected) api.history(selected.document_id).then(h => {if(active) {
-      setHistory(h);
+    const selectionToken = queryToken.current;
+    if(selected) api.history(selected.document_id).then(h => {if(active && queryToken.current === selectionToken) {
       const saved = readingState(selected.document_id);
-      const previous = h.find(item => item.query_id === saved.queryId);
-      if(previous) {setAnswer(previous.answer); setQuestion(previous.question);}
+      const requested = pendingHistory.current;
+      pendingHistory.current = null;
+      if (requested?.document_id === selected.document_id && requested.focus_evidence) {
+        const index = h.findIndex(item => item.query_id === requested.query_id);
+        const turns = index < 0 ? [requested, ...h] : h.map(item => item.query_id === requested.query_id ? requested : item);
+        setHistory(turns);
+        setAnswer(requested.answer);
+        setVisibleTurns(Math.max(8, index + 1));
+        requestChatScroll(requested.query_id);
+        return;
+      }
+      setHistory(h);
+      const previous = h.find(item => item.query_id === (requested?.document_id === selected.document_id ? requested.query_id : saved.queryId));
+      if(previous) {
+        setAnswer(previous.answer);
+        if (requested?.document_id === selected.document_id) {
+          setVisibleTurns(Math.max(8, h.indexOf(previous) + 1));
+          requestChatScroll(previous.query_id);
+        } else requestChatScroll();
+      } else requestChatScroll();
     }}).catch(e => {if(active) setError(e.message);});
     return () => {active = false;};
   }, [selected]);
@@ -135,7 +220,8 @@ export default function App() {
             const docs = await api.documents();
             if(!active) return;
             localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy(''); setError('');
-            setArchivedView(false); setDocuments(docs); selectDocument(job.result);
+            setArchivedView(false); setDocuments(docs); selectDocument(job.result); onDataChanged();
+            setMobilePanel('viewer');
             setWarnings(job.result.warnings.map(w => w.page));
             setNotice(job.stage === 'partial' ? 'Tài liệu xử lý một phần. Kiểm tra các trang bên dưới.' : 'Tài liệu đã sẵn sàng.');
           }
@@ -156,8 +242,25 @@ export default function App() {
       queryId:answer?.query_id || saved.queryId}));
   }, [selected, pageNumber, question, answer]);
 
+  useEffect(() => {
+    if (!scrollRequest.version || conversationTab !== 'answer') return;
+    const frame = requestAnimationFrame(() => {
+      const body = conversationBody.current;
+      if (!body) return;
+      const target = scrollRequest.target
+        ? Array.from(body.querySelectorAll<HTMLElement>('[data-query-id]')).find(node => node.dataset.queryId === scrollRequest.target)
+        : null;
+      body.scrollTop = target
+        ? body.scrollTop + target.getBoundingClientRect().top - body.getBoundingClientRect().top - 12
+        : body.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [scrollRequest, conversationTab]);
+
   async function upload(file?: File) {
     if (!file) return;
+    if (externalUploadBusy) {setError('Workspace đang tải và xử lý PDF.'); return;}
+    setUploadName(file.name);
     setBusy('Đang tải PDF lên…'); setUploadProgress(0); setJobProgress(null); setError(''); setNotice('');
     try {
       const job = await api.submit(file, percent => {
@@ -169,23 +272,38 @@ export default function App() {
     } catch (e) { setError((e as Error).message); setUploadProgress(null); setBusy(''); }
   }
   async function ask() {
-    if (!selected || !question.trim()) return;
+    if (!selected || !question.trim() || busy || jobId || archivedView) return;
+    setConversationTab('answer');
     const token = ++queryToken.current;
     const documentId = selected.document_id;
     const prompt = question.trim();
-    setBusy('Đang truy xuất bằng chứng…'); setError(''); setHighlight(null); setAnswer(null);
+    setBusy('Đang truy xuất bằng chứng…'); setError(''); setHighlight(null);
+    setPendingPrompt(prompt); setQuestion(''); setCopiedId(null);
+    requestChatScroll();
     try {
-      const result = await api.query(prompt, documentId);
+      const result = await api.query(prompt, documentId, defaultTopK);
       if (queryToken.current !== token) return;
+      const turn: HistoryItem = {query_id: result.query_id || 'local-' + token, question: prompt, answer: result, created_at: new Date().toISOString()};
       setAnswer(result);
+      setHistory(previous => [turn, ...previous.filter(item => item.query_id !== turn.query_id)]);
+      setPendingPrompt('');
+      requestChatScroll(turn.query_id);
+      onDataChanged();
+      if (autoSaveNotes && result.grounding_status === 'grounded') {
+        onSaveAnswer({title: prompt.slice(0, 160), content: `${result.answer}\n\nTài liệu: ${selected.title}\nTrang nguồn: ${result.pages.join(', ') || 'Chưa xác định'}`, document_id: documentId, source_query_id: result.query_id});
+      }
       try {
         const updatedHistory = await api.history(documentId);
-        if (queryToken.current === token) setHistory(updatedHistory);
+        if (queryToken.current === token) setHistory(
+          updatedHistory.some(item => item.query_id === turn.query_id) ? updatedHistory : [turn, ...updatedHistory]
+        );
       } catch (e) {
         if (queryToken.current === token) setError(`Đã trả lời nhưng chưa tải được lịch sử: ${(e as Error).message}`);
       }
     } catch (e) {
-      if (queryToken.current === token) setError((e as Error).message);
+      if (queryToken.current === token) {
+        setError((e as Error).message); setQuestion(prompt); setPendingPrompt('');
+      }
     } finally {
       if (queryToken.current === token) setBusy('');
     }
@@ -208,7 +326,7 @@ export default function App() {
     setBusy(archivedView ? 'Đang khôi phục…' : 'Đang chuyển vào lưu trữ…'); setError('');
     try {
       if(archivedView) await api.restore(selected.document_id); else await api.archive(selected.document_id);
-      setDocuments(await api.documents(archivedView)); setSelected(null); setAnswer(null); setHistory([]); setHighlight(null);
+      setDocuments(await api.documents(archivedView)); setSelected(null); setAnswer(null); setHistory([]); setHighlight(null); onDataChanged();
       setMobilePanel('library');
       setNotice(archivedView ? 'Đã khôi phục tài liệu.' : 'Đã chuyển tài liệu vào lưu trữ. Có thể khôi phục bất kỳ lúc nào.');
     } catch(e) {setError((e as Error).message);} finally {setBusy('');}
@@ -216,11 +334,11 @@ export default function App() {
   function locate(evidence: Evidence) {
     const document = documents.find(d => d.document_id === evidence.document_id);
     if (!document) return;
-    setSelected(document); setPageNumber(evidence.page); setHighlight(evidence);
+    if (selected?.document_id !== document.document_id) setSelected(document);
+    setPageNumber(evidence.page); setHighlight(evidence);
     setMobilePanel('viewer');
   }
-  function locateSource(source: SourceRef) {
-    if(!answer) return;
+  function locateSource(answer: Answer, source: SourceRef) {
     const evidence = answer.evidence.find(item => item.evidence_id === source.evidence_id && (!source.document_id || item.document_id === source.document_id));
     if(!evidence) return;
     locate({...evidence, page: source.page ?? evidence.page, bbox: source.bbox ?? evidence.bbox ?? null});
@@ -230,7 +348,17 @@ export default function App() {
     : jobId && jobProgress && typeof jobProgress.total === 'number' && jobProgress.total > 0
       && typeof jobProgress.completed === 'number'
       ? Math.max(0, Math.min(100, Math.round(jobProgress.completed * 100 / jobProgress.total))) : null;
+  const uploadSteps = ['Tải PDF', 'Phân tích', 'Lập chỉ mục', 'Lưu kết quả'];
+  const currentUploadStep = uploadProgress !== null || !jobProgress ? 0
+    : jobProgress.stage === 'queued' || jobProgress.stage === 'parsing' ? 1
+    : jobProgress.stage === 'indexing' ? 2 : 3;
 
+  function renderUserMessage(prompt: string) {
+    return <div className="chat-user"><p>{prompt}</p><span className="chat-avatar chat-person" aria-hidden="true"><ChatIcon kind="user"/></span></div>;
+  }
+
+  function renderTurn(turn: HistoryItem) {
+    const answer = turn.answer;
   // The retriever returns extra candidates for reasoning; only the selected
   // evidence IDs support the displayed answer. Keep the other candidates
   // available for inspection without presenting them as verified citations.
@@ -243,79 +371,19 @@ export default function App() {
   const citedEvidence = answer?.grounding_status === 'grounded'
     ? answer.evidence.filter(item => citedIds.has(item.evidence_id)) : [];
   const additionalEvidence = answer?.evidence.filter(item => !citedEvidence.includes(item)) || [];
-  const renderEvidence = (e: Evidence) => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
+  const renderEvidence = (e: Evidence, index: number) => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
     {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
-    <small>Trang {e.page} · {typeLabels[e.type] || e.type}</small><p>{e.caption || e.content || 'Vùng hình ảnh'}</p><span>Xem trên trang ↗</span>
+    <div className="chat-source-content"><div className="chat-source-meta"><b>{index + 1}</b><small>Trang {e.page}</small><span>{typeLabels[e.type] || e.type}</span></div><p>{e.caption || e.content || 'Vùng hình ảnh'}</p></div><span className="chat-source-locate" aria-label="Xem trên trang">⌖</span>
   </button>;
 
-  return <>
-    <header><div><strong>DACN</strong><span>Tài liệu & bằng chứng</span></div><span className="subtle">Không gian làm việc offline</span></header>
-    <nav className="mobile-workspace-nav" aria-label="Chuyển khu vực làm việc">
-      <button type="button" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel('library')}>Tài liệu</button>
-      <button type="button" aria-pressed={mobilePanel === 'viewer'} onClick={() => setMobilePanel('viewer')}>Đọc PDF</button>
-      <button type="button" aria-pressed={mobilePanel === 'conversation'} onClick={() => setMobilePanel('conversation')}>Hỏi đáp</button>
-    </nav>
-    <main className={`workspace workspace-panel-${mobilePanel}`}>
-      <aside className="library">
-        <h2>Tài liệu</h2>
-        {libraryError && <p role="alert" className="error">Không tải được thư viện: {libraryError}</p>}
-        <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
-          <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy || !!jobId || archivedView}
-            onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
-        </label>
-        <p className="subtle">Báo cáo, paper, luận văn và tài liệu kỹ thuật.</p>
-        {(uploadProgress !== null || jobId) && <div className="upload-progress-panel" aria-label="Tiến độ tài liệu">
-          <strong>{busy || 'Đang kết nối backend…'}</strong>
-          {activeProgress !== null && <>
-            <div className="upload-progress-track" role="progressbar" aria-label={uploadProgress !== null ? 'Tiến độ tải file' : 'Tiến độ bước xử lý'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={activeProgress}>
-              <div className="upload-progress-fill" style={{width: `${activeProgress}%`}} />
-            </div>
-            <small>{activeProgress}% {uploadProgress !== null ? 'đã truyền' : 'của bước hiện tại'}</small>
-          </>}
-          {jobId && jobProgress?.elapsed_seconds !== undefined && <small>Thời gian xử lý: {jobProgress.elapsed_seconds} giây</small>}
-        </div>}
-        {!modelRuntime && modelError && <p role="alert" className="error">Không tải được cấu hình model: {modelError}</p>}
-        {modelRuntime && <details className="model-manager">
-          <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
-          <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
-          <p className="subtle">Visual: <strong>{modelRuntime.visual_embedding_provider}</strong></p>
-          <p className="subtle">VLM: <strong>{modelRuntime.vlm_provider}</strong>{modelRuntime.vlm_model && modelRuntime.vlm_provider !== 'none' ? ` · ${modelRuntime.vlm_model}` : ''}</p>
-          {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
-            <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
-            <p>{profile.description}</p>
-            <button disabled={!!modelBusy || !!modelJobId || profile.id === modelRuntime.active_profile}
-              onClick={() => profile.installed ? void activateProfile(profile.id) : void downloadProfile(profile.id)}>
-              {profile.id === modelRuntime.active_profile ? 'Đang dùng' : profile.installed ? 'Dùng profile' : `Tải ~${profile.download_size_mb} MB`}
-            </button>
-          </div>)}
-          {(modelBusy || modelNotice) && <p className="model-status">{modelBusy || modelNotice}</p>}
-          {modelError && <p className="error">{modelError}</p>}
-        </details>}
-        <input className="search" aria-label="Tìm tài liệu" placeholder="Tìm tên tài liệu…" value={search} onChange={e => setSearch(e.target.value)}/>
-        <div className="library-tabs"><button disabled={!!busy || !!jobId} aria-pressed={!archivedView} onClick={() => setArchivedView(false)}>Thư viện</button><button disabled={!!busy || !!jobId} aria-pressed={archivedView} onClick={() => setArchivedView(true)}>Lưu trữ</button></div>
-        {documents.filter(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))).map(d => <button disabled={!!busy} key={d.document_id} className={`document ${selected?.document_id === d.document_id ? 'selected' : ''}`}
-          onClick={() => selectDocument(d)}><strong>{d.title}</strong><small>{d.page_count} trang · {d.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</small></button>)}
-        {!documents.length && <p className="empty">{archivedView ? 'Chưa có tài liệu lưu trữ.' : 'Tải tài liệu đầu tiên để bắt đầu.'}</p>}
-        {documents.length > 0 && !documents.some(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))) && <p className="empty">Không có tài liệu khớp tên.</p>}
-        {selected && <button className="archive-action" disabled={!!busy || !!jobId} onClick={() => void moveDocument()}>{archivedView ? 'Khôi phục tài liệu' : 'Chuyển vào lưu trữ'}</button>}
-      </aside>
-      <section className="viewer" aria-label="Trang tài liệu">
-        <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
-        {answer && <button type="button" className="mobile-return-answer" onClick={() => setMobilePanel('conversation')}>← Quay lại câu trả lời</button>}
-        {selected ? <>
-          <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
-        </> : <div className="empty viewer-empty"><h1>Đọc tài liệu cùng bằng chứng</h1><p>Chọn PDF bên trái. Khi có câu trả lời, bấm vào bằng chứng để xem vùng nguồn.</p></div>}
-      </section>
-      <section className="conversation">
-        <h2>Hỏi tài liệu</h2><p className="subtle">Câu trả lời hiện trích xuất từ tài liệu và kèm nguồn.</p>
-        <form onSubmit={e => {e.preventDefault(); void ask();}}><textarea aria-label="Câu hỏi" placeholder="Bạn muốn tìm điều gì trong tài liệu?" value={question} onChange={e => setQuestion(e.target.value)} disabled={!!busy}/>
-          <button className="primary" disabled={!selected || !question.trim() || !!busy || !!jobId || archivedView}>Tìm câu trả lời</button></form>
-        <div role="status" aria-live="polite">{busy || notice}</div>
-        {jobId && <button onClick={stopTracking}>Đóng theo dõi tác vụ</button>}
-        {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null); setMobilePanel('viewer');}}>{n}</button>)}</div>}
-        {error && <p role="alert" className="error">{error}</p>}
-        {answer && <><h3>Câu trả lời</h3><p className="answer">{answer.answer}</p><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
-          {answer.metadata?.synthesis && <section className="synthesis" aria-label="Dẫn chứng cho câu trả lời">
+    return <article className="chat-turn" key={turn.query_id} data-query-id={turn.query_id}>
+      {renderUserMessage(turn.question)}
+      <div className="chat-assistant">
+        <span className="chat-avatar chat-bot" aria-hidden="true"><ChatIcon kind="bot"/></span>
+        <div className="chat-reply">
+          <strong className="chat-name">AI</strong>
+          <ChatAnswer text={answer.answer}/><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
+          {answer.metadata?.synthesis && <details className="chat-synthesis"><summary>Kiểm chứng chi tiết · {answer.metadata.synthesis.claims.length} ý</summary><section className="synthesis" aria-label="Dẫn chứng cho câu trả lời">
             <div className="synthesis-heading"><h3>Kiểm chứng · {answer.metadata.synthesis.claims.length} ý</h3><small>{answer.metadata.synthesis.status === 'supported' ? 'Đủ bằng chứng' : 'Chưa đủ bằng chứng'}</small></div>
             {answer.metadata.synthesis.claims.map(claim => {
               const synthesis = answer.metadata!.synthesis!;
@@ -335,27 +403,118 @@ export default function App() {
                 </div>)}</div>}
                 {sources.length > 0 && <div className="source-links">{sources.map((source, index) => {
                   const exists = answer.evidence.some(item => item.evidence_id === source.evidence_id && (!source.document_id || item.document_id === source.document_id));
-                  return <button key={`${source.evidence_id}:${source.row_index ?? 'e'}:${source.column_index ?? 'e'}:${index}`} disabled={!exists} onClick={() => locateSource(source)}>
+                  return <button key={`${source.evidence_id}:${source.row_index ?? 'e'}:${source.column_index ?? 'e'}:${index}`} disabled={!exists} onClick={() => locateSource(answer, source)}>
                     Trang {source.page ?? '–'}{source.header ? ` · ${source.header}` : ''}{source.raw_value ? ` · ${source.raw_value}` : ''}
                   </button>;
                 })}</div>}
               </article>;
             })}
-          </section>}
-          {citedEvidence.length > 0 && <section aria-label="Bằng chứng được trích dẫn">
-            <h3>Bằng chứng được dùng · {citedEvidence.length}</h3>
+          </section></details>}
+          {citedEvidence.length > 0 && <section className="chat-sources" aria-label="Bằng chứng được trích dẫn">
+            <h3>Nguồn tham khảo ({citedEvidence.length})</h3>
             {citedEvidence.map(renderEvidence)}
           </section>}
           {additionalEvidence.length > 0 && <details className="retrieval-extra">
             <summary>Ngữ cảnh truy xuất thêm · {additionalEvidence.length}</summary>
             <p className="subtle">Các đoạn này được tìm thấy khi truy xuất nhưng chưa được xác nhận là nguồn cho câu trả lời.</p>
             {additionalEvidence.map(renderEvidence)}
-          </details>}</>}
-        {highlight && <section className="evidence-detail"><h3>{typeLabels[highlight.type] || highlight.type} · trang {highlight.page}</h3>
+          </details>}
+          <div className="chat-actions">
+            <button type="button" title="Sao chép câu trả lời" onClick={async () => {
+              try { await navigator.clipboard.writeText(answer.answer); setCopiedId(turn.query_id); }
+              catch { setError('Không sao chép được câu trả lời.'); }
+            }}><ChatIcon kind="copy"/>{copiedId === turn.query_id ? 'Đã sao chép' : 'Sao chép'}</button>
+            <button type="button" onClick={() => onSaveAnswer({
+              title: turn.question.trim().slice(0, 160) || 'Câu trả lời đã lưu',
+              content: `${answer.answer}\n\nTài liệu: ${selected?.title || ''}\nTrang nguồn: ${answer.pages.join(', ') || 'Chưa xác định'}`,
+              document_id: selected?.document_id, source_query_id: answer.query_id,
+            })}><ChatIcon kind="note"/>Lưu sổ tay</button>
+          </div>
+        </div>
+      </div>
+    </article>;
+  }
+
+  return <>
+    <div className="legacy-workspace-heading"><div><strong>Không gian tài liệu</strong><span className="subtle">Đọc PDF, hỏi đáp và kiểm tra nguồn.</span></div></div>
+    <nav className="mobile-workspace-nav" aria-label="Chuyển khu vực làm việc">
+      <button type="button" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel('library')}>Tài liệu</button>
+      <button type="button" aria-pressed={mobilePanel === 'viewer'} onClick={() => setMobilePanel('viewer')}>Đọc PDF</button>
+      <button type="button" aria-pressed={mobilePanel === 'conversation'} onClick={() => setMobilePanel('conversation')}>Hỏi đáp</button>
+    </nav>
+    {(uploadProgress !== null || jobId) && <section className="reader-upload-status" aria-label="Tiến độ tài liệu">
+      <div className="reader-upload-title"><strong>{jobProgress?.filename || uploadName || 'Tài liệu đang xử lý'}</strong><small role="status">{busy || 'Đang kết nối backend…'}</small></div>
+      <ol className="reader-upload-steps">{uploadSteps.map((label, index) => <li key={label} data-state={index < currentUploadStep ? 'done' : index === currentUploadStep ? 'current' : 'pending'}><span>{index < currentUploadStep ? '✓' : index + 1}</span>{label}</li>)}</ol>
+      {activeProgress !== null && <div className="reader-upload-meter"><div className="upload-progress-track" role="progressbar" aria-label={uploadProgress !== null ? 'Tiến độ tải file' : 'Tiến độ bước xử lý'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={activeProgress}><div className="upload-progress-fill" style={{width: `${activeProgress}%`}}/></div><small>{activeProgress}%</small></div>}
+      {jobId && jobProgress?.elapsed_seconds !== undefined && <small className="upload-elapsed">{jobProgress.elapsed_seconds} giây</small>}
+      {jobId && <button type="button" onClick={stopTracking}>Đóng theo dõi</button>}
+    </section>}
+    <main className={`workspace workspace-panel-${mobilePanel}`}>
+      <aside className="library">
+        <h2>Tài liệu</h2>
+        {libraryError && <p role="alert" className="error">Không tải được thư viện: {libraryError}</p>}
+        {error && <p role="alert" className="error">{error}</p>}
+        <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
+          <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy || !!jobId || archivedView || externalUploadBusy}
+            onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
+        </label>
+        <p className="subtle">Báo cáo, paper, luận văn và tài liệu kỹ thuật.</p>
+        {!modelRuntime && modelError && <p role="alert" className="error">Không tải được cấu hình model: {modelError}</p>}
+        {modelRuntime && <details className="model-manager">
+          <summary>Mô hình · {modelRuntime.active_profile || 'tùy chỉnh'}</summary>
+          <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
+          <p className="subtle">Visual: <strong>{modelRuntime.visual_embedding_provider}</strong></p>
+          <p className="subtle">VLM: <strong>{modelRuntime.vlm_provider}</strong>{modelRuntime.vlm_model && modelRuntime.vlm_provider !== 'none' ? ` · ${modelRuntime.vlm_model}` : ''}</p>
+          {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
+            <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
+            <p>{profile.description}</p>
+            <button disabled={!!modelBusy || !!modelJobId || profile.id === modelRuntime.active_profile}
+              onClick={() => profile.installed ? void activateProfile(profile.id) : void downloadProfile(profile.id)}>
+              {profile.id === modelRuntime.active_profile ? 'Đang dùng' : profile.installed ? 'Dùng profile' : `Tải ~${profile.download_size_mb} MB`}
+            </button>
+          </div>)}
+          {(modelBusy || modelNotice) && <p className="model-status">{modelBusy || modelNotice}</p>}
+          {modelError && <p className="error">{modelError}</p>}
+        </details>}
+        <input className="search" aria-label="Tìm tài liệu" placeholder="Tìm tên tài liệu…" value={search} onChange={e => setSearch(e.target.value)}/>
+        <div className="library-tabs"><button disabled={!!busy || !!jobId} aria-pressed={!archivedView} onClick={() => setArchivedView(false)}>Thư viện</button><button disabled={!!busy || !!jobId} aria-pressed={archivedView} onClick={() => setArchivedView(true)}>Lưu trữ</button></div>
+        {documents.filter(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))).map(d => <button disabled={!!busy || !!jobId || !!uploadFile} key={d.document_id} className={`document ${selected?.document_id === d.document_id ? 'selected' : ''}`}
+          onClick={() => selectDocument(d)}><strong>{d.title}</strong><small>{d.page_count} trang · {d.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</small></button>)}
+        {!documents.length && <p className="empty">{archivedView ? 'Chưa có tài liệu lưu trữ.' : 'Tải tài liệu đầu tiên để bắt đầu.'}</p>}
+        {documents.length > 0 && !documents.some(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))) && <p className="empty">Không có tài liệu khớp tên.</p>}
+        {selected && <button className="archive-action" disabled={!!busy || !!jobId} onClick={() => void moveDocument()}>{archivedView ? 'Khôi phục tài liệu' : 'Chuyển vào lưu trữ'}</button>}
+      </aside>
+      <section className="viewer" aria-label="Trang tài liệu">
+        <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
+        {(answer || history.length > 0) && <button type="button" className="mobile-return-answer" onClick={() => setMobilePanel('conversation')}>← Quay lại câu trả lời</button>}
+        {selected ? <>
+          <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} defaultZoom={readerZoom} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
+        </> : <div className="empty viewer-empty"><h1>Đọc tài liệu cùng bằng chứng</h1><p>Chọn PDF bên trái. Khi có câu trả lời, bấm vào bằng chứng để xem vùng nguồn.</p></div>}
+      </section>
+      <section className="conversation">
+        <div className="conversation-top"><h2>Hỏi đáp AI</h2><p className="subtle">{selected ? selected.title : 'Chọn tài liệu để bắt đầu'}</p>
+          <div className="conversation-tabs" aria-label="Chế độ hỏi đáp"><button type="button" aria-pressed={conversationTab === 'answer'} onClick={() => setConversationTab('answer')}>Hỏi đáp AI</button><button type="button" aria-pressed={conversationTab === 'history'} onClick={() => setConversationTab('history')}>Lịch sử <span>{history.length}</span></button></div></div>
+        <div className="conversation-body" ref={conversationBody}>
+        <div role="status" aria-live="polite">{!jobId && uploadProgress === null ? busy || notice : notice}</div>
+        {warnings.length > 0 && <div className="warning-pages">Trang cần kiểm tra: {warnings.map(n => <button key={n} onClick={() => {setPageNumber(n); setHighlight(null); setMobilePanel('viewer');}}>{n}</button>)}</div>}
+        {error && <p role="alert" className="error">{error}</p>}
+        {conversationTab === 'answer' && !history.length && !pendingPrompt && !busy && <div className="conversation-empty"><span aria-hidden="true">?</span><h3>{selected ? 'Bạn muốn tìm hiểu điều gì?' : 'Chưa mở tài liệu'}</h3><p>{selected ? 'Đặt câu hỏi để tìm nội dung và kiểm tra bằng chứng trong PDF.' : 'Mở một PDF từ thư viện hoặc tải tài liệu mới.'}</p></div>}
+        {conversationTab === 'answer' && <>
+          {history.length > visibleTurns && <button type="button" className="chat-older" onClick={() => setVisibleTurns(count => count + 8)}>Xem thêm câu hỏi trước ({history.length - visibleTurns})</button>}
+          {history.slice(0, visibleTurns).reverse().map(renderTurn)}
+          {pendingPrompt && <article className="chat-turn">
+            {renderUserMessage(pendingPrompt)}
+            <div className="chat-assistant"><span className="chat-avatar chat-bot" aria-hidden="true"><ChatIcon kind="bot"/></span><div className="chat-reply"><strong className="chat-name">AI</strong><p className="chat-thinking" role="status"><span/>Đang tìm bằng chứng trong tài liệu…</p></div></div>
+          </article>}
+        </>}
+        {conversationTab === 'answer' && highlight && <section className="evidence-detail"><h3>{typeLabels[highlight.type] || highlight.type} · trang {highlight.page}</h3>
           {highlight.caption && <strong>{highlight.caption}</strong>}<p>{highlight.content || 'Bằng chứng hình ảnh: xem vùng được tô trên PDF.'}</p>
           <button onClick={() => setHighlight(null)}>Đóng chi tiết</button></section>}
-        {selected && <section className="history"><h3>Lịch sử hỏi đáp · {history.length}</h3>{history.length === 0 && <p className="subtle">Chưa có câu hỏi cho tài liệu này.</p>}
-          {history.map(h => <button disabled={!!busy} key={h.query_id} onClick={() => {setQuestion(h.question); setAnswer(h.answer); setHighlight(null);}}><strong>{h.question}</strong><small>{new Date(h.created_at).toLocaleString('vi-VN')}</small></button>)}</section>}
+        {conversationTab === 'history' && <section className="history"><h3>Lịch sử hỏi đáp · {history.length}</h3>{history.length === 0 && <p className="subtle">Chưa có câu hỏi cho tài liệu này.</p>}
+          {history.map(h => <button disabled={!!busy} key={h.query_id} onClick={() => {setAnswer(h.answer); setHighlight(null); setConversationTab('answer'); setVisibleTurns(count => Math.max(count, history.indexOf(h) + 1)); requestChatScroll(h.query_id);}}><strong>{h.question}</strong><small>{new Date(h.created_at).toLocaleString('vi-VN')}</small></button>)}</section>}
+        </div>
+        <form className="conversation-composer" onSubmit={e => {e.preventDefault(); void ask();}}><textarea aria-label="Câu hỏi" placeholder="Đặt câu hỏi về tài liệu…" value={question} onChange={e => setQuestion(e.target.value)} disabled={!!busy || !selected || archivedView} onKeyDown={e => {if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {e.preventDefault(); e.currentTarget.form?.requestSubmit();}}}/>
+          <div className="composer-actions"><small>Enter để gửi · Shift + Enter xuống dòng</small><button type="submit" className="primary" aria-label="Gửi câu hỏi" title="Gửi câu hỏi" disabled={!selected || !question.trim() || !!busy || !!jobId || archivedView}><ChatIcon kind="send"/></button></div></form>
       </section>
     </main>
   </>;

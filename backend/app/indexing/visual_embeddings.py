@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,6 +38,7 @@ class LocalVisionTextEmbedder:
         self._processor_factory = processor_factory
         self._model = None
         self._processor = None
+        self._cached_query = lru_cache(maxsize=64)(self._encode_query_vector)
         if model_factory is None and not self.model_path.exists():
             raise FileNotFoundError(f"Local visual model not found: {self.model_path}")
 
@@ -92,6 +94,9 @@ class LocalVisionTextEmbedder:
         return inputs
 
     def encode_query(self, text: str) -> list[float]:
+        return list(self._cached_query(text))
+
+    def _encode_query_vector(self, text: str) -> tuple[float, ...]:
         import torch
 
         model, processor = self._load()
@@ -112,7 +117,7 @@ class LocalVisionTextEmbedder:
         inputs = self._move(processor(**options))
         with torch.no_grad():
             vector = model.get_text_features(**inputs)
-        return self._normalized(vector)
+        return tuple(self._normalized(vector))
 
     def encode_image(self, image: bytes) -> list[float]:
         import torch

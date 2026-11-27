@@ -22,6 +22,8 @@ from app.reasoning.multimodal_reasoner import (
 from app.reasoning.pipeline import ReasoningPipeline
 from app.reasoning.sufficiency import (
     assess_evidence_sufficiency,
+    compound_clauses,
+    coordinated_action_clauses,
     unsupported_answer,
 )
 from app.reasoning.structured_synthesis import synthesize
@@ -388,17 +390,7 @@ class QueryPipeline:
         # Explicit conjunctions separate independently answerable clauses.
         # Retain the original seeds (including selected tables) and add a bounded
         # number of clause hits before evidence-graph expansion.
-        subqueries = [
-            part.strip()
-            for part in re.split(
-                r",\s*và\s+|;\s*(?:và\s+)?|"
-                r"\s+và\s+(?=(?:[\w-]+\s+){1,3}nào\b)|"
-                r"\s+and\s+(?=(?:which|what|who|where|how)\b)",
-                question,
-                flags=re.IGNORECASE,
-            )
-            if len(part.split()) >= 4
-        ]
+        subqueries = compound_clauses(question)
         if 1 < len(subqueries) <= 3:
             combined = {item["evidence_id"]: item for item in retrieval.evidence}
             for subquery in subqueries:
@@ -687,6 +679,23 @@ class QueryPipeline:
         needs_visual_reasoning = (
             visual_intent or text_support < 0.65
         ) and structured_table_answer is None
+        # Native PDF text can answer coordinated narrative questions even when
+        # a page-render copy has low literal coverage due to paraphrasing.
+        # Actual visual elements and quantitative requests still use the usual path.
+        if (needs_visual_reasoning and not visual_intent and sufficiency["sufficient"]
+                and coordinated_action_clauses(question)
+                and not sufficiency["requested_years"] and not sufficiency["requested_units"]
+                and not sufficiency["comparison_required"]
+                and not any(item.get("type") in VISUAL_EVIDENCE_TYPES - {"page_image"}
+                            for item in answer_evidence)):
+            native_text = [item for item in answer_evidence if item.get("type") == "text"
+                           and "pdf_native:block" in (item.get("source_provenance") or [])]
+            compound = self.generator._compound_answer(question, native_text)
+            if compound and not compound[4]:
+                native_answer = self.generator.generate(question, native_text)
+                if native_answer["grounding_status"] == "grounded" and native_answer["answer"] == compound[0]:
+                    answer = native_answer
+                    needs_visual_reasoning = False
         multimodal_evidence = answer_evidence
         visual_pages = set(requested_pages)
         if (

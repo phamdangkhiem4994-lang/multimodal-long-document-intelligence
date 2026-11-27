@@ -9,6 +9,7 @@ import pymupdf
 
 from .lexical import BM25Index
 from .vector_store import create_vector_store
+from app.ingestion.layout import declared_table_unit
 
 
 class HierarchicalIndexer:
@@ -402,6 +403,35 @@ class HierarchicalIndexer:
                 return dict(item)
         return None
 
+    def _restore_legacy_table_units(self) -> None:
+        """Fill missing native-table units from existing page text without re-embedding."""
+        coordinates = ('x0', 'y0', 'x1', 'y1')
+        for document_id, document in self.documents.items():
+            for page in document.get('pages', []):
+                elements = page.get('elements', [])
+                tables = [item for item in elements
+                          if item.get('type') == 'table'
+                          and 'pdf_native:table' in item.get('provenance', [])
+                          and 'unit' not in (item.get('metadata') or {})
+                          and all(key in (item.get('bbox') or {}) for key in coordinates)]
+                if not tables:
+                    continue
+                lines = [(tuple(item['bbox'][key] for key in coordinates), item.get('content') or '')
+                         for item in elements if 'pdf_native:block' in item.get('provenance', [])
+                         and all(key in (item.get('bbox') or {}) for key in coordinates)]
+                for table in tables:
+                    unit = declared_table_unit(tuple(table['bbox'][key] for key in coordinates), lines)
+                    if not unit:
+                        continue
+                    evidence_id = table.get('element_id')
+                    index_key = self._element_keys.get((document_id, evidence_id))
+                    copies = [table, self.elements.get(index_key), self.visual_elements.get(index_key)]
+                    copies.extend(item for item in document.get('elements', [])
+                                  if item.get('element_id') == evidence_id)
+                    for item in copies:
+                        if item is not None and 'unit' not in (item.get('metadata') or {}):
+                            item['metadata'] = {**(item.get('metadata') or {}), 'unit': unit}
+
     def save(self, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +472,7 @@ class HierarchicalIndexer:
                           vector_store_provider=vector_store_provider)
             for document in payload.get("documents", {}).values():
                 indexer.index(document)
+            indexer._restore_legacy_table_units()
             return indexer
         indexer = cls(embedder=embedder, visual_embedder=visual_embedder,
                       vector_store_provider=vector_store_provider)
@@ -485,6 +516,7 @@ class HierarchicalIndexer:
             indexer.visual_elements = {}
             for document in indexer.documents.values():
                 indexer._index_visual_document(document)
+        indexer._restore_legacy_table_units()
         return indexer
 
     def _hydrate(self, hits: list[dict], k: int, document_id: str | None) -> list[dict]:

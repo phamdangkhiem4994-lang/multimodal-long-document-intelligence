@@ -3,11 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 from time import monotonic
+import sqlite3
+import base64
+import binascii
+import json
 import pymupdf
 from threading import RLock
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Response, BackgroundTasks
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, UploadFile, HTTPException, Response, BackgroundTasks, Depends, Request, Query
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.config import Settings
 from app.reasoning.pipeline import ReasoningPipeline
@@ -16,13 +21,15 @@ from app.reasoning.multimodal_reasoner import create_multimodal_reasoner
 from app.ingestion.pipeline import DocumentIngestionPipeline
 from app.ingestion.ocr import create_ocr
 from app.indexing.indexer import HierarchicalIndexer
-from app.indexing.text_embeddings import create_text_embedder
+from app.indexing.text_embeddings import create_text_embedder, SentenceTransformerTextEmbedder
 from app.indexing.visual_embeddings import create_visual_embedder
 from app.query.pipeline import QueryPipeline
 from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import create_reranker
 from app.runtime.model_manager import ModelManager, ModelNotInstalledError, UnknownProfileError
-from app.models.api import QueryRequest, IngestRequest
+from app.models.api import QueryRequest, IngestRequest, WorkspaceQueryRequest
+from app.reasoning.workspace_synthesis import compare_documents, document_lookup_question
+from app.reasoning.workspace_financial_rows import exact_financial_answer, normalize_financial_comparison, recover_financial_facts
 from app.models.answer import Answer
 from app.models.document import DocumentIR
 from app.api.state import AppState
@@ -149,6 +156,22 @@ application_state.recover_interrupted_jobs()
 processing_lock = RLock()
 model_processing_lock = RLock()
 model_download_jobs: dict[str, dict] = {}
+
+
+def _session_token(request: Request) -> str:
+    scheme, _, token = request.headers.get('authorization', '').partition(' ')
+    return token if scheme.lower() == 'bearer' else request.cookies.get('mldi_session', '')
+
+
+@app.middleware('http')
+async def protect_local_account(request: Request, call_next):
+    # The existing index is shared by a single local account. Preserve the
+    # pre-registration API workflow, but require a session after setup.
+    public = {'/health', '/auth/status', '/auth/register', '/auth/login', '/auth/logout'}
+    if request.url.path.rstrip('/') not in public and application_state.has_account():
+        if application_state.user_for_token(_session_token(request)) is None:
+            return JSONResponse({'detail': 'Vui lòng đăng nhập để truy cập dữ liệu.'}, status_code=401)
+    return await call_next(request)
 
 
 def reset_index(
@@ -457,9 +480,21 @@ def _process_upload(job_id, target):
 
 
 @app.post('/document-jobs', status_code=202)
-async def submit_document(background: BackgroundTasks, file: UploadFile = File(...)):
+async def submit_document(background: BackgroundTasks, file: UploadFile = File(...),
+                          request_id: str | None = Query(default=None, pattern=r'^[0-9a-f]{32}$')):
+    if request_id:
+        existing = application_state.job(request_id)
+        if existing is not None:
+            return existing
     target = await _save_upload(file)
-    job = {'job_id': uuid4().hex, 'filename': target.name, 'stage': 'queued'}
+    # Another request with the same ID may have completed while reading the file.
+    if request_id:
+        existing = application_state.job(request_id)
+        if existing is not None:
+            target.unlink()
+            target.parent.rmdir()
+            return existing
+    job = {'job_id': request_id or uuid4().hex, 'filename': target.name, 'stage': 'queued'}
     application_state.save_job(job)
     background.add_task(_process_upload, job['job_id'], target)
     return job
@@ -620,6 +655,10 @@ def index_document(payload: dict) -> dict:
 
 @app.post("/query", response_model=Answer)
 def query(payload: QueryRequest) -> dict:
+    return _query_answer(payload)
+
+
+def _query_answer(payload: QueryRequest, history_question: str | None = None, comparison_question: str | None = None) -> dict:
     if payload.document_id:
         _document(payload.document_id)
         if payload.document_id in application_state.archived():
@@ -627,15 +666,21 @@ def query(payload: QueryRequest) -> dict:
     elif application_state.archived():
         raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
     with processing_lock:
-        result = QueryPipeline(
-            HybridRetrievalService(indexer, reranker=configured_reranker),
-            multimodal_reasoner=configured_multimodal_reasoner,
-        ).run(
-            payload.question, document_id=payload.document_id,
-            top_k=payload.top_k, claims=payload.claims,
-        )
+        result = None
+        if payload.document_id and not payload.claims:
+            result = exact_financial_answer(comparison_question or payload.question,
+                                            _document(payload.document_id), indexer.elements.values(),
+                                            allow_single_period=bool(comparison_question and comparison_question != payload.question))
+        if result is None:
+            result = QueryPipeline(
+                HybridRetrievalService(indexer, reranker=configured_reranker),
+                multimodal_reasoner=configured_multimodal_reasoner,
+            ).run(
+                payload.question, document_id=payload.document_id,
+                top_k=payload.top_k, claims=payload.claims,
+            )
     if payload.document_id:
-        application_state.add_answer(payload.document_id, payload.question, result)
+        application_state.add_answer(payload.document_id, history_question or payload.question, result)
     return result
 
 
@@ -648,3 +693,378 @@ def ingest_and_index(payload: IngestRequest) -> dict:
 def ingest(payload: IngestRequest) -> dict:
     """Parse a local PDF into a provenance-preserving document IR."""
     return _parse(payload.path)
+
+
+def _require_user(request: Request) -> dict:
+    user = application_state.user_for_token(_session_token(request))
+    if user is None:
+        raise HTTPException(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.')
+    return user
+
+
+def _valid_email(value: str) -> bool:
+    import re
+    return bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value.strip()))
+
+
+@app.get('/auth/status')
+def auth_status(request: Request):
+    user = application_state.user_for_token(_session_token(request))
+    return {'has_account': application_state.has_account(), 'authenticated': user is not None, 'user': user}
+
+
+@app.post('/auth/register', status_code=201)
+def register(payload: dict, response: Response, request: Request):
+    email = str(payload.get('email', '')).strip()
+    display_name = str(payload.get('display_name', '')).strip()
+    password = str(payload.get('password', ''))
+    if not _valid_email(email):
+        raise HTTPException(422, 'Email không hợp lệ.')
+    if len(display_name) < 2 or len(display_name) > 80:
+        raise HTTPException(422, 'Tên hiển thị cần từ 2 đến 80 ký tự.')
+    if len(password) < 8:
+        raise HTTPException(422, 'Mật khẩu cần có ít nhất 8 ký tự.')
+    try:
+        application_state.create_account(email, display_name, password)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    session = application_state.create_session(email, password)
+    _set_session_cookie(response, request, session['token'])
+    return session
+
+
+@app.post('/auth/login')
+def login(payload: dict, response: Response, request: Request):
+    session = application_state.create_session(
+        str(payload.get('email', '')), str(payload.get('password', '')),
+    )
+    if session is None:
+        raise HTTPException(401, 'Email hoặc mật khẩu chưa chính xác.')
+    _set_session_cookie(response, request, session['token'])
+    return session
+
+
+def _set_session_cookie(response: Response, request: Request, token: str):
+    response.set_cookie('mldi_session', token, httponly=True, samesite='strict',
+                        secure=request.url.scheme == 'https', max_age=30 * 86400)
+
+
+@app.post('/auth/logout')
+def logout(request: Request, response: Response):
+    application_state.delete_session(_session_token(request))
+    response.delete_cookie('mldi_session')
+    return {'status': 'signed_out'}
+
+
+@app.get('/profile')
+def get_profile(user: dict = Depends(_require_user)):
+    return user
+
+
+@app.put('/profile')
+def update_profile(payload: dict, user: dict = Depends(_require_user)):
+    email = str(payload.get('email', '')).strip()
+    display_name = str(payload.get('display_name', '')).strip()
+    if not _valid_email(email):
+        raise HTTPException(422, 'Email không hợp lệ.')
+    if len(display_name) < 2 or len(display_name) > 80:
+        raise HTTPException(422, 'Tên hiển thị cần từ 2 đến 80 ký tự.')
+    bio = payload.get('bio')
+    avatar = payload.get('avatar')
+    if bio is not None and (not isinstance(bio, str) or len(bio) > 300):
+        raise HTTPException(422, 'Giới thiệu tối đa 300 ký tự.')
+    if avatar is not None:
+        if not isinstance(avatar, str) or len(avatar) > 180000:
+            raise HTTPException(422, 'Ảnh đại diện quá lớn.')
+        if avatar:
+            prefix = 'data:image/jpeg;base64,'
+            try:
+                if not avatar.startswith(prefix):
+                    raise ValueError('Invalid image type')
+                raw = base64.b64decode(avatar[len(prefix):], validate=True)
+                if not raw.startswith(b'\xff\xd8\xff'):
+                    raise ValueError('Invalid JPEG')
+                with pymupdf.open(stream=raw, filetype='jpeg') as image:
+                    rect = image[0].rect
+                    if max(rect.width, rect.height) > 512:
+                        raise ValueError('Image too large')
+            except (ValueError, RuntimeError, binascii.Error) as exc:
+                raise HTTPException(422, 'Ảnh đại diện JPEG không hợp lệ.') from exc
+    try:
+        updated = application_state.update_profile(user['user_id'], email, display_name, bio, avatar)
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, 'Email này đã được sử dụng.') from exc
+    return updated
+
+
+@app.put('/profile/password')
+def update_profile_password(payload: dict, user: dict = Depends(_require_user)):
+    current_password = str(payload.get('current_password', ''))
+    new_password = str(payload.get('new_password', ''))
+    if len(new_password) < 8:
+        raise HTTPException(422, 'Mật khẩu mới cần có ít nhất 8 ký tự.')
+    if not application_state.update_password(user['user_id'], current_password, new_password):
+        raise HTTPException(400, 'Mật khẩu hiện tại chưa chính xác.')
+    return {'status': 'password_updated'}
+
+
+@app.get('/settings')
+def get_settings(user: dict = Depends(_require_user)):
+    return application_state.settings(user['user_id'])
+
+
+@app.put('/settings')
+def update_settings(payload: dict, user: dict = Depends(_require_user)):
+    allowed = {'language', 'theme', 'default_top_k', 'auto_save_notes', 'reader_zoom', 'restore_reading_page', 'note_sort'}
+    values = {key: value for key, value in payload.items() if key in allowed}
+    if 'language' in values and values['language'] not in ('vi', 'en'):
+        raise HTTPException(422, 'Ngôn ngữ không được hỗ trợ.')
+    if 'theme' in values and values['theme'] not in ('light', 'dark', 'system'):
+        raise HTTPException(422, 'Giao diện không được hỗ trợ.')
+    if 'default_top_k' in values and (type(values['default_top_k']) is not int or not 1 <= values['default_top_k'] <= 20):
+        raise HTTPException(422, 'Số lượng kết quả cần nằm trong khoảng 1 đến 20.')
+    if 'auto_save_notes' in values and not isinstance(values['auto_save_notes'], bool):
+        raise HTTPException(422, 'Giá trị tự động lưu sổ tay không hợp lệ.')
+    if 'reader_zoom' in values and (type(values['reader_zoom']) is not int or values['reader_zoom'] not in range(50, 251, 25)):
+        raise HTTPException(422, 'Mức phóng to không hợp lệ.')
+    if 'restore_reading_page' in values and not isinstance(values['restore_reading_page'], bool):
+        raise HTTPException(422, 'Tùy chọn khôi phục trang không hợp lệ.')
+    if 'note_sort' in values and values['note_sort'] not in ('recent', 'oldest', 'title'):
+        raise HTTPException(422, 'Cách sắp xếp không hợp lệ.')
+    return application_state.save_settings(user['user_id'], values)
+
+
+@app.get('/settings/storage')
+def storage_usage(user: dict = Depends(_require_user)):
+    def size(path):
+        try:
+            return path.stat().st_size if path and path.is_file() else 0
+        except OSError:
+            return 0
+
+    with processing_lock:
+        sources = {Path(doc['source_path']).resolve() for doc in indexer.documents.values() if doc.get('source_path')}
+        pdf_bytes = sum(size(path) for path in sources)
+        index_bytes = size(index_file)
+    return {'pdf_bytes': pdf_bytes, 'index_bytes': index_bytes, 'database_bytes': size(application_state.path)}
+
+
+@app.get('/workspaces')
+def list_workspaces(user: dict = Depends(_require_user)):
+    return application_state.workspaces(user['user_id'])
+
+
+@app.post('/workspaces', status_code=201)
+def create_workspace(payload: dict, user: dict = Depends(_require_user)):
+    name = str(payload.get('name', '')).strip()
+    description = str(payload.get('description', '')).strip()
+    if not 2 <= len(name) <= 100:
+        raise HTTPException(422, 'Tên workspace cần từ 2 đến 100 ký tự.')
+    if len(description) > 500:
+        raise HTTPException(422, 'Mô tả workspace tối đa 500 ký tự.')
+    return application_state.create_workspace(user['user_id'], name, description)
+
+
+@app.get('/workspaces/{workspace_id}')
+def get_workspace(workspace_id: str, user: dict = Depends(_require_user)):
+    workspace = application_state.workspace(user['user_id'], workspace_id)
+    if workspace is None:
+        raise HTTPException(404, 'Không tìm thấy workspace.')
+    workspace['documents'] = [
+        {'document_id': identity, 'title': _document(identity).get('title', identity)}
+        for identity in workspace['document_ids'] if identity in indexer.documents
+    ]
+    return workspace
+
+
+def _workspace_query_documents(workspace_id: str, payload: WorkspaceQueryRequest, user: dict) -> list[str]:
+    workspace = get_workspace(workspace_id, user)
+    identities = list(dict.fromkeys(payload.document_ids))
+    if not set(identities).issubset(workspace['document_ids']):
+        raise HTTPException(422, 'Chỉ có thể hỏi các tài liệu thuộc workspace.')
+    for identity in identities:
+        _document(identity)
+        if identity in application_state.archived():
+            raise HTTPException(409, 'Khôi phục tài liệu trước khi đặt câu hỏi.')
+    return identities
+
+
+def _workspace_document_result(identity: str, payload: WorkspaceQueryRequest, lookup: str, comparison_question: str | None = None) -> dict:
+    try:
+        answer = _query_answer(QueryRequest(question=lookup, document_id=identity,
+                                            top_k=payload.top_k, claims=payload.claims),
+                               history_question=payload.question, comparison_question=comparison_question)
+        return {'document_id': identity, 'answer': Answer.model_validate(answer).model_dump(mode='json')}
+    except HTTPException as exc:
+        return {'document_id': identity, 'error': str(exc.detail)}
+    except Exception:
+        return {'document_id': identity, 'error': 'Không thể tra cứu tài liệu này.'}
+
+
+def _workspace_synthesis(payload: WorkspaceQueryRequest, results: list[dict], comparison_question: str | None = None) -> dict:
+    with processing_lock:
+        encode_documents = (configured_embedder.encode_documents
+                            if isinstance(configured_embedder, SentenceTransformerTextEmbedder) else None)
+        return compare_documents(results, encode_documents, fallback_facts=lambda identity, evidence:
+            recover_financial_facts(comparison_question or payload.question, _document(identity).get('source_path'), evidence))
+
+
+def _workspace_lookup(payload: WorkspaceQueryRequest, identities: list[str]) -> tuple[str, str]:
+    if len(identities) <= 1 or payload.claims:
+        return payload.question, payload.question
+    comparison = normalize_financial_comparison(payload.question, [indexer.documents.get(identity, {}) for identity in identities])
+    return document_lookup_question(comparison), comparison
+
+
+@app.post('/workspaces/{workspace_id}/query')
+def query_workspace(workspace_id: str, payload: WorkspaceQueryRequest, user: dict = Depends(_require_user)):
+    identities = _workspace_query_documents(workspace_id, payload, user)
+    lookup, comparison = _workspace_lookup(payload, identities)
+    results = [_workspace_document_result(identity, payload, lookup, comparison) for identity in identities]
+    return {'results': results, 'synthesis': _workspace_synthesis(payload, results, comparison)}
+
+
+@app.post('/workspaces/{workspace_id}/query/stream')
+def stream_workspace_query(workspace_id: str, payload: WorkspaceQueryRequest, request: Request,
+                           user: dict = Depends(_require_user)):
+    identities = _workspace_query_documents(workspace_id, payload, user)
+    lookup, comparison = _workspace_lookup(payload, identities)
+
+    def line(event: dict) -> str:
+        return json.dumps(event, ensure_ascii=False) + '\n'
+
+    async def events():
+        results = []
+        total = len(identities)
+        for index, identity in enumerate(identities):
+            if await request.is_disconnected():
+                return
+            yield line({'type': 'progress', 'stage': 'querying', 'document_id': identity,
+                        'completed': index, 'total': total})
+            if await request.is_disconnected():
+                return
+            result = await run_in_threadpool(_workspace_document_result, identity, payload, lookup, comparison)
+            results.append(result)
+            yield line({'type': 'result', 'result': result})
+        if await request.is_disconnected():
+            return
+        yield line({'type': 'progress', 'stage': 'synthesizing', 'completed': total, 'total': total})
+        if await request.is_disconnected():
+            return
+        try:
+            synthesis = await run_in_threadpool(_workspace_synthesis, payload, results, comparison)
+            yield line({'type': 'complete', 'synthesis': synthesis})
+        except Exception:
+            yield line({'type': 'error', 'error': 'Không thể tổng hợp kết quả đối chiếu.'})
+
+    return StreamingResponse(events(), media_type='application/x-ndjson',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+@app.put('/workspaces/{workspace_id}')
+def update_workspace(workspace_id: str, payload: dict, user: dict = Depends(_require_user)):
+    name = str(payload.get('name', '')).strip()
+    description = str(payload.get('description', '')).strip()
+    if not 2 <= len(name) <= 100:
+        raise HTTPException(422, 'Tên workspace cần từ 2 đến 100 ký tự.')
+    if len(description) > 500:
+        raise HTTPException(422, 'Mô tả workspace tối đa 500 ký tự.')
+    workspace = application_state.update_workspace(user['user_id'], workspace_id, name, description)
+    if workspace is None:
+        raise HTTPException(404, 'Không tìm thấy workspace.')
+    return workspace
+
+
+@app.delete('/workspaces/{workspace_id}')
+def delete_workspace(workspace_id: str, user: dict = Depends(_require_user)):
+    if not application_state.delete_workspace(user['user_id'], workspace_id):
+        raise HTTPException(404, 'Không tìm thấy workspace.')
+    return {'status': 'deleted'}
+
+
+@app.post('/workspaces/{workspace_id}/documents/{document_id}')
+def add_workspace_document(workspace_id: str, document_id: str, user: dict = Depends(_require_user)):
+    _document(document_id)
+    if not application_state.attach_document(user['user_id'], workspace_id, document_id):
+        raise HTTPException(404, 'Không tìm thấy workspace.')
+    return application_state.workspace(user['user_id'], workspace_id)
+
+
+@app.delete('/workspaces/{workspace_id}/documents/{document_id}')
+def remove_workspace_document(workspace_id: str, document_id: str, user: dict = Depends(_require_user)):
+    if not application_state.detach_document(user['user_id'], workspace_id, document_id):
+        raise HTTPException(404, 'Không tìm thấy tài liệu trong workspace.')
+    return application_state.workspace(user['user_id'], workspace_id)
+
+
+@app.get('/knowledge')
+def list_knowledge(search: str = '', user: dict = Depends(_require_user)):
+    return application_state.knowledge_entries(user['user_id'], search)
+
+
+@app.post('/knowledge', status_code=201)
+def create_knowledge(payload: dict, user: dict = Depends(_require_user)):
+    title = str(payload.get('title', '')).strip()
+    content = str(payload.get('content', '')).strip()
+    document_id = payload.get('document_id')
+    source_query_id = payload.get('source_query_id')
+    if not title or len(title) > 160:
+        raise HTTPException(422, 'Tiêu đề cần từ 1 đến 160 ký tự.')
+    if not content or len(content) > 30000:
+        raise HTTPException(422, 'Nội dung cần từ 1 đến 30.000 ký tự.')
+    if document_id:
+        _document(str(document_id))
+    return application_state.create_knowledge_entry(
+        user['user_id'], title, content, str(document_id) if document_id else None,
+        str(source_query_id) if source_query_id else None,
+    )
+
+
+@app.put('/knowledge/{entry_id}')
+def update_knowledge(entry_id: str, payload: dict, user: dict = Depends(_require_user)):
+    title = str(payload.get('title', '')).strip()
+    content = str(payload.get('content', '')).strip()
+    if not title or len(title) > 160 or not content or len(content) > 30000:
+        raise HTTPException(422, 'Tiêu đề hoặc nội dung sổ tay không hợp lệ.')
+    entry = application_state.update_knowledge_entry(user['user_id'], entry_id, title, content)
+    if entry is None:
+        raise HTTPException(404, 'Không tìm thấy mục sổ tay.')
+    return entry
+
+
+@app.delete('/knowledge/{entry_id}')
+def delete_knowledge(entry_id: str, user: dict = Depends(_require_user)):
+    if not application_state.delete_knowledge_entry(user['user_id'], entry_id):
+        raise HTTPException(404, 'Không tìm thấy mục sổ tay.')
+    return {'status': 'deleted'}
+
+
+@app.get('/history')
+def list_all_history(search: str = '', limit: int = Query(default=100, ge=1, le=500), user: dict = Depends(_require_user)):
+    items = application_state.all_history(search, limit)
+    for item in items:
+        document = indexer.documents.get(item['document_id']) if item['document_id'] else None
+        item['document_title'] = document.get('title', item['document_id']) if document else 'Tài liệu đã bị xóa'
+    return items
+
+
+@app.get('/dashboard')
+def dashboard(user: dict = Depends(_require_user)):
+    counts = application_state.dashboard_counts(user['user_id'])
+    documents = list_documents(False)
+    archived_documents = list_documents(True)
+    recent_history = application_state.all_history(limit=5)
+    for item in recent_history:
+        document = indexer.documents.get(item['document_id']) if item['document_id'] else None
+        item['document_title'] = document.get('title', item['document_id']) if document else 'Tài liệu đã bị xóa'
+    return {
+        'metrics': {
+            'documents': len(documents),
+            'archived_documents': len(archived_documents),
+            **counts,
+        },
+        'recent_documents': documents[:5],
+        'recent_workspaces': application_state.workspaces(user['user_id'])[:4],
+        'recent_knowledge': application_state.knowledge_entries(user['user_id'])[:4],
+        'recent_history': recent_history,
+    }

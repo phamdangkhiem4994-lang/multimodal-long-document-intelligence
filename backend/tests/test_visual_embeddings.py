@@ -36,6 +36,7 @@ def test_siglip_pooler_outputs_are_shared_normalized_image_and_text_vectors(tmp_
             return SimpleNamespace(pooler_output=torch.tensor([[3.0, 4.0]]))
 
         def get_text_features(self, **kwargs):
+            text_calls.append(1)
             return SimpleNamespace(pooler_output=torch.tensor([[4.0, 3.0]]))
 
     class FakeProcessor:
@@ -47,6 +48,7 @@ def test_siglip_pooler_outputs_are_shared_normalized_image_and_text_vectors(tmp_
                 self.text_padding = padding
             return {}
 
+    text_calls = []
     processor = FakeProcessor()
     embedder = create_visual_embedder("siglip", model_path=tmp_path)
     embedder._model_factory = lambda *args, **kwargs: FakeSiglip()
@@ -61,6 +63,9 @@ def test_siglip_pooler_outputs_are_shared_normalized_image_and_text_vectors(tmp_
     assert np.allclose(text_vector, [0.8, 0.6])
     assert len(image_vector) == len(text_vector) == 2
     assert processor.text_padding == "max_length"
+    text_vector[0] = 99
+    assert np.allclose(embedder.encode_query("a white square"), [0.8, 0.6])
+    assert text_calls == [1]
 
 
 def test_siglip_truncates_long_queries_to_model_text_limit(tmp_path):

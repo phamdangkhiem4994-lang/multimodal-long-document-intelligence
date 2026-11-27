@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from .sufficiency import compound_clauses, coordinated_action_clauses, action_clause_supported
 from .answer_selection import (
     entity_percentage_request,
     focus_tokens,
@@ -11,6 +12,7 @@ from .answer_selection import (
     select_percentage_point_difference,
     select_table_growth,
     select_year_cells,
+    select_year_row,
     span_matches_constraints,
 )
 
@@ -212,6 +214,61 @@ class GroundedAnswerGenerator:
             if years and preceding:
                 ids.insert(0, preceding["evidence_id"])
             return f"{requested.capitalize()}: {match[1]} tỷ đồng.", list(dict.fromkeys(ids))
+        return None
+
+    @staticmethod
+    def _split_emissions_fact(query: str, evidence: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """Recover an explicit quantity whose unit wraps onto the next PDF line."""
+        def signature(subject: str) -> list[str]:
+            subject = re.sub(r"phạm vi\s+([12])\s+và\s+([12])\b", r"phạm vi \1 và phạm vi \2", subject.casefold())
+            subject = re.sub(r"\btổng lượng\b", "tổng", subject)
+            return sorted(token for token in re.findall(r"\w+", subject)
+                          if token not in {"của", "theo", "và", "năm", "là", "đạt", "vào", "trong", "có"})
+
+        question = re.sub(r"\s+", " ", query).strip().casefold().rstrip("? .")
+        requested = re.search(r"\bbao nhiêu(?:\s+(?:t|kg|kt|mt)\s*co[2₂]e)?$", question)
+        if not requested or "khí nhà kính" not in question or "tổng" not in question:
+            return None
+        subject = question[:requested.start()].strip()
+        if len(re.findall(r"\b(?:19|20)\d{2}\b", subject)) != 1:
+            return None
+        wanted = signature(subject)
+        if wanted.count("phạm") != 2 or wanted.count("vi") != 2 or "1" not in wanted or "2" not in wanted:
+            return None
+        requested_unit = re.search(r"(?:kg|kt|mt|t)\s*co[2₂]e$", requested[0], re.I)
+        matches = []
+        for item in evidence:
+            if item.get("type") not in {"text", "paragraph"}:
+                continue
+            text = re.sub(r"\s+", " ", item.get("content") or "").strip()
+            quantity = re.fullmatch(r"(.+?)\s+(?:là|đạt)\s+(\d[\d.,]*\d|\d)", text, re.I)
+            if not quantity or signature(quantity[1]) != wanted:
+                continue
+            block = re.fullmatch(r"(.+:block:)(\d+)", item.get("evidence_id") or "")
+            box = item.get("bbox")
+            if not block or not box or not item.get("document_id"):
+                continue
+            next_id = f"{block[1]}{int(block[2]) + 1}"
+            for following in evidence:
+                if (following.get("evidence_id") != next_id
+                        or following.get("page") != item.get("page")
+                        or following.get("document_id") != item.get("document_id")
+                        or following.get("type") not in {"text", "paragraph"}):
+                    continue
+                next_box = following.get("bbox")
+                if not next_box:
+                    continue
+                height = max(box["y1"] - box["y0"], 1)
+                gap = next_box["y0"] - box["y1"]
+                if abs(box["x0"] - next_box["x0"]) > height or not -height / 2 <= gap <= height:
+                    continue
+                unit = re.match(r"\s*((?:kg|t|kt|Mt)\s*CO[2₂]e)(?!\w)(?!\s*/)", following.get("content") or "", re.I)
+                if unit:
+                    if requested_unit and re.sub(r"\s+", "", requested_unit[0].casefold().replace("₂", "2")) != re.sub(r"\s+", "", unit[1].casefold().replace("₂", "2")):
+                        continue
+                    matches.append((f"{text} {unit[1]}.", [item["evidence_id"], next_id]))
+        if len({answer for answer, _ in matches}) == 1:
+            return matches[0]
         return None
 
     @staticmethod
@@ -454,18 +511,7 @@ class GroundedAnswerGenerator:
 
     @staticmethod
     def _compound_clauses(query: str) -> list[str]:
-        clauses = [
-            part.strip()
-            for part in re.split(
-                r",\s*và\s+|;\s*(?:và\s+)?|"
-                r"\s+và\s+(?=(?:[\w-]+\s+){1,3}nào\b)|"
-                r"\s+and\s+(?=(?:which|what|who|where|how)\b)",
-                query,
-                flags=re.IGNORECASE,
-            )
-            if len(part.split()) >= 4
-        ]
-        return clauses if 1 < len(clauses) <= 3 else []
+        return compound_clauses(query)
 
     @staticmethod
     def _prefers_explicit_baseline_endpoints(query: str) -> bool:
@@ -720,6 +766,18 @@ class GroundedAnswerGenerator:
         matches.sort(reverse=True)
         return matches[0][2]
 
+    @classmethod
+    def _unrelated_date_header(cls, query: str, span: str) -> bool:
+        # A short running header with a date can match an incidental acronym.
+        # Keep headers available for date and location questions.
+        if cls._asks_for_locator(query) or cls._tokens(query) & {'date', 'ngày', 'tháng', 'when'}:
+            return False
+        query_words = focus_tokens(query)
+        span_words = focus_tokens(span)
+        has_date = re.search(r'\b\d{1,2}[-/.\u00ad]\d{1,2}[-/.\u00ad](?:19|20)\d{2}\b', span)
+        return bool(has_date and len(span_words) <= 2 and len(query_words) >= 3
+                    and len(query_words & span_words) <= 1)
+
     def _best_matching_span_candidate(
         self,
         query: str,
@@ -734,7 +792,7 @@ class GroundedAnswerGenerator:
             base_score = float(item.get("score", 0.0) or 0.0)
             source_text = item.get("content", "") or item.get("caption", "")
             for span in self._candidate_spans(source_text):
-                if not span_matches_constraints(query, span, item):
+                if not span_matches_constraints(query, span, item) or self._unrelated_date_header(query, span):
                     continue
                 span_tokens = self._tokens(span)
                 overlap_count = len(query_tokens & span_tokens)
@@ -840,6 +898,8 @@ class GroundedAnswerGenerator:
             if candidate is None:
                 return None
             evidence_id, span = candidate
+            if clauses == coordinated_action_clauses(query) and not action_clause_supported(clause, span):
+                return None
             selected.append((evidence_id, self._trim_compound_claim_span(clause, span)))
 
         spans: list[str] = []
@@ -927,9 +987,10 @@ class GroundedAnswerGenerator:
         if enumeration:
             answer, answer_ids = enumeration
         else:
-            financial_fact = self._financial_narrative_fact(query, evidence)
-            if financial_fact:
-                answer, answer_ids = financial_fact
+            narrative_fact = (self._split_emissions_fact(query, evidence)
+                              or self._financial_narrative_fact(query, evidence))
+            if narrative_fact:
+                answer, answer_ids = narrative_fact
         if not answer:
             answer = self._answer_yes_no_from_dialogue(query, evidence) or ""
         if not answer:
@@ -966,6 +1027,7 @@ class GroundedAnswerGenerator:
         if not answer:
             table_answer = (select_entity_percentage_cells(query, evidence)
                             or select_year_cells(query, evidence)
+                            or select_year_row(query, evidence)
                             or select_metric_row(query, evidence))
             if table_answer:
                 answer, evidence_id, selected_cells = table_answer
@@ -982,12 +1044,17 @@ class GroundedAnswerGenerator:
                               if answer in self._candidate_spans(item.get('content', '') or item.get('caption', ''))][:1]
 
         if not answer and not entity_percentage_request(query):
-            snippets = [
-                item.get("content", "") or item.get("caption", "")
-                for item in evidence[:3]
-                if span_matches_constraints(query, item.get('content', '') or item.get('caption', ''), item)
-            ]
-            answer = " ".join(snippets).strip()
+            wanted = focus_tokens(query)
+            snippets = []
+            for item in evidence[:3]:
+                snippet = (item.get("content", "") or item.get("caption", "")).strip()
+                if not wanted & focus_tokens(snippet):
+                    continue
+                if not span_matches_constraints(query, snippet, item) or self._unrelated_date_header(query, snippet):
+                    continue
+                snippets.append(snippet)
+                answer_ids.append(item['evidence_id'])
+            answer = " ".join(snippets)
 
         if answer and not self._answer_matches_requested_shape(query, answer):
             answer = ""

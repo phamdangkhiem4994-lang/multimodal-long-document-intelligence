@@ -10,10 +10,11 @@ import { pdfMatchingSpanIndices, pdfTextMatches } from './pdfSearch';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
-interface Props { document: DocumentSummary; pageNumber: number; highlight: Evidence | null; onPage: (n: number) => void }
-export default function PDFViewer({document, pageNumber, highlight, onPage}: Props) {
+interface Props { document: DocumentSummary; pageNumber: number; highlight: Evidence | null; onPage: (n: number) => void; defaultZoom: number }
+export default function PDFViewer({document, pageNumber, highlight, onPage, defaultZoom}: Props) {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(defaultZoom / 100);
+  useEffect(() => setZoom(defaultZoom / 100), [defaultZoom, document.document_id]);
   const [fitWidth, setFitWidth] = useState(600);
   const [dimensions, setDimensions] = useState({width: 600, height: 800, sourceWidth:600, sourceHeight:800});
   const [rendered, setRendered] = useState(false);

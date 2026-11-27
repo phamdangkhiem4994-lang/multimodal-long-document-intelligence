@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -55,6 +56,7 @@ class SentenceTransformerTextEmbedder:
         )
         self._model_factory = model_factory
         self._model = None
+        self._cached_query = lru_cache(maxsize=64)(self._encode_query_vector)
         if model_factory is None and not self.model_path.exists():
             raise FileNotFoundError(f"Local embedding model not found: {self.model_path}")
 
@@ -102,8 +104,11 @@ class SentenceTransformerTextEmbedder:
             raise ValueError("Text model returned an invalid embedding batch")
         return values.tolist()
 
+    def _encode_query_vector(self, text: str) -> tuple[float, ...]:
+        return tuple(self._encode_text(text))
+
     def encode_query(self, text: str) -> list[float]:
-        return self._encode_text(f"{self.query_prefix}{text}")
+        return list(self._cached_query(f"{self.query_prefix}{text}"))
 
 
 def create_text_embedder(

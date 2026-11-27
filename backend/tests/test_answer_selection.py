@@ -6,6 +6,26 @@ from app.reasoning.generator import GroundedAnswerGenerator
 from app.retrieval.reranker import CandidateReranker
 
 
+def test_unrelated_dated_header_is_not_a_grounded_answer():
+    evidence = [{'evidence_id': 'header', 'page': 1, 'type': 'text',
+                 'content': 'DACN QA / 08\u00ad10\u00ad2026\n1'}]
+    result = GroundedAnswerGenerator().generate('Workspace upload recovery QA fixture là gì?', evidence)
+    assert result['grounding_status'] == 'unsupported'
+    assert result['metadata']['answer_evidence_ids'] == []
+
+
+def test_unrelated_retrieved_paragraphs_do_not_become_a_grounded_fallback():
+    evidence = [
+        {'evidence_id': 'header', 'page': 1, 'type': 'text',
+         'content': 'DACN QA / 08\u00ad10\u00ad2026\n1'},
+        {'evidence_id': 'body', 'page': 1, 'type': 'text',
+         'content': 'Mục tiêu: Tìm bằng chứng và dẫn nguồn chính xác. Mã hồ sơ: DACN-482.'},
+    ]
+    result = GroundedAnswerGenerator().generate('Workspace upload recovery QA fixture là gì?', evidence)
+    assert result['grounding_status'] == 'unsupported'
+    assert result['metadata']['answer_evidence_ids'] == []
+
+
 def test_borderless_table_preserves_year_columns_and_cell_boxes():
     with pymupdf.open() as document:
         page = document.new_page()
@@ -48,6 +68,35 @@ def test_fact_query_reranking_prefers_data_over_matching_heading():
     ]
     result = CandidateReranker().rerank('What is revenue in 2024?', candidates, 2)
     assert result[0]['evidence_id'] == 't'
+
+
+def test_year_row_lookup_returns_only_requested_value_and_cell():
+    box = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    evidence = [{
+        'evidence_id': 't', 'page': 1, 'type': 'table',
+        'content': 'Year | Revenue\n2024 | 100 million\n2025 | 130 million',
+        'metadata': {'rows': [['Year', 'Revenue'], ['2024', '100 million'], ['2025', '130 million']],
+                     'cell_bboxes': [[None, None], [None, None], [None, box]]},
+    }]
+    result = GroundedAnswerGenerator().generate('Revenue 2025 là bao nhiêu?', evidence)
+    assert result['answer'] == 'Doanh thu năm 2025 là 130 triệu.'
+    assert result['pages'] == [1]
+    assert result['metadata']['answer_evidence_ids'] == ['t']
+    assert result['metadata']['selected_cells'] == [{
+        'evidence_id': 't', 'page': 1, 'row_index': 2, 'column_index': 1,
+        'header': 'Revenue', 'label': '2025', 'value': '130', 'unit': 'million', 'bbox': box,
+    }]
+
+
+def test_year_row_lookup_rejects_conflicts_and_unmatched_scope():
+    from app.reasoning.answer_selection import select_year_row
+
+    first = {'evidence_id': 't', 'page': 1, 'type': 'table', 'metadata': {
+        'rows': [['Year', 'Revenue'], ['2025', '130 million']]}}
+    second = {'evidence_id': 'u', 'page': 2, 'type': 'table', 'metadata': {
+        'rows': [['Year', 'Revenue'], ['2025', '150 million']]}}
+    assert select_year_row('Revenue 2025 là bao nhiêu?', [first, second]) is None
+    assert select_year_row('Doanh thu dịch vụ năm 2025 là bao nhiêu?', [first]) is None
 
 
 def test_generator_prefers_explanatory_body_over_matching_heading():

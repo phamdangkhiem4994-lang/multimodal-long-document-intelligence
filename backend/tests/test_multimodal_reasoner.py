@@ -283,6 +283,31 @@ def test_local_multimodal_reasoner_prefers_focused_chart_over_unrelated_page_ren
     assert result["answer"] == "15,7%"
     assert loaded == ["chart-53"]
     assert backend.images == [b"chart-53"]
+    assert result["pages"] == [53]
+
+
+def test_scanned_chart_percentage_excludes_unrelated_ocr_page():
+    class FakeBackend:
+        def generate(self, *, question, context, images, max_new_tokens):
+            assert "unrelated workflow" not in context
+            assert images == [b"figure-2", b"page-2"]
+            return "40%"
+
+    evidence = [
+        {"evidence_id": "figure-2", "document_id": "scan", "page": 2,
+         "type": "figure", "score": 0.9, "bbox": {"x0": 0, "y0": 0, "x1": 800, "y1": 560}},
+        {"evidence_id": "figure-1", "document_id": "scan", "page": 1,
+         "type": "figure", "score": 0.5, "bbox": {"x0": 0, "y0": 0, "x1": 800, "y1": 560}},
+        {"evidence_id": "page-2", "document_id": "scan", "page": 2,
+         "type": "page_image", "caption": "Trang 2"},
+        {"evidence_id": "ocr-1", "document_id": "scan", "page": 1,
+         "type": "paragraph", "content": "unrelated workflow"},
+    ]
+    reasoner = LocalMultimodalReasoner(FakeBackend(), image_loader=lambda item: item["evidence_id"].encode())
+    result = reasoner.generate("Trong biểu đồ, mục HÌNH chiếm bao nhiêu phần trăm?", evidence)
+    assert result["answer"] == "40%"
+    assert result["pages"] == [2]
+    assert result["metadata"]["answer_evidence_ids"] == ["figure-2", "page-2"]
 
 
 def test_local_multimodal_reasoner_keeps_explicit_figure_target_before_truncation():

@@ -69,6 +69,22 @@ export interface Answer {
   answer: string; grounding_status: string; pages: number[]; evidence: Evidence[];
   query_id?: string | null; metadata?: AnswerMetadata;
 }
+export interface WorkspaceSource { document_id: string; evidence: Evidence[] }
+export interface WorkspaceSynthesis {
+  supported_document_ids: string[]; missing_document_ids: string[];
+  common_statements: {text: string; sources: WorkspaceSource[]}[];
+  related_statements?: {passages: (WorkspaceSource & {text: string})[]}[];
+  comparisons: {metric: string; period: string; unit: string; same_value: boolean; numeric_summary?: {minimum: string; maximum: string; difference: string; minimum_document_ids: string[]; maximum_document_ids: string[]} | null; values: (WorkspaceSource & {value: string; source_refs: SourceRef[]; original_value?: string; original_unit?: string})[]}[];
+}
+export interface WorkspaceQueryResponse {
+  results: {document_id: string; answer?: Answer; error?: string}[];
+  synthesis: WorkspaceSynthesis;
+}
+export type WorkspaceQueryEvent =
+  | {type: 'progress'; stage: 'querying' | 'synthesizing'; document_id?: string; completed: number; total: number}
+  | {type: 'result'; result: WorkspaceQueryResponse['results'][number]}
+  | {type: 'complete'; synthesis: WorkspaceSynthesis}
+  | {type: 'error'; error: string};
 export interface Page { number: number; width: number; height: number }
 export interface UploadResult extends DocumentSummary { warnings: {page: number; metadata: Record<string, unknown>}[] }
 export interface HistoryItem { query_id: string; question: string; answer: Answer; created_at: string }
@@ -91,3 +107,29 @@ export interface ModelActivation {
   active_profile: string; embedding_provider: string; reranker_provider: string;
   visual_embedding_provider: string; vlm_provider: string; reindexed_documents: number;
 }
+export interface UserProfile { user_id: string; email: string; display_name: string; created_at: string; bio: string; avatar: string }
+export interface AuthStatus { has_account: boolean; authenticated: boolean; user: UserProfile | null }
+export interface AuthSession { token: string; user: UserProfile }
+export interface WorkspaceSummary {
+  workspace_id: string; name: string; description: string; created_at: string;
+  updated_at: string; document_count: number;
+}
+export interface WorkspaceDetail extends Omit<WorkspaceSummary, 'document_count'> {
+  document_ids: string[]; documents?: {document_id: string; title: string}[];
+}
+export interface KnowledgeEntry {
+  entry_id: string; title: string; content: string; document_id?: string | null;
+  source_query_id?: string | null; created_at: string; updated_at: string;
+}
+export interface AppSettings {
+  language: 'vi' | 'en'; theme: 'light' | 'dark' | 'system'; default_top_k: number; auto_save_notes: boolean;
+  reader_zoom: number; restore_reading_page: boolean; note_sort: 'recent' | 'oldest' | 'title';
+}
+export interface DashboardData {
+  metrics: {documents: number; archived_documents: number; query_count: number; workspace_count: number; knowledge_count: number};
+  recent_documents: DocumentSummary[];
+  recent_workspaces: WorkspaceSummary[];
+  recent_knowledge: KnowledgeEntry[];
+  recent_history: GlobalHistoryItem[];
+}
+export interface GlobalHistoryItem extends HistoryItem { document_id: string; document_title: string; focus_evidence?: Evidence }

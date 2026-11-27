@@ -3099,6 +3099,48 @@ def test_query_pipeline_skips_multimodal_reasoner_for_text_only_evidence():
     assert result["metadata"]["generator"] == "offline-template"
 
 
+def test_coordinated_actions_answer_both_native_text_passages():
+    class NarrativeRetriever(StaticRetriever):
+        def search(self, query, top_k=5, document_id=None):
+            result = super().search(query, top_k, document_id)
+            result.metadata["visual_intent"] = False
+            return result
+
+    class RefusingReasoner:
+        enabled = True
+        calls = 0
+
+        def generate(self, question, evidence):
+            self.calls += 1
+            return {"answer": "Insufficient evidence.", "evidence": evidence}
+
+    question = "How do daily backups protect research data and help restore files?"
+    for first, second in [
+        ("Regular backups protect important research data from accidental loss.",
+         "Automated daily backups allow a team to restore files after a hardware failure."),
+        ("Frequent backups safeguard valuable research data against accidental deletion.",
+         "Automatic daily backups help researchers recover their files when hardware fails."),
+    ]:
+        native = {
+            "evidence_id": "native-1", "document_id": "research", "page": 1,
+            "type": "text", "content": f"{first}\n{second}", "score": 0.9,
+            "source_provenance": ["pdf_native:block"],
+        }
+        page_image = {**native, "evidence_id": "page-1", "type": "page_image",
+                      "source_provenance": ["visual:page_render"]}
+        reasoner = RefusingReasoner()
+        result = QueryPipeline(NarrativeRetriever([native, page_image]),
+                               multimodal_reasoner=reasoner).run(question)
+        assert result["grounding_status"] == "grounded"
+        assert first in result["answer"] and second in result["answer"]
+        assert result["metadata"]["answer_evidence_ids"] == ["native-1"]
+        assert result["pages"] == [1]
+        assert reasoner.calls == 0
+        missing = QueryPipeline(NarrativeRetriever([{**native, "content": first}])).run(question)
+        assert missing["grounding_status"] == "unsupported"
+        assert "vế 2" in missing["metadata"]["evidence_sufficiency"]["missing"]
+
+
 def test_query_pipeline_falls_back_when_multimodal_reasoner_fails():
     class FailingReasoner:
         enabled = True

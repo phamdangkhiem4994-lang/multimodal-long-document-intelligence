@@ -59,6 +59,51 @@ def test_index_round_trip_preserves_lexical_dense_and_metadata(tmp_path):
     assert restored.search_vector("revenue")[0]["bbox"]["x0"] == 1
 
 
+def test_legacy_native_table_units_restored_without_changing_evidence_or_vectors(tmp_path):
+    import json
+
+    label = {"element_id": "unit-label", "type": "text", "page": 1,
+             "content": "Đơn vị tính: triệu VND", "provenance": ["pdf_native:block"],
+             "bbox": {"x0": 20, "y0": 20, "x1": 140, "y1": 30}}
+    table = {"element_id": "table", "type": "table", "page": 1,
+             "content": "Revenue | 2024\nRevenue | 120", "provenance": ["pdf_native:table"],
+             "bbox": {"x0": 20, "y0": 40, "x1": 200, "y1": 90},
+             "metadata": {"rows": [["Metric", "2024"], ["Revenue", "120"]]}}
+    other = {**table, "element_id": "other", "page": 2}
+    blocker = {**label, "element_id": "blocker", "page": 2, "content": "Separate table",
+               "bbox": {"x0": 20, "y0": 31, "x1": 140, "y1": 36}}
+    header = {**blocker, "element_id": "header", "page": 3,
+              "content": "Mã số\nTài sản\nThuyết minh\nSố cuối năm\nSố đầu năm"}
+    header_table = {**table, "element_id": "header-table", "page": 3}
+    currency_note = {**label, "element_id": "currency-note", "page": 4,
+                     "content": "Chi tiết số lượng từng loại ngoại tệ tính theo nguyên tệ:",
+                     "bbox": {"x0": 20, "y0": 5, "x1": 180, "y1": 15}}
+    currency_table = {**table, "element_id": "currency-table", "page": 4}
+    index = HierarchicalIndexer(embedder=TinyEmbedder())
+    index.index({"document_id": "doc", "pages": [
+        {"number": 1, "elements": [label, table]},
+        {"number": 2, "elements": [{**label, "element_id": "unit2", "page": 2}, blocker, other]},
+        {"number": 3, "elements": [{**label, "element_id": "unit3", "page": 3}, header, header_table]},
+        {"number": 4, "elements": [currency_note, {**label, "element_id": "unit4", "page": 4},
+                                  {**header, "element_id": "header4", "page": 4}, currency_table]},
+    ]})
+    index.visual_elements["doc:table"] = dict(index.elements["doc:table"])
+    path = index.save(tmp_path / "legacy.json")
+    before = json.loads(path.read_text(encoding="utf-8"))
+    restored = HierarchicalIndexer.load(path, embedder=TinyEmbedder())
+    evidence = restored.evidence("doc", "table")
+    assert evidence["metadata"]["unit"] == "triệu VND"
+    assert evidence["metadata"]["rows"] == table["metadata"]["rows"]
+    assert evidence["bbox"] == table["bbox"]
+    assert restored.visual_elements["doc:table"]["metadata"]["unit"] == "triệu VND"
+    assert restored.documents["doc"]["pages"][0]["elements"][1]["metadata"]["unit"] == "triệu VND"
+    assert "unit" not in restored.evidence("doc", "other")["metadata"]
+    assert restored.evidence("doc", "header-table")["metadata"]["unit"] == "triệu VND"
+    assert "unit" not in restored.evidence("doc", "currency-table")["metadata"]
+    assert {key: vector.tolist() for key, vector in restored.vectors.vectors.items()} == before["vectors"]
+    assert json.loads(path.read_text(encoding="utf-8")) == before
+
+
 def test_sentence_transformer_embedder_loads_only_from_local_path(tmp_path):
     calls = []
 
@@ -133,6 +178,29 @@ def test_sentence_transformer_batches_document_embeddings_and_preserves_prefix(t
     assert len(calls) == 1
     assert calls[0][0] == ["passage: doanh thu", "passage: lợi nhuận"]
     assert calls[0][1] == {"batch_size": 16, "convert_to_numpy": True, "normalize_embeddings": True}
+
+
+def test_query_embedding_cache_is_bounded_and_model_local(tmp_path):
+    calls = []
+
+    class FakeModel:
+        def encode(self, text, **kwargs):
+            calls.append(text)
+            return [1.0, 0.0]
+
+    def create():
+        return SentenceTransformerTextEmbedder(tmp_path, model_factory=lambda *a, **kw: FakeModel())
+
+    first = create()
+    first.encode_query('revenue')[0] = 99
+    assert first.encode_query('revenue') == [1.0, 0.0]
+    assert calls == ['revenue']
+    assert create().encode_query('revenue') == [1.0, 0.0]
+    assert calls == ['revenue', 'revenue']
+    for i in range(64):
+        first.encode_query(str(i))
+    first.encode_query('revenue')
+    assert calls.count('revenue') == 3
 
 
 def test_indexer_batches_text_without_losing_evidence_and_reports_progress():
