@@ -104,6 +104,16 @@ class AppState:
         return [{'query_id': r[0], 'question': r[1], 'answer': json.loads(r[2]),
                  'created_at': r[3]} for r in rows]
 
+    def answer_evidence(self, document_id, query_id, evidence_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT answer FROM history WHERE query_id=? AND document_id=?',
+                             (query_id, document_id)).fetchone()
+        if row is None:
+            return None
+        return next((item for item in json.loads(row[0]).get('evidence', [])
+                     if item.get('document_id') == document_id
+                     and item.get('evidence_id') == evidence_id), None)
+
     def all_history(self, search='', limit=100):
         search_term = f"%{search.strip()}%"
         with closing(sqlite3.connect(self.path)) as db:

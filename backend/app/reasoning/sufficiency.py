@@ -6,6 +6,7 @@ from typing import Any
 from .answer_selection import (
     entity_percentage_request,
     focus_tokens,
+    matrix_lookup,
     select_entity_percentage_cells,
     select_table_growth,
 )
@@ -230,7 +231,23 @@ def action_clause_supported(clause: str, span: str) -> bool:
     return len(wanted & focus_tokens(span)) >= max(2, (len(wanted) + 1) // 2)
 
 
+def direct_year_question(query: str) -> tuple[str, str] | None:
+    """Recognize an explicit metric/year lookup, without splitting unit lists."""
+    match = re.fullmatch(
+        r"\s*(?P<metric>[^,;?]+?)\s+năm\s+(?P<year>(?:19|20)\d{2})\s+"
+        r"(?:là\s+)?bao\s+nhiêu\s*[?]?\s*", query, flags=re.I,
+    )
+    if not match or len(focus_tokens(match['metric'])) < 1:
+        return None
+    if re.search(r"\b(?:và|hoặc|so với|bao nhiêu)\b|\d", match['metric'], re.I):
+        return None
+    return match['metric'].strip(), match['year']
+
+
 def compound_clauses(query: str) -> list[str]:
+    lookups = re.split(r"\s*(?:,\s*)?\s+và\s+|;\s*(?:và\s+)?", query.strip(), flags=re.I)
+    if 1 < len(lookups) <= 3 and all(direct_year_question(part) for part in lookups):
+        return lookups
     clauses = [
         part.strip()
         for part in re.split(
@@ -717,6 +734,15 @@ def assess_evidence_sufficiency(query: str, evidence: list[dict[str, Any]]) -> d
 
     if comparison_required and not _has_two_comparison_operands(query, evidence):
         missing.append("hai toán hạng so sánh định lượng")
+
+    matrix_requested, matrix_answer = matrix_lookup(query, evidence)
+    if matrix_requested:
+        if matrix_answer:
+            # Exact entity/field intersections establish support even when the
+            # surrounding prose uses synonyms or a date scopes the table.
+            missing = []
+        else:
+            missing.append("các ô bảng đúng hàng và cột")
 
     return {
         "sufficient": not missing,

@@ -189,3 +189,72 @@ def test_named_formula_retrieval_survives_crowded_lexical_results(question):
     assert result.evidence[0]["component_scores"]["formula_anchor"] == 1.0
     assert "f10-evidence" not in [item["evidence_id"] for item in result.evidence]
     assert "formula_anchor" in result.metadata["sources"]
+
+
+def test_named_figures_survive_crowded_results_and_keep_document_scope():
+    bbox = {"x0": 30, "y0": 50, "x1": 300, "y1": 100}
+    question = "So sánh kiến trúc xử lý dữ liệu trong Hình 2 và Hình 3"
+    distractors = [
+        {"element_id": f"mention-{i}", "type": "text", "page": 1,
+         "content": f"{question}. Discussion {i}.", "bbox": bbox}
+        for i in range(85)
+    ]
+    def figure(evidence_id, number, page, kind="caption"):
+        return {"element_id": evidence_id, "type": kind, "page": page,
+                "content": f"Hình {number}. Kiến trúc", "bbox": bbox,
+                "provenance": ["native:pdf_text"]}
+
+    indexer = HierarchicalIndexer()
+    indexer.index({"document_id": "figures", "sections": [], "elements": [],
+                   "pages": [
+                       {"number": 1, "elements": distractors},
+                       {"number": 2, "elements": [figure("caption-2", 2, 2),
+                                                  figure("crop-2", 2, 2, "figure")]},
+                       {"number": 3, "elements": [figure("caption-3", 3, 3)]},
+                       {"number": 4, "elements": [figure("wrong-20", 20, 4),
+                                                  figure("wrong-2-1", "2.1", 4)]},
+                   ]})
+    indexer.index({"document_id": "other", "sections": [], "elements": [],
+                   "pages": [{"number": 1, "elements": [figure("other-2", 2, 1)]}]})
+    service = HybridRetrievalService(indexer)
+    result = service.search(question, top_k=3, document_id="figures")
+
+    anchored = {item["evidence_id"]: item for item in result.evidence
+                if item["component_scores"].get("figure_anchor")}
+    assert set(anchored) == {"crop-2", "caption-3"}
+    assert anchored["crop-2"]["bbox"] == bbox
+    assert "native:pdf_text" in anchored["caption-3"]["source_provenance"]
+    assert "figure_anchor" in result.metadata["sources"]
+    assert all(item["document_id"] == "figures" for item in result.evidence)
+    assert "figure_anchor" not in service.search("Kiến trúc xử lý dữ liệu", 3,
+                                                  "figures").metadata["sources"]
+
+
+@pytest.mark.parametrize("question", [
+    "Theo biểu đồ sản lượng điện mặt trời, năm 2022 và 2024 là bao nhiêu?",
+    "So sánh xu hướng sản lượng điện mặt trời từ 2022 đến 2024",
+])
+def test_chart_topic_recall_without_visual_embeddings(question):
+    bbox = {"x0": 20, "y0": 30, "x1": 320, "y1": 200}
+    chart = {"element_id": "solar-chart", "type": "chart", "page": 2,
+             "caption": "Sản lượng điện mặt trời", "content": "2022 2024 12 20",
+             "bbox": bbox, "provenance": ["native:pdf_text"]}
+    narrative = [{"element_id": f"text-{i}", "type": "text", "page": 1,
+                  "content": f"{question} Discussion {i}", "bbox": bbox}
+                 for i in range(85)]
+    unrelated = {**chart, "element_id": "water-chart", "caption": "Lưu lượng nước"}
+    indexer = HierarchicalIndexer()
+    indexer.index({"document_id": "report", "sections": [], "elements": [],
+                   "pages": [{"number": 1, "elements": narrative},
+                             {"number": 2, "elements": [chart, unrelated]}]})
+    indexer.index({"document_id": "other", "sections": [], "elements": [],
+                   "pages": [{"number": 2, "elements": [{**chart, "element_id": "other-chart"}]}]})
+    service = HybridRetrievalService(indexer)
+    result = service.search(question, top_k=3, document_id="report")
+    assert result.evidence[0]["evidence_id"] == "solar-chart"
+    assert result.evidence[0]["bbox"] == bbox
+    assert result.evidence[0]["component_scores"]["chart_topic"] > 0
+    assert all(item["document_id"] == "report" for item in result.evidence)
+    assert not any(item["component_scores"].get("chart_topic") for item in result.evidence
+                   if item["evidence_id"] != "solar-chart")
+    assert "chart_topic" not in service.search("Sản lượng điện mặt trời", 3, "report").metadata["sources"]

@@ -20,7 +20,7 @@ class Settings(BaseModel):
     text_embedding_document_prefix: str = ""
     reranker_provider: str = "auto"
     reranker_model_path: Path | None = Path("models/reranker")
-    reranker_device: str = "cpu"
+    reranker_device: str = "auto"
     reranker_batch_size: int = 4
     visual_embedding_provider: str = "none"
     visual_embedding_model_path: Path | None = None

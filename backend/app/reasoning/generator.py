@@ -6,6 +6,7 @@ from .sufficiency import compound_clauses, coordinated_action_clauses, action_cl
 from .answer_selection import (
     entity_percentage_request,
     focus_tokens,
+    matrix_lookup,
     selection_bonus,
     select_entity_percentage_cells,
     select_metric_row,
@@ -940,6 +941,35 @@ class GroundedAnswerGenerator:
         )
 
     @staticmethod
+    def _table_footnote(query, evidence, table_id, selected_cells):
+        """Match a requested note to the selected row's explicit marker."""
+        if not re.search(r"\b(?:chú thích|footnote)\b", query, re.I):
+            return None
+        table = next((item for item in evidence if item.get('evidence_id') == table_id), None)
+        if table is None:
+            return None
+        markers = {
+            match.group(0)
+            for cell in selected_cells
+            for match in re.finditer(r"\(\*+\d*\)", str(cell.get('label', '')))
+        }
+        if len(markers) != 1:
+            return None
+        marker = re.escape(next(iter(markers)))
+        note_pattern = re.compile(r"^\s*(?:chú thích|footnote|note)?\s*" + marker + r"\s*[:.]?\s*\S", re.I)
+        notes = {}
+        for item in evidence:
+            if (item.get('type') != 'text' or item.get('page') != table.get('page')
+                    or item.get('document_id') != table.get('document_id')):
+                continue
+            content = str(item.get('content', '')).strip()
+            if item.get('evidence_id') and note_pattern.match(content):
+                notes.setdefault(content, item['evidence_id'])
+        if len(notes) == 1:
+            return next(iter(notes.items()))
+        return None
+
+    @staticmethod
     def _answer_matches_requested_shape(query: str, answer: str) -> bool:
         lowered_query = query.casefold()
         lowered_answer = answer.casefold()
@@ -981,12 +1011,21 @@ class GroundedAnswerGenerator:
         selected_cells = []
         calculation = None
         compound_answer = None
+        matrix_requested, matrix_answer = matrix_lookup(query, evidence)
+        if matrix_answer:
+            answer, evidence_id, selected_cells = matrix_answer
+            answer_ids = [evidence_id]
+        elif matrix_requested:
+            return {"answer": "Tài liệu chưa cung cấp đủ bằng chứng cho các ô bảng được hỏi.",
+                    "grounding_status": "unsupported", "pages": [], "evidence": [],
+                    "metadata": {"query": query, "generator": "offline-template",
+                                 "answer_evidence_ids": [], "selected_cells": []}}
         enumeration = (self._enumerated_components(query, evidence)
                        or self._three_tier_response_route(query, evidence)
                        or self._enumerated_pillars(query, evidence))
-        if enumeration:
+        if not answer and enumeration:
             answer, answer_ids = enumeration
-        else:
+        elif not answer:
             narrative_fact = (self._split_emissions_fact(query, evidence)
                               or self._financial_narrative_fact(query, evidence))
             if narrative_fact:
@@ -1032,6 +1071,11 @@ class GroundedAnswerGenerator:
             if table_answer:
                 answer, evidence_id, selected_cells = table_answer
                 answer_ids = [evidence_id]
+                footnote = self._table_footnote(query, evidence, evidence_id, selected_cells)
+                if footnote:
+                    note_text, note_id = footnote
+                    answer = f"{answer} {note_text}"
+                    answer_ids.append(note_id)
 
         if not answer:
             if compound_answer:

@@ -12,6 +12,7 @@ from typing import Any
 
 from .answer_selection import (
     _format_decimal,
+    _normalized_label,
     _row_matches,
     _scope_matches,
     _unit_signature,
@@ -21,6 +22,7 @@ from .answer_selection import (
     select_table_growth,
 )
 from .generator import GroundedAnswerGenerator
+from .sufficiency import direct_year_question
 
 
 def _number(raw: str) -> Decimal | None:
@@ -422,6 +424,34 @@ def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, or
             "selected_cells": [cell for _, cell in operands], "legacy_calculation": legacy}, ""
 
 
+def _lookup_claim(query: str, evidence: list[dict], document_id: str | None, ordinal: int) -> tuple[dict | None, str]:
+    metric, year = direct_year_question(query)
+    label = _normalized_label(metric)
+    candidates = {}
+    for item, cell in _table_candidates(query, evidence, year, document_id):
+        if not item.get('document_id') or item.get('page') is None:
+            continue
+        if _normalized_label(cell['label']) not in {label, 'tong ' + label}:
+            continue
+        key = (item['evidence_id'], cell['row_index'], cell['column_index'])
+        candidates[key] = (item, cell)
+    if len(candidates) != 1:
+        return None, 'ambiguous_lookup' if candidates else 'missing_lookup_cell'
+    item, cell = next(iter(candidates.values()))
+    source = _source(item, cell)
+    unit = cell['unit']
+    suffix = f" {unit}" if unit and not cell['value'].endswith(unit) else ''
+    text = f"{cell['label']} năm {year}: {cell['value']}{suffix}."
+    fact = {'fact_id': f'f{ordinal}-1', 'metric': cell['label'],
+            'entity': item['document_id'], 'period': year, 'value': cell['value'],
+            'raw_value': cell['value'], 'unit': unit, 'source_refs': [source]}
+    claim = {'claim_id': f's{ordinal}', 'requirement_id': f'r{ordinal}',
+             'text': text, 'status': 'supported', 'evidence_ids': [item['evidence_id']],
+             'source_refs': [source], 'calculation_ids': []}
+    return {'claim': claim, 'facts': [fact], 'calculations': [],
+            'selected_cells': [cell], 'legacy_calculation': None}, ''
+
+
 def _prose_claim(query: str, evidence: list[dict], document_id: str | None, ordinal: int) -> tuple[dict | None, str]:
     # An explicit relation and subject pattern is required to verify a prose
     # answer; best-span lexical similarity by itself is never enough.
@@ -477,10 +507,11 @@ def synthesize(question: str, evidence: list[dict], *, document_id: str | None =
     handling keep their existing behavior.
     """
     clauses = GroundedAnswerGenerator._compound_clauses(question) or [question]
-    if not any(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause) or
+    direct_lookups = len(clauses) > 1 and all(direct_year_question(clause) for clause in clauses)
+    if not direct_lookups and not any(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause) or
                "điểm phần trăm" in clause.casefold() for clause in clauses):
         return None
-    if evidence and not any(item.get("type") == "table" for item in evidence):
+    if not direct_lookups and evidence and not any(item.get("type") == "table" for item in evidence):
         # Ordinary prose can state a growth rate directly without exposing
         # operands. Keep that on the extractive path. Only the report-specific
         # amount/delta form opts text evidence into strict numeric proof below;
@@ -501,12 +532,12 @@ def synthesize(question: str, evidence: list[dict], *, document_id: str | None =
     failures = []
     for ordinal, clause in enumerate(clauses, 1):
         numeric = bool(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause)) or "điểm phần trăm" in clause.casefold()
-        kind = ("percentage_point_difference" if "điểm phần trăm" in clause.casefold()
+        kind = ("direct_lookup" if direct_lookups else "percentage_point_difference" if "điểm phần trăm" in clause.casefold()
                 else "growth" if numeric else "extractive")
         requirements.append({"requirement_id": f"r{ordinal}", "question_text": clause,
                              "kind": kind, "requested_years": requested_years(clause),
                              "requested_unit": _unit_signature(clause), "document_scope": document_id})
-        result, error = (_numeric_claim(clause, evidence, document_id, ordinal)
+        result, error = (_lookup_claim(clause, evidence, document_id, ordinal) if direct_lookups else _numeric_claim(clause, evidence, document_id, ordinal)
                          if numeric else _prose_claim(clause, evidence, document_id, ordinal))
         if result is None:
             failures.append(error)
@@ -523,6 +554,8 @@ def synthesize(question: str, evidence: list[dict], *, document_id: str | None =
         legacy = result["legacy_calculation"]
         if legacy:
             legacy_calculations.extend(legacy if isinstance(legacy, list) else [legacy])
+    if direct_lookups and len({fact['entity'] for fact in facts}) > 1:
+        failures.append('document_mismatch')
     status = "unsupported" if failures else "supported"
     evidence_ids = list(dict.fromkeys(eid for claim in claims if claim["status"] == "supported" for eid in claim["evidence_ids"]))
     actual = {item["evidence_id"]: item for item in evidence}

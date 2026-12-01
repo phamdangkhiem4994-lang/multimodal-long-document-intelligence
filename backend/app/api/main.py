@@ -222,6 +222,8 @@ def runtime_status():
             'vector_store_provider': indexer.vector_store_provider,
             'layout_provider': 'heuristic',
             'reasoner': getattr(configured_multimodal_reasoner, 'provider', 'none'),
+            'reranker_device': getattr(configured_reranker, 'device', 'cpu'),
+            'reranker_requested_device': getattr(configured_reranker, 'requested_device', settings.reranker_device),
             'indexed_documents': len(indexer.documents),
             'persistence_enabled': index_file is not None}
 
@@ -250,6 +252,9 @@ def model_runtime_status():
         'embedding_provider': configured_embedder.__class__.__name__ if configured_embedder is not None else 'none',
         'embedding_identifier': getattr(configured_embedder, 'identifier', None),
         'reranker_provider': getattr(configured_reranker, 'mode', configured_reranker.__class__.__name__),
+        'reranker_device': getattr(configured_reranker, 'device', 'cpu'),
+        'reranker_requested_device': getattr(configured_reranker, 'requested_device', settings.reranker_device),
+        'reranker_device_fallback_reason': getattr(configured_reranker, 'device_fallback_reason', None),
         'visual_embedding_provider': (
             'none'
             if not getattr(configured_visual_embedder, 'enabled', True)
@@ -605,9 +610,14 @@ def page_image(document_id: str, page_number: int):
 
 
 @app.get('/documents/{document_id}/evidence/{evidence_id}/image')
-def evidence_image(document_id: str, evidence_id: str):
+def evidence_image(document_id: str, evidence_id: str, query_id: str | None = None):
     _document(document_id)
-    evidence = indexer.evidence(document_id, evidence_id)
+    evidence = (
+        application_state.answer_evidence(document_id, query_id, evidence_id)
+        if query_id else None
+    )
+    if evidence is None:
+        evidence = indexer.evidence(document_id, evidence_id)
     if evidence is None:
         raise HTTPException(404, 'Không tìm thấy bằng chứng')
     page_number = int(evidence.get('page') or 0)

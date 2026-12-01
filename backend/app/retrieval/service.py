@@ -7,8 +7,8 @@ from typing import Any
 
 import pymupdf
 
-from app.ingestion.layout import table_cell_bboxes, table_rows_match
-from app.reasoning.answer_selection import entity_ownership_row_match, entity_percentage_request
+from app.ingestion.layout import extract_tables, table_cell_bboxes, table_rows_match
+from app.reasoning.answer_selection import entity_ownership_row_match, entity_percentage_request, focus_tokens, matrix_lookup, matrix_header_recovery_candidate
 from .context_expansion import expand_context
 from .chart_resolver import resolve_percentage_from_legend
 from .reranker import CandidateReranker
@@ -55,6 +55,23 @@ class HybridRetrievalService:
                 continue
             hits.append({**item, "id": item["evidence_id"],
                          "_index_key": key, "score": 1.0})
+        return hits
+
+    def _matrix_hits(self, query: str, document_id: str | None) -> list[dict]:
+        """Recall matrices by cell labels, including detached PDF headers."""
+        entries = [(key, item) for key, item in getattr(self.indexer, 'elements', {}).items()
+                   if item.get('type') == 'table'
+                   and (document_id is None or item.get('document_id') == document_id)]
+        legacy = [(key, item) for key, item in entries if matrix_header_recovery_candidate(query, item)]
+        hydrated = dict(zip((key for key, _ in legacy),
+                            self.recover_matrix_headers([item for _, item in legacy]))) if legacy else {}
+        hits = []
+        for key, item in entries:
+            item = hydrated.get(key, item)
+            recognized, answer = matrix_lookup(query, [item])
+            if recognized:
+                hits.append({**item, 'id': item['evidence_id'], '_index_key': key,
+                             'score': 1.0 if answer else 0.5})
         return hits
 
     def complete_table_column_headers(self, evidence: list[dict]) -> list[dict]:
@@ -116,6 +133,42 @@ class HybridRetrievalService:
             result.append(item)
         return result
 
+    def recover_matrix_headers(self, evidence: list[dict]) -> list[dict]:
+        """Hydrate an older index only when its original grid matches exactly."""
+        if self.indexer is None:
+            return evidence
+        pages = {}
+        result = []
+        corners = ('x0', 'y0', 'x1', 'y1')
+        for item in evidence:
+            metadata = item.get('metadata') or {}
+            bbox = item.get('bbox') or {}
+            document = getattr(self.indexer, 'documents', {}).get(item.get('document_id')) or {}
+            source = document.get('source_path')
+            page = int(item.get('page') or 0)
+            if not source or page < 1 or not all(c in bbox for c in corners):
+                result.append(item)
+                continue
+            key = (str(source), page)
+            if key not in pages:
+                pages[key] = []
+                try:
+                    with pymupdf.open(source) as pdf:
+                        if page <= len(pdf):
+                            pages[key] = extract_tables(pdf[page - 1])
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            matches = [table for table in pages[key]
+                       if table['metadata'].get('matrix_column_headers')
+                       and all(abs(float(bbox[c]) - table['bbox'][c]) <= 2 for c in corners)
+                       and table_rows_match(table['metadata']['rows'], metadata.get('rows', []))]
+            if len(matches) == 1:
+                fresh = matches[0]['metadata']
+                item = {**item, 'metadata': {**metadata, 'column_headers': fresh['column_headers'],
+                        'matrix_column_headers': True, 'cell_bboxes': fresh['cell_bboxes']}}
+            result.append(item)
+        return result
+
     @staticmethod
     def requested_pages(query: str) -> set[int]:
         return {
@@ -124,32 +177,103 @@ class HybridRetrievalService:
         }
 
     @staticmethod
-    def _requested_figure_number(query: str) -> int | None:
-        match = re.search(
-            r"\b(?:hình|figure|fig\.?)\s*(\d{1,3})\b",
+    def _requested_figure_numbers(query: str) -> set[int]:
+        matches = re.findall(
+            r"\b(?:hình|figure|fig\.?)\s*(\d{1,3})\b(?![.-]\d)",
             str(query),
             re.IGNORECASE,
         )
-        return int(match.group(1)) if match else None
+        return {int(number) for number in matches}
 
     @classmethod
     def _matching_figure_caption(cls, page: dict, query: str) -> dict | None:
-        figure_number = cls._requested_figure_number(query)
-        if figure_number is None:
+        figure_numbers = cls._requested_figure_numbers(query)
+        if not figure_numbers:
             return None
         caption_pattern = re.compile(
-            rf"^\s*(?:hình|figure|fig\.?)\s*{figure_number}\b",
+            r"^\s*(?:hình|figure|fig\.?)\s*(\d{1,3})\b(?![.-]\d)",
             re.IGNORECASE,
         )
+        matching = []
         for element in page.get("elements", []):
             content = str(element.get("content", "")).strip()
+            match = caption_pattern.search(content)
             if (
                 str(element.get("type", "")).lower() == "caption"
                 and element.get("bbox")
-                and caption_pattern.search(content)
+                and match
+                and int(match.group(1)) in figure_numbers
             ):
-                return element
-        return None
+                matching.append(element)
+        # An arbitrary text anchor cannot distinguish two figures on the same page.
+        return matching[0] if len(matching) == 1 else None
+
+    def _named_figure_hits(self, query: str, document_id: str | None) -> list[dict]:
+        """Recall explicitly numbered figures outside the ordinary candidate window."""
+        numbers = self._requested_figure_numbers(query)
+        if not numbers or self.indexer is None:
+            return []
+        pattern = re.compile(
+            r"^\s*(?:hình|figure|fig\.?)\s*(\d{1,3})\b(?![.-]\d)",
+            re.IGNORECASE,
+        )
+        hits = {}
+        visual_types = {"figure", "chart", "image", "diagram"}
+        for key, item in getattr(self.indexer, "elements", {}).items():
+            kind = item.get("type")
+            if kind not in visual_types | {"caption"} or not item.get("bbox"):
+                continue
+            if document_id is not None and item.get("document_id") != document_id:
+                continue
+            label = item.get("caption") or item.get("content") or ""
+            match = pattern.match(str(label))
+            if not match or int(match.group(1)) not in numbers:
+                continue
+            identity = (item.get("document_id"), item.get("page"), int(match.group(1)))
+            previous = hits.get(identity)
+            if previous is None or (previous.get("type") == "caption" and kind in visual_types):
+                hits[identity] = {**item, "id": item["evidence_id"],
+                                  "_index_key": key, "score": 1.0}
+        return list(hits.values())
+
+    def _chart_topic_hits(self, query: str, document_id: str | None, limit: int) -> list[dict]:
+        """Recall matching chart regions even without visual embeddings."""
+        if self.indexer is None or not CandidateReranker._is_chart_query(query):
+            return []
+        generic = {
+            "biểu", "đồ", "thị", "chart", "graph", "plot", "figure", "số", "tăng",
+            "giảm", "lần", "lượt", "khoảng", "trăm", "phần", "trực", "tiếp",
+            "ghi", "cao", "thấp", "hơn", "thay", "đổi", "xu", "hướng", "sánh",
+            "so", "đến", "triệu", "nghìn", "tỷ", "đồng", "value", "values",
+            "percent", "percentage", "increase", "decrease", "compare", "trend",
+        }
+        topic = focus_tokens(query) - generic
+        if not topic:
+            return []
+        hits = []
+        for key, item in getattr(self.indexer, "elements", {}).items():
+            if document_id is not None and item.get("document_id") != document_id:
+                continue
+            kind = str(item.get("type", "")).lower()
+            caption = str(item.get("caption") or "")
+            if not item.get("bbox") or not (
+                kind in {"chart", "plot"}
+                or (kind in {"figure", "image", "caption"}
+                    and CandidateReranker._is_chart_query(caption or str(item.get("content") or "")))
+            ):
+                continue
+            label = focus_tokens(caption) - generic
+            content = focus_tokens(str(item.get("content") or "")) - generic
+            matched = topic & (label | content)
+            if len(matched) < min(2, len(topic)):
+                continue
+            coverage = len(matched) / len(topic)
+            title_match = len(topic & label) / max(len(label), 1)
+            score = 0.75 * coverage + 0.25 * title_match
+            if score < 0.25:
+                continue
+            hits.append({**item, "id": item["evidence_id"], "_index_key": key, "score": score})
+        return sorted(hits, key=lambda item: (-item["score"], item["id"]))[:limit]
 
     @staticmethod
     def _formula_query_hint(query: str) -> re.Match | None:
@@ -723,7 +847,10 @@ class HybridRetrievalService:
             ],
             "page_anchor": self._page_anchor_hits(requested_pages, document_id),
             "formula_anchor": self._named_formula_hits(query, document_id),
+            "figure_anchor": self._named_figure_hits(query, document_id),
+            "chart_topic": self._chart_topic_hits(query, document_id, candidate_k),
             "ownership_row": self._ownership_row_hits(query, document_id),
+            "matrix_cell": self._matrix_hits(query, document_id),
         }
         targeted_queries = self._targeted_text_queries(query)
         if targeted_queries:
@@ -751,7 +878,8 @@ class HybridRetrievalService:
                         "component_scores": {},
                     },
                 )
-                normalized = max(float(hit["score"]), 0.0) / maximum if maximum else 0.0
+                normalized = (float(hit["score"]) if source == "chart_topic" else
+                              max(float(hit["score"]), 0.0) / maximum if maximum else 0.0)
                 candidate["component_scores"][source] = normalized
                 candidate["component_scores"][f"{source}_rrf"] = 1.0 / (60 + rank)
                 candidate["provenance"].append(source)
@@ -771,12 +899,15 @@ class HybridRetrievalService:
                 + weights["visual"] * components.get("visual", 0.0)
                 + 0.75 * components.get("page_anchor", 0.0)
                 + 2.0 * components.get("formula_anchor", 0.0)
+                + 2.0 * components.get("figure_anchor", 0.0)
+                + 0.65 * components.get("chart_topic", 0.0)
                 + 0.35 * components.get("ownership_row", 0.0)
+                + 0.75 * components.get("matrix_cell", 0.0)
                 + 0.35 * components.get("targeted", 0.0)
                 + 0.05
                 * sum(
                     components.get(f"{source}_rrf", 0.0)
-                    for source in ("dense", "lexical", "lexical_coverage", "visual", "page_anchor", "formula_anchor", "ownership_row", "targeted")
+                    for source in ("dense", "lexical", "lexical_coverage", "visual", "page_anchor", "formula_anchor", "figure_anchor", "chart_topic", "ownership_row", "targeted")
                 )
             )
 

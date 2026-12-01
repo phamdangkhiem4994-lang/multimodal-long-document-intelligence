@@ -117,6 +117,7 @@ def _percentage_spans(page, region_bbox: dict[str, Any]) -> list[dict[str, Any]]
                         "value_text": f"{match.group(1)}%",
                         "value_bbox": _bbox_dict(bbox),
                         "value_color": _rgb_from_pdf_color(int(color)),
+                        "source": "native_pdf_text",
                     }
                 )
     return candidates
@@ -447,6 +448,7 @@ def _resolve_amount_and_percentage(
     if not pairs or (len(pairs) > 1 and pairs[0][0] - pairs[1][0] < .045):
         return None
     score, amount, percent = pairs[0]
+    sources = list(dict.fromkeys([amount["source"], percent["source"]]))
     unit = (" tỷ VNĐ" if re.search(r"tỷ\s*vnđ|tỷ\s*vnd", query, re.I)
             else " USD" if re.search(r"\busd\b", query, re.I) else "")
     return {
@@ -457,7 +459,7 @@ def _resolve_amount_and_percentage(
         "amount_bbox": amount["bbox"], "percentage_bbox": percent["value_bbox"],
         "amount_text": amount["text"], "percentage_text": percent["value_text"],
         "marker_color": marker_color, "color_match_score": score,
-        "provenance": [amount["source"], "legend_color_match", "spatial_label_pair"],
+        "provenance": sources + ["legend_color_match", "spatial_label_pair"],
     }
 
 

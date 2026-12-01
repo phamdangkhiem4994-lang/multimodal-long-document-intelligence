@@ -404,6 +404,56 @@ def test_resolve_combined_amount_and_percentage_uses_matched_legend_and_local_pa
     assert "27,5%" in result["value_text"]
     assert "7.250" not in result["value_text"]
     assert result["value_bbox"]["x0"] < 220
+    assert result["provenance"] == [
+        "native_pdf_text", "legend_color_match", "spatial_label_pair",
+    ]
+
+
+@pytest.mark.parametrize("raster_field", ["amount", "percentage"])
+def test_combined_chart_provenance_includes_both_value_sources(raster_field, monkeypatch):
+    blue = (.15, .35, .85)
+    region = {"x0": 100, "y0": 45, "x1": 575, "y1": 270}
+    labels = [{"type": "paragraph", "content": "Telecom",
+               "bbox": {"x0": 425, "y0": 74, "x1": 540, "y1": 98}}]
+    ocr_words = []
+
+    with pymupdf.open() as document:
+        page = document.new_page(width=680, height=350)
+        page.draw_rect(pymupdf.Rect(425, 75, 442, 93), color=blue, fill=blue)
+        page.insert_text((452, 90), "Telecom", fontsize=12)
+        for field, text, y, size, color in [
+            ("amount", "2.750", 167, 16, blue),
+            ("percentage", "27,5%", 188, 11, (.5, .5, .5)),
+        ]:
+            if field != raster_field:
+                page.insert_text((145, y), text, fontsize=size, color=color)
+                continue
+            with pymupdf.open() as raster:
+                source = raster.new_page(width=100, height=30)
+                source.insert_text((5, 20), text, fontsize=size, color=color)
+                box = source.search_for(text)[0]
+                page.insert_image(
+                    pymupdf.Rect(140, y - 20, 240, y + 10),
+                    stream=source.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png"),
+                )
+                ocr_words.append({"text": text, "source": "raster_ocr", "bbox": {
+                    "x0": box.x0 + 140, "y0": box.y0 + y - 20,
+                    "x1": box.x1 + 140, "y1": box.y1 + y - 20,
+                }})
+        monkeypatch.setattr(chart_resolver, "_ocr_words", lambda _page, _region: ocr_words)
+        result = resolve_percentage_from_legend(
+            page, "How many USD and what percentage does Telecom represent?", labels, region,
+        )
+
+    assert result is not None
+    assert result["amount_text"] == "2.750"
+    assert result["percentage_text"] == "27,5%"
+    expected_sources = ["raster_ocr", "native_pdf_text"] if raster_field == "amount" else [
+        "native_pdf_text", "raster_ocr",
+    ]
+    assert result["provenance"] == expected_sources + ["legend_color_match", "spatial_label_pair"]
+    evidence_field = "amount_bbox" if raster_field == "amount" else "percentage_bbox"
+    assert result[evidence_field] == ocr_words[0]["bbox"]
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="requires Tesseract OCR")

@@ -98,3 +98,36 @@ def test_missing_or_negated_prose_refuses_whole_compound_answer():
 
 def test_non_structured_questions_remain_legacy():
     assert synthesize("Ai là người phát biểu trong đoạn hội thoại?", sources()) is None
+
+
+LOOKUP_QUESTION = "Doanh thu năm 2023 là bao nhiêu và lợi nhuận năm 2024 là bao nhiêu?"
+
+
+def test_compound_year_lookups_preserve_cells_and_pages():
+    bbox = {"x0": 1, "y0": 2, "x1": 3, "y1": 4}
+    evidence = [table("revenue", 11, 2023, "52.618", bbox=bbox),
+                table("profit", 35, 2024, "11.000", metric="Lợi nhuận"),
+                table("other", 40, 2024, "99.000", metric="Lợi nhuận chưa phân phối")]
+    result = synthesize(LOOKUP_QUESTION, evidence, document_id="report")
+    assert result["status"] == "supported"
+    assert result["pages"] == [11, 35]
+    assert result["answer_evidence_ids"] == ["revenue", "profit"]
+    assert [fact["raw_value"] for fact in result["facts"]] == ["52.618", "11.000"]
+    assert [cell["header"] for cell in result["selected_cells"]] == ["2023", "2024"]
+    assert result["selected_cells"][0]["bbox"] == bbox
+    assert [req["kind"] for req in result["requirements"]] == ["direct_lookup", "direct_lookup"]
+    assert result["calculations"] == []
+
+
+def test_compound_year_lookups_reject_missing_or_ambiguous_cells():
+    revenue = table("revenue", 11, 2023, "52.618")
+    profit = table("profit", 35, 2024, "11.000", metric="Lợi nhuận")
+    for evidence in ([revenue], [revenue, profit, table("other", 40, 2024, "99.000", metric="Lợi nhuận")],
+                     [revenue, table("wrong-doc", 35, 2024, "11.000", metric="Lợi nhuận", document="another")]):
+        result = synthesize(LOOKUP_QUESTION, evidence, document_id="report")
+        assert result["status"] == "unsupported"
+        assert result["answer"] == ""
+
+
+def test_single_year_lookup_remains_legacy():
+    assert synthesize("Doanh thu năm 2023 là bao nhiêu?", sources()) is None

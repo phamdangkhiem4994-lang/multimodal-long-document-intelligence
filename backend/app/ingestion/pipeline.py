@@ -11,6 +11,7 @@ from .routing import text_quality
 from .structure import build_structure
 from .scan_layout import analyze_scan_layout
 from .table_reconstruction import reconstruct_ruled_tables
+from .vector_charts import extract_vector_charts
 
 
 class DocumentIngestionPipeline:
@@ -103,6 +104,10 @@ class DocumentIngestionPipeline:
                         extracted.extend(extract_tables(page))
                     except Exception as exc:
                         page_metadata["layout_error"] = str(exc)
+                    try:
+                        extracted.extend(extract_vector_charts(page))
+                    except Exception as exc:
+                        page_metadata.setdefault("layout_error", str(exc))
                 extracted.extend(extract_vector_formulas(page))
                 for block_index, item in enumerate(extracted):
                     element = {**item,

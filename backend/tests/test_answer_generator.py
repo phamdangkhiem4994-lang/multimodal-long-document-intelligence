@@ -1,6 +1,33 @@
 from app.reasoning.generator import GroundedAnswerGenerator
 
 
+def test_table_answer_includes_requested_matching_footnote_with_provenance():
+    box = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    evidence = [
+        {'evidence_id': 'table', 'document_id': 'report', 'page': 11, 'type': 'table',
+         'content': 'Chỉ tiêu | 2024\nCổ tức tiền mặt (*) | 2.741',
+         'metadata': {'rows': [['Chỉ tiêu', '2024'], ['Cổ tức tiền mặt (*)', '2.741']],
+                      'unit': 'tỷ VNĐ', 'cell_bboxes': [[None, None], [None, box]]}},
+        {'evidence_id': 'note', 'document_id': 'report', 'page': 11, 'type': 'text',
+         'content': 'Chú thích (*): Gồm cổ tức còn lại của năm trước và tạm ứng năm hiện tại.'},
+        {'evidence_id': 'wrong', 'document_id': 'other', 'page': 11, 'type': 'text',
+         'content': 'Chú thích (*): Khoản chi khác.'},
+        {'evidence_id': 'other-page', 'document_id': 'report', 'page': 12, 'type': 'text',
+         'content': 'Chú thích (*): Nội dung khác.'},
+    ]
+    generator = GroundedAnswerGenerator()
+    result = generator.generate('Cổ tức tiền mặt năm 2024 là bao nhiêu và chú thích gồm những gì?', evidence)
+    assert '2.741 tỷ VNĐ' in result['answer']
+    assert 'Gồm cổ tức còn lại' in result['answer']
+    assert result['metadata']['answer_evidence_ids'] == ['table', 'note']
+    assert result['metadata']['selected_cells'][0]['bbox'] == box
+    assert result['pages'] == [11]
+
+    amount_only = generator.generate('Cổ tức tiền mặt năm 2024 là bao nhiêu?', evidence)
+    assert amount_only['metadata']['answer_evidence_ids'] == ['table']
+    assert 'Chú thích' not in amount_only['answer']
+
+
 def test_numbered_question_extracts_matching_item_from_best_evidence():
     evidence = [
         {

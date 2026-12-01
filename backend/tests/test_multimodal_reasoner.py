@@ -454,3 +454,91 @@ def test_local_multimodal_reasoner_uses_only_single_explicit_figure_target():
     assert result["answer"] == "Backend API"
     assert loaded == ["figure-2-crop"]
     assert backend.images == [b"figure-2-crop"]
+
+
+def test_comparison_reserves_images_for_both_figures_and_scopes_context():
+    class Backend:
+        def generate(self, *, question, context, images, max_new_tokens):
+            assert images == [b"figure-2", b"figure-3"]
+            assert "Image 1: page 3" in context
+            assert "Image 2: page 5" in context
+            assert "Relevant explanation" in context
+            assert "Unrelated OCR" not in context
+            return "Hai hình có kiến trúc khác nhau."
+
+    reasoner = LocalMultimodalReasoner(
+        Backend(), image_loader=lambda item: item["evidence_id"].encode(), max_images=2,
+    )
+    evidence = [
+        {"evidence_id": "figure-2", "page": 3, "type": "figure", "caption": "Hình 2. Kiến trúc A"},
+        {"evidence_id": "page-3", "page": 3, "type": "page_image", "content": "Unrelated OCR"},
+        {"evidence_id": "mention", "page": 4, "type": "figure", "caption": "Hình 7. Xem Hình 3"},
+        {"evidence_id": "figure-3", "page": 5, "type": "figure", "caption": "Hình 3. Kiến trúc B"},
+        {"evidence_id": "text-5", "page": 5, "type": "text", "content": "Relevant explanation"},
+    ]
+    result = reasoner.generate("So sánh Hình 2 và Hình 3", evidence)
+    assert result["pages"] == [3, 5]
+    assert result["metadata"]["answer_evidence_ids"] == ["figure-2", "figure-3", "text-5"]
+
+
+def test_comparison_refuses_when_second_image_cannot_be_loaded():
+    class Backend:
+        def generate(self, **kwargs):
+            raise AssertionError("Partial comparison must not reach VLM")
+
+    reasoner = LocalMultimodalReasoner(
+        Backend(), image_loader=lambda item: b"image" if item["page"] == 3 else None,
+        max_images=2,
+    )
+    evidence = [
+        {"evidence_id": "a", "page": 3, "type": "figure", "caption": "Hình 2"},
+        {"evidence_id": "b", "page": 5, "type": "figure", "caption": "Hình 3"},
+    ]
+    for supplied in (evidence, evidence[:1], []):
+        result = reasoner.generate("So sánh Hình 2 và Hình 3", supplied)
+        assert result["grounding_status"] == "unsupported"
+        assert result["evidence"] == []
+        assert result["metadata"]["missing_visual_targets"]
+
+
+def test_explicit_page_comparison_retries_alternate_image_for_each_page():
+    class Backend:
+        def generate(self, *, question, context, images, max_new_tokens):
+            assert images == [b"page-3", b"page-5"]
+            return "Kết quả đối chiếu."
+
+    reasoner = LocalMultimodalReasoner(
+        Backend(), image_loader=lambda item: item["evidence_id"].encode() if item["type"] == "page_image" else None,
+        max_images=2,
+    )
+    evidence = [
+        {"evidence_id": "crop-3", "page": 3, "type": "chart", "bbox": {"x0": 1}},
+        {"evidence_id": "page-3", "page": 3, "type": "page_image"},
+        {"evidence_id": "page-5", "page": 5, "type": "page_image"},
+    ]
+    result = reasoner.generate("So sánh biểu đồ ở trang 3 và trang 5", evidence)
+    assert result["metadata"]["answer_evidence_ids"] == ["page-3", "page-5"]
+
+
+def test_chart_comparison_uses_full_generation_budget():
+    question = "So sánh xu hướng của hai biểu đồ và chênh lệch bao nhiêu phần trăm?"
+    assert "Compare" in TransformersVLMBackend.focused_instruction(question)
+    assert TransformersVLMBackend.generation_budget(question, 256) == 256
+    assert TransformersVLMBackend.generation_budget("Biểu đồ thể hiện điều gì?", 256) == 256
+
+
+def test_context_does_not_cite_text_outside_model_budget():
+    class Backend:
+        def generate(self, *, question, context, images, max_new_tokens):
+            assert len(context) <= 2400
+            assert "excluded-text" not in context
+            return "Kết quả."
+
+    reasoner = LocalMultimodalReasoner(Backend(), image_loader=lambda item: b"image")
+    evidence = [{"evidence_id": "image", "page": 1, "type": "image"}]
+    evidence.extend(
+        {"evidence_id": f"text-{i}", "page": i + 2, "type": "text", "content": content}
+        for i, content in enumerate(["a" * 900, "b" * 900, "excluded-text" * 80])
+    )
+    result = reasoner.generate("Giải thích nội dung", evidence)
+    assert result["metadata"]["answer_evidence_ids"] == ["image", "text-0", "text-1"]

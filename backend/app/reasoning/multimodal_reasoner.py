@@ -112,8 +112,21 @@ class TransformersVLMBackend:
         return token_ids
 
     @staticmethod
+    def _is_comparison(question: str) -> bool:
+        return bool(re.search(
+            r"\b(?:so sánh|so với|chênh lệch|khác nhau|xu hướng|compare|versus|difference|trend)\b",
+            question.casefold(),
+        ))
+
+    @staticmethod
     def focused_instruction(question: str) -> str:
         normalized = question.casefold()
+        if TransformersVLMBackend._is_comparison(question):
+            return (
+                "Compare the requested evidence in the supplied images and text. "
+                "Explain the differences or trends in Vietnamese, citing visible values and units "
+                "where applicable. Do not infer missing values."
+            )
         if any(term in normalized for term in ("công thức", "formula", "phương trình", "equation")):
             return (
                 "Read the document image carefully. Return only the exact mathematical "
@@ -129,8 +142,6 @@ class TransformersVLMBackend:
                 "tỷ vnđ",
                 "tỷ vnd",
                 "tỷ đồng",
-                "biểu đồ",
-                "chart",
             )
         ):
             return (
@@ -146,6 +157,8 @@ class TransformersVLMBackend:
     @staticmethod
     def generation_budget(question: str, max_new_tokens: int) -> int:
         normalized = question.casefold()
+        if TransformersVLMBackend._is_comparison(question):
+            return max_new_tokens
         focused = any(
             term in normalized
             for term in (
@@ -157,8 +170,6 @@ class TransformersVLMBackend:
                 "phần trăm",
                 "percent",
                 "%",
-                "biểu đồ",
-                "chart",
             )
         )
         return min(max_new_tokens, 64) if focused else max_new_tokens
@@ -236,7 +247,7 @@ class TransformersVLMBackend:
         compact_context = context[:2400]
         instruction = (
             f"{task_instruction}\n"
-            "If the image does not contain the answer, reply exactly: Chưa đủ bằng chứng.\n"
+            "If the supplied evidence does not support the requested answer, reply exactly: Chưa đủ bằng chứng.\n"
             f"Question: {question}\n"
             f"Optional OCR/text evidence:\n{compact_context}\n"
             "Answer:"
@@ -321,6 +332,32 @@ class LocalMultimodalReasoner:
             int(match.group(1))
             for match in re.finditer(r"\b(?:trang|page)\s*(\d+)\b", question.casefold())
         }
+
+    @classmethod
+    def requires_multiple_targets(cls, question: str) -> bool:
+        return len(cls._requested_visual_refs(question)) > 1 or len(cls._requested_pages(question)) > 1
+
+    @staticmethod
+    def _caption_ref(item: dict[str, Any]) -> tuple[str, int] | None:
+        if str(item.get("type", "")).lower() == "page_image":
+            return None
+        label = str(item.get("caption") or item.get("content") or "")
+        match = re.match(r"\s*(hình|figure|fig\.?|bảng|table)\s*(\d+)\b", label.casefold())
+        if not match:
+            return None
+        kind = "table" if match.group(1) in {"bảng", "table"} else "figure"
+        return kind, int(match.group(2))
+
+    @classmethod
+    def _comparison_groups(cls, question: str, visual_items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        refs = cls._requested_visual_refs(question)
+        pages = cls._requested_pages(question)
+        ranked = sorted(visual_items, key=lambda item: cls._visual_rank(question, item), reverse=True)
+        if len(refs) > 1:
+            return [[item for item in ranked if cls._caption_ref(item) == ref] for ref in sorted(refs)]
+        if len(pages) > 1:
+            return [[item for item in ranked if item.get("page") == page] for page in sorted(pages)]
+        return []
 
     @staticmethod
     def _is_formula_query(question: str) -> bool:
@@ -436,12 +473,38 @@ class LocalMultimodalReasoner:
             for item in evidence
             if str(item.get("type", "")).lower() in VISUAL_EVIDENCE_TYPES
         ]
-        selected_items = self._select_visual_items(question, visual_items, self.max_images)
-        for item in selected_items:
-            payload = self.image_loader(item)
-            if payload:
-                images.append(payload)
-                rendered_items.append(item)
+        groups = self._comparison_groups(question, visual_items)
+        if groups:
+            # Reserve one image per explicit target before considering redundant crops.
+            if len(groups) <= self.max_images:
+                for group in groups:
+                    for item in group:
+                        payload = self.image_loader(item)
+                        if payload:
+                            images.append(payload)
+                            rendered_items.append(item)
+                            break
+            requested_pages = self._requested_pages(question)
+            if len(images) != len(groups) or (
+                len(requested_pages) > 1
+                and not requested_pages.issubset({item.get("page") for item in rendered_items})
+            ):
+                return {
+                    "answer": "Chưa đủ bằng chứng.",
+                    "grounding_status": "unsupported",
+                    "reasoning_type": "multimodal",
+                    "pages": [],
+                    "evidence": [],
+                    "metadata": {"generator": "local-vlm", "image_count": len(images),
+                                 "answer_evidence_ids": [], "missing_visual_targets": True},
+                }
+        else:
+            selected_items = self._select_visual_items(question, visual_items, self.max_images)
+            for item in selected_items:
+                payload = self.image_loader(item)
+                if payload:
+                    images.append(payload)
+                    rendered_items.append(item)
 
         if not images:
             return None
@@ -464,7 +527,12 @@ class LocalMultimodalReasoner:
             and not re.search(r"\b(?:và|and|so sánh|so với|compare|versus|between|chênh lệch)\b", normalized)
         )
         context_items = evidence
-        if explicit_figure_target or focused_formula_target:
+        if groups:
+            context_items = [item for item in evidence if item in rendered_items or (
+                str(item.get("type", "")).lower() not in VISUAL_EVIDENCE_TYPES
+                and (item.get("document_id"), item.get("page")) in rendered_pages
+            )]
+        elif explicit_figure_target or focused_formula_target:
             context_items = []
         elif single_chart_percentage:
             context_items = [
@@ -475,7 +543,20 @@ class LocalMultimodalReasoner:
             item for item in context_items[:8]
             if (item.get("content") or item.get("caption") or "").strip()
         ]
-        context = self._context(context_items)
+        context = ""
+        if groups:
+            context = "\n".join(
+                f"Image {index}: page {item.get('page', '?')} — {str(item.get('caption') or item.get('type', ''))[:100]}"
+                for index, item in enumerate(rendered_items, 1)
+            )
+        included_context = []
+        for item in context_items:
+            line = self._context([item])
+            combined = f"{context}\n{line}" if context else line
+            if len(combined) > 2400:
+                break
+            context = combined
+            included_context.append(item)
 
         answer = self.backend.generate(
             question=question,
@@ -488,7 +569,7 @@ class LocalMultimodalReasoner:
 
         # Cite only evidence actually supplied to the model as image or text.
         cited_evidence = [
-            item for item in evidence if item in rendered_items or item in context_items
+            item for item in evidence if item in rendered_items or item in included_context
         ]
         pages = sorted({item.get("page") for item in cited_evidence if item.get("page") is not None})
         return {

@@ -372,7 +372,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
     ? answer.evidence.filter(item => citedIds.has(item.evidence_id)) : [];
   const additionalEvidence = answer?.evidence.filter(item => !citedEvidence.includes(item)) || [];
   const renderEvidence = (e: Evidence, index: number) => <button className="evidence" key={`${e.document_id}:${e.evidence_id}`} onClick={() => locate(e)}>
-    {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
+    {visualTypes.has(e.type) && <img className="evidence-thumbnail" src={api.evidenceImage(e.document_id, e.evidence_id, turn.query_id)} alt={e.caption || `Bằng chứng trang ${e.page}`} loading="lazy"/>}
     <div className="chat-source-content"><div className="chat-source-meta"><b>{index + 1}</b><small>Trang {e.page}</small><span>{typeLabels[e.type] || e.type}</span></div><p>{e.caption || e.content || 'Vùng hình ảnh'}</p></div><span className="chat-source-locate" aria-label="Xem trên trang">⌖</span>
   </button>;
 

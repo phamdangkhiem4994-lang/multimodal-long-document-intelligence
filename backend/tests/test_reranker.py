@@ -1,6 +1,15 @@
-import numpy as np
+import sys
+from types import SimpleNamespace
 
-from app.retrieval.reranker import CandidateReranker, CrossEncoderReranker, create_reranker
+import numpy as np
+import pytest
+
+from app.retrieval.reranker import (
+    CandidateReranker,
+    CrossEncoderReranker,
+    create_reranker,
+    resolve_reranker_device,
+)
 
 
 def _candidate(evidence_id, content, fusion):
@@ -127,6 +136,82 @@ def test_auto_reranker_uses_cross_encoder_when_local_model_exists(tmp_path):
     assert isinstance(reranker, CrossEncoderReranker)
 
 
+def test_auto_reranker_uses_cuda_when_gpu_has_sufficient_headroom(monkeypatch):
+    gib = 1024**3
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            mem_get_info=lambda: (3 * gib, 12 * gib),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    assert resolve_reranker_device("auto") == "cuda"
+
+
+def test_auto_reranker_uses_cpu_for_small_or_busy_gpu(monkeypatch):
+    gib = 1024**3
+    small_gpu = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            mem_get_info=lambda: (3 * gib, 6 * gib),
+        )
+    )
+    busy_gpu = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            mem_get_info=lambda: (int(1.5 * gib), 12 * gib),
+        )
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", small_gpu)
+    assert resolve_reranker_device("auto") == "cpu"
+
+    monkeypatch.setitem(sys.modules, "torch", busy_gpu)
+    assert resolve_reranker_device("auto") == "cpu"
+
+
+def test_explicit_cpu_reranker_device_is_preserved():
+    assert resolve_reranker_device("cpu") == "cpu"
+
+
+def test_cuda_out_of_memory_retries_cross_encoder_on_cpu(tmp_path):
+    factory_devices = []
+
+    class FakeModel:
+        def __init__(self, device):
+            self.device = device
+
+        def predict(self, pairs, **kwargs):
+            if self.device == "cuda":
+                raise RuntimeError("CUDA out of memory")
+            return np.asarray([2.0, -1.0])
+
+    def factory(path, **kwargs):
+        factory_devices.append(kwargs["device"])
+        return FakeModel(kwargs["device"])
+
+    reranker = CrossEncoderReranker(
+        tmp_path,
+        device="cuda",
+        model_factory=factory,
+    )
+    ranked = reranker.rerank(
+        "export demand",
+        [
+            _candidate("weak", "Revenue was 130.", 0.3),
+            _candidate("strong", "Export demand recovered.", 0.3),
+        ],
+        top_k=1,
+    )
+
+    assert ranked[0]["evidence_id"] == "weak"
+    assert reranker.mode == "cross-encoder"
+    assert reranker.device == "cpu"
+    assert reranker.device_fallback_reason == "cuda_out_of_memory"
+    assert factory_devices == ["cuda", "cpu"]
+
+
 def test_heuristic_reranker_uses_context_path_to_disambiguate_same_number():
     reranker = CandidateReranker()
     ranked = reranker.rerank(
@@ -145,6 +230,52 @@ def test_heuristic_reranker_uses_context_path_to_disambiguate_same_number():
     )
 
     assert ranked[0]["evidence_id"] == "theory"
+
+
+@pytest.mark.parametrize("use_model", [False, True])
+def test_item_locator_respects_explicit_chapter_with_repeated_item_numbers(tmp_path, use_model):
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            return np.asarray([1.5, 0.0])
+
+    reranker = (
+        CrossEncoderReranker(tmp_path, model_factory=lambda *args, **kwargs: FakeModel())
+        if use_model else CandidateReranker()
+    )
+    candidates = [
+        {
+            **_candidate("wrong-chapter", "14. Biến static là gì?", 0.90),
+            "level": "item",
+            "item_number": 14,
+            "context_path": ["CHƯƠNG 13", "CÂU HỎI LÝ THUYẾT"],
+        },
+        {
+            **_candidate("right-chapter", "14. Biến static là gì?", 0.65),
+            "level": "item",
+            "item_number": 14,
+            "context_path": ["CHƯƠNG 3: Lập trình hướng đối tượng", "CÂU HỎI LÝ THUYẾT"],
+        },
+    ]
+
+    ranked = reranker.rerank("Trong chương 3, câu hỏi lý thuyết số 14 là gì?", candidates, 2)
+
+    assert ranked[0]["evidence_id"] == "right-chapter"
+    assert ranked[0]["component_scores"]["chapter_scope"] == 1.0
+    assert ranked[1]["component_scores"]["chapter_scope"] == -1.0
+
+    unscoped = reranker.rerank("Câu hỏi lý thuyết số 14 là gì?", candidates, 2)
+    assert unscoped[0]["evidence_id"] == "wrong-chapter"
+    assert all(item["component_scores"]["chapter_scope"] == 0.0 for item in unscoped)
+
+
+def test_chapter_scope_is_neutral_for_unknown_or_multiple_chapters():
+    query = "Which item in chapter 3 discusses caching?"
+    candidate = {"context_path": ["Chapter 3: Architecture", "Exercises"]}
+    assert CandidateReranker._chapter_scope_match(query, candidate) == 1.0
+    assert CandidateReranker._chapter_scope_match(query, {"context_path": ["Exercises"]}) == 0.0
+    assert CandidateReranker._chapter_scope_match(
+        "Which item in chapter 3 or chapter 4 discusses caching?", candidate
+    ) == 0.0
 
 
 def test_cross_encoder_scores_context_path_together_with_content(tmp_path):

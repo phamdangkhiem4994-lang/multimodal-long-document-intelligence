@@ -1,7 +1,7 @@
 import pymupdf
 
 from app.ingestion.layout import extract_tables
-from app.reasoning.answer_selection import select_table_growth
+from app.reasoning.answer_selection import matrix_lookup, select_table_growth
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.retrieval.reranker import CandidateReranker
 
@@ -12,6 +12,42 @@ def test_unrelated_dated_header_is_not_a_grounded_answer():
     result = GroundedAnswerGenerator().generate('Workspace upload recovery QA fixture là gì?', evidence)
     assert result['grounding_status'] == 'unsupported'
     assert result['metadata']['answer_evidence_ids'] == []
+
+
+def test_matrix_lookup_preserves_grid_coordinates_and_multiple_entities():
+    box = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    evidence = [{'evidence_id': 'matrix', 'page': 8, 'type': 'table',
+                 'provenance': ['pdf_native:table'], 'metadata': {
+                     'column_headers': ['', 'Device 1', 'Device 2', 'Device 10'],
+                     'matrix_column_headers': True,
+                     'rows': [['Range (km)', '90', '120', '999'], ['Drive', 'FWD', 'AWD', 'RWD']],
+                     'cell_bboxes': [[None, box, box, box], [None, box, box, box]],
+                 }}]
+    recognized, answer = matrix_lookup('What are the Range and Drive of Device 1 and Device 2?', evidence)
+    assert recognized and answer
+    text, evidence_id, cells = answer
+    assert evidence_id == 'matrix' and '90 km' in text and '120 km' in text
+    assert '999' not in text and 'Device 10' not in text
+    assert [(cell['row_index'], cell['column_index']) for cell in cells] == [(0, 1), (1, 1), (0, 2), (1, 2)]
+    assert all(cell['bbox'] == box and cell['page'] == 8 and cell['provenance'] == ['pdf_native:table'] for cell in cells)
+    evidence[0]['metadata']['rows'][1][2] = ''
+    assert matrix_lookup('What are the Range and Drive of Device 1 and Device 2?', evidence) == (True, None)
+
+
+def test_matrix_lookup_rejects_conflicting_values_and_supports_row_orientation():
+    box = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    evidence = [{'evidence_id': 'row-matrix', 'page': 9, 'type': 'table', 'metadata': {
+        'rows': [['Product', 'Range (km)', 'Drive'], ['Alpha 1', '100', 'AWD']],
+        'cell_bboxes': [[None, None, None], [None, box, box]],
+    }}]
+    query = 'What are the Range and Drive of Alpha 1?'
+    recognized, answer = matrix_lookup(query, evidence)
+    assert recognized and answer and '100 km' in answer[0]
+    assert [(cell['row_index'], cell['column_index']) for cell in answer[2]] == [(1, 1), (1, 2)]
+    other = {**evidence[0], 'evidence_id': 'conflicting-matrix', 'metadata': {
+        **evidence[0]['metadata'], 'rows': [['Product', 'Range (km)', 'Drive'], ['Alpha 1', '200', 'AWD']],
+    }}
+    assert matrix_lookup(query, [*evidence, other]) == (True, None)
 
 
 def test_unrelated_retrieved_paragraphs_do_not_become_a_grounded_fallback():

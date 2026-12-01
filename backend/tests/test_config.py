@@ -44,6 +44,7 @@ def test_default_settings_auto_detect_local_models():
     assert settings.text_embedding_model_path.as_posix() == "models/text-embedding"
     assert settings.reranker_provider == "auto"
     assert settings.reranker_model_path.as_posix() == "models/reranker"
+    assert settings.reranker_device == "auto"
     assert settings.vlm_device == "auto"
     assert settings.ocr_provider == "auto"
 

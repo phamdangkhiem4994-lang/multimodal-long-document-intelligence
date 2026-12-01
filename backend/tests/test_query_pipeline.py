@@ -325,6 +325,32 @@ def test_compound_question_recovers_evidence_for_second_clause():
     assert len(answer["metadata"]["retrieval"]["subqueries"]) == 2
 
 
+def test_compound_year_lookup_retrieves_and_cites_each_requested_cell():
+    def table(eid, page, metric, year, value):
+        return {"evidence_id": eid, "document_id": "report", "page": page,
+                "type": "table", "content": f"{metric} {year}: {value}", "score": .8,
+                "metadata": {"rows": [["Chỉ tiêu", year], [metric, value]], "unit": "tỷ VNĐ"}}
+
+    revenue = table("revenue", 11, "Doanh thu", "2023", "100")
+    profit = table("profit", 35, "Lợi nhuận", "2024", "25")
+
+    class ClauseRetriever:
+        def search(self, query, top_k=5, document_id=None):
+            return RetrievalResult(query=query, evidence=[profit] if query.casefold().startswith("lợi nhuận") else [revenue])
+
+        def expand(self, evidence):
+            return evidence
+
+    answer = QueryPipeline(ClauseRetriever()).run(
+        "Doanh thu năm 2023 là bao nhiêu và lợi nhuận năm 2024 là bao nhiêu?",
+        document_id="report",
+    )
+    assert answer["grounding_status"] == "grounded"
+    assert answer["pages"] == [11, 35]
+    assert "100" in answer["answer"] and "25" in answer["answer"]
+    assert answer["metadata"]["answer_evidence_ids"] == ["revenue", "profit"]
+
+
 def test_hybrid_retrieval_keeps_deep_table_candidate_eligible_for_reranking():
     class DeepTableIndexer:
         def __init__(self):
@@ -581,6 +607,40 @@ def test_query_pipeline_skips_vlm_when_structured_table_can_select_requested_yea
     assert "2024: 62.849 tỷ VNĐ" in result["answer"]
     assert len(result["metadata"]["selected_cells"]) == 2
     assert reasoner.called is False
+
+
+def test_query_pipeline_recalls_matrix_by_detached_headers_and_field():
+    box = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    document = {
+        'document_id': 'matrix-document',
+        'pages': [
+            {'number': 1, 'width': 600, 'height': 800, 'elements': [
+                {'element_id': 'distractor', 'type': 'text', 'page': 1,
+                 'content': 'Delivery date of Device 1 and Device 2 is discussed separately.'},
+            ]},
+            {'number': 2, 'width': 600, 'height': 800, 'elements': [
+                {'element_id': 'matrix', 'type': 'table', 'page': 2,
+                 'content': 'Delivery date | January 2024 | February 2025\nDrive | FWD | AWD',
+                 'metadata': {'column_headers': ['', 'Device 1', 'Device 2'],
+                              'matrix_column_headers': True,
+                              'rows': [['Delivery date', 'January 2024', 'February 2025'],
+                                       ['Drive', 'FWD', 'AWD']],
+                              'cell_bboxes': [[None, box, box], [None, box, box]]}},
+            ]},
+        ],
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index(document)
+    retriever = HybridRetrievalService(indexer)
+    query = 'What is the delivery date of Device 1 and Device 2?'
+    retrieval = retriever.search(query, top_k=1, document_id='matrix-document')
+    assert retrieval.evidence[0]['type'] == 'table'
+    assert 'matrix_cell' in retrieval.metadata['sources']
+    result = QueryPipeline(retriever).run(query, document_id='matrix-document', top_k=1)
+    assert result['grounding_status'] == 'grounded'
+    assert 'January 2024' in result['answer'] and 'February 2025' in result['answer']
+    assert [(cell['row_index'], cell['column_index'])
+            for cell in result['metadata']['selected_cells']] == [(0, 1), (0, 2)]
 
 
 def test_query_pipeline_skips_vlm_when_structured_table_can_select_metric_row():
@@ -3045,6 +3105,39 @@ def test_query_pipeline_rejects_vlm_insufficient_evidence_without_false_citation
     assert result["evidence"] == []
     assert result["metadata"]["multimodal_validation_rejection"] == "insufficient_evidence"
     assert result["metadata"]["answer_evidence_ids"] == []
+
+
+def test_multiple_visual_targets_do_not_accept_single_chart_resolution():
+    from app.reasoning.multimodal_reasoner import LocalMultimodalReasoner
+
+    class Retriever(StaticRetriever):
+        def resolve_chart_percentage(self, *args):
+            raise AssertionError("Single-chart resolver cannot answer the comparison")
+
+    class Backend:
+        def generate(self, **kwargs):
+            raise AssertionError("Missing figure must be detected before inference")
+
+    evidence = [{**_visual_evidence(), "caption": "Hình 2. Biểu đồ doanh thu"}]
+    result = QueryPipeline(
+        Retriever(evidence),
+        multimodal_reasoner=LocalMultimodalReasoner(Backend(), image_loader=lambda item: b"image"),
+    ).run("So sánh Hình 2 và Hình 3", document_id="annual-report")
+
+    assert result["grounding_status"] == "unsupported"
+    assert result["evidence"] == []
+    assert result["metadata"]["multimodal_validation_rejection"] == "insufficient_evidence"
+
+
+def test_matching_figure_caption_recognizes_each_requested_figure_on_its_page():
+    def caption(number):
+        return {"type": "caption", "content": f"Hình {number}. Kiến trúc", "bbox": {"x0": 1}}
+
+    question = "So sánh Hình 2 và Hình 3"
+    first, second = caption(2), caption(3)
+    assert HybridRetrievalService._matching_figure_caption({"elements": [first]}, question) == first
+    assert HybridRetrievalService._matching_figure_caption({"elements": [second]}, question) == second
+    assert HybridRetrievalService._matching_figure_caption({"elements": [first, second]}, question) is None
 
 
 def test_vlm_refusal_overrides_optimistic_text_sufficiency():

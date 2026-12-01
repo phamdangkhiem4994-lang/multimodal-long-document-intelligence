@@ -367,6 +367,121 @@ def select_year_row(query, evidence):
     return answer, item['evidence_id'], [cell]
 
 
+def _matrix_field_matches(label, query):
+    normalized = _normalized_label(label)
+    # Units are printed in the label, but may be omitted from the question.
+    field = _normalized_label(re.sub(r'\([^)]*\)', '', str(label)))
+    aliases = {field, normalized}
+    if 'di chuyen toi da' in normalized and 'lan sac' in normalized:
+        aliases.update({'pham vi di chuyen toi da', 'kha nang di chuyen toi da',
+                        'quang duong di chuyen toi da', 'maximum range', 'driving range'})
+    if 'ban giao' in normalized and 'khach hang' in normalized:
+        aliases.update({'bat dau giao xe', 'thoi diem giao xe', 'thoi diem ban giao', 'delivery date'})
+    return any(alias and re.search(r'\b' + re.escape(alias) + r'\b', query) for alias in aliases)
+
+
+def matrix_header_recovery_candidate(query, item):
+    metadata = item.get('metadata') or {}
+    rows = metadata.get('rows') or []
+    if (item.get('type') != 'table' or 'matrix_column_headers' in metadata
+            or not item.get('bbox') or len(rows) < 2 or len(rows[0]) < 3):
+        return False
+    headers = metadata.get('column_headers') or rows[0]
+    return (not _normalized_label(headers[0]) or all(re.search(r'\d', str(v)) for v in rows[0][1:])) and any(
+        row and _matrix_field_matches(row[0], _normalized_label(query)) for row in rows)
+
+
+def matrix_lookup(query, evidence):
+    """Resolve explicit entity/field intersections, retaining original grid coordinates.
+
+    Return whether a matrix request was recognized, plus a complete answer or None.
+    A partial or contradictory matrix must not be serialized as an answer.
+    """
+    normalized = _normalized_label(query)
+    if (locator_query(query) or entity_percentage_request(query)
+            or re.search(r'\b(?:so sanh|so voi|lon hon|nho hon|cao hon|thap hon|chenh lech|tang|giam|difference|compare|footnote|chu thich)\b', normalized)):
+        return False, None
+    requested_entities = set()
+    requested_fields = set()
+    candidates = []
+    for item in evidence:
+        if item.get('type') != 'table' or not _table_matches(query, item):
+            continue
+        metadata = item.get('metadata') or {}
+        rows = metadata.get('rows') or []
+        headers = metadata.get('column_headers') or (rows[0] if rows else [])
+        if len(rows) < 2 or len(headers) < 3 or any(len(row) != len(headers) for row in rows):
+            continue
+        external = [_normalized_label(h) for h in headers] != [_normalized_label(h) for h in rows[0]]
+        data = list(enumerate(rows))[0 if external else 1:]
+        transposed = bool(metadata.get('matrix_column_headers')) or not _normalized_label(headers[0])
+        if transposed:
+            entities = [(col, h) for col, h in enumerate(headers) if col]
+            fields = [(row, cells[0]) for row, cells in data]
+        else:
+            # Do not intercept the existing year, ownership or experiment selectors.
+            # A row-oriented matrix must explicitly identify its entity dimension.
+            if _normalized_label(headers[0]) not in {
+                    'model', 'model name', 'product', 'product name', 'device', 'device name',
+                    'entity', 'ten san pham', 'san pham', 'mau xe', 'ten mau xe',
+                    'mau', 'thiet bi', 'ten thiet bi', 'doi tuong'}:
+                continue
+            entities = [(row, cells[0]) for row, cells in data]
+            fields = [(col, h) for col, h in enumerate(headers) if col]
+        entities = [(index, str(label)) for index, label in entities
+                    if len(_normalized_label(label)) >= 3
+                    and not _normalized_label(label).isdigit()
+                    and re.search(r'\b' + re.escape(_normalized_label(label)) + r'\b', normalized)]
+        fields = [(index, str(label)) for index, label in fields if _matrix_field_matches(label, normalized)]
+        if not entities or not fields:
+            continue
+        entity_keys = {_normalized_label(label) for _, label in entities}
+        field_keys = {_normalized_label(label) for _, label in fields}
+        requested_entities.update(entity_keys)
+        requested_fields.update(field_keys)
+        if len(entity_keys) != len(entities) or len(field_keys) != len(fields):
+            continue
+        boxes = metadata.get('cell_bboxes') or []
+        cells = []
+        complete = True
+        for entity_index, entity in entities:
+            for field_index, field in fields:
+                row, col = (field_index, entity_index) if transposed else (entity_index, field_index)
+                value = ' '.join(str(rows[row][col] or '').split())
+                bbox = boxes[row][col] if row < len(boxes) and col < len(boxes[row]) else None
+                if not value or value in {'-', '–', '—', 'N/A'} or not bbox:
+                    complete = False
+                    continue
+                unit_match = re.search(r'\((km|mm|cm|m|kg|kWh|kW|%|USD|VNĐ)\)', field, re.I)
+                unit = unit_match[1] if unit_match else ''
+                cells.append({'evidence_id': item['evidence_id'], 'page': item.get('page'),
+                              'row_index': row, 'column_index': col, 'header': ' '.join(str(headers[col]).split()),
+                              'label': ' '.join(str(rows[row][0]).split()), 'entity': ' '.join(entity.split()),
+                              'metric': ' '.join(field.split()), 'value': value, 'unit': unit, 'bbox': bbox,
+                              'provenance': item.get('provenance', [])})
+        if complete:
+            candidates.append((entity_keys, field_keys, item, cells))
+    if not requested_entities or not requested_fields:
+        return False, None
+    complete = [entry for entry in candidates if entry[0] == requested_entities and entry[1] == requested_fields]
+    signatures = {tuple(sorted((_normalized_label(c['entity']), _normalized_label(c['metric']), c['value'], c['unit'])
+                               for c in entry[3])) for entry in complete}
+    if len(signatures) != 1:
+        return True, None
+    _, _, item, cells = complete[0]
+    answers = []
+    for entity in dict.fromkeys(cell['entity'] for cell in cells):
+        values = []
+        for cell in cells:
+            if cell['entity'] != entity:
+                continue
+            unit = cell['unit']
+            suffix = f' {unit}' if unit and not cell['value'].casefold().endswith(unit.casefold()) else ''
+            values.append(f"{cell['metric']}: {cell['value']}{suffix}")
+        answers.append(entity + ': ' + '; '.join(values) + '.')
+    return True, (' '.join(answers), item['evidence_id'], cells)
+
+
 def select_metric_row(query, evidence):
     if locator_query(query) or any(s in query.casefold() for s in ('cao hơn', 'so với', 'tăng', 'giảm', 'so sánh')):
         return None

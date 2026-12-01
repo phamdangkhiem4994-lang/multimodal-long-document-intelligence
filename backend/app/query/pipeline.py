@@ -6,6 +6,8 @@ import re
 from app.reasoning.answer_selection import (
     entity_ownership_row_match,
     entity_percentage_request,
+    matrix_lookup,
+    matrix_header_recovery_candidate,
     select_entity_percentage_cells,
     select_metric_row,
     select_percentage_point_difference,
@@ -16,6 +18,7 @@ from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.document_summary import is_document_summary_query, summarize_document
 from app.reasoning.multimodal_reasoner import (
     DisabledMultimodalReasoner,
+    LocalMultimodalReasoner,
     VISUAL_EVIDENCE_TYPES,
     has_visual_evidence,
 )
@@ -137,6 +140,16 @@ class QueryPipeline:
             item["evidence_id"]: item for item in complete_headers(matches)
         }
         return [hydrated.get(item.get("evidence_id"), item) for item in evidence]
+
+    def _enrich_matrix_evidence(self, question: str, evidence: list[dict]) -> list[dict]:
+        recover = getattr(self.retriever, 'recover_matrix_headers', None)
+        if not callable(recover):
+            return evidence
+        matches = [item for item in evidence if matrix_header_recovery_candidate(question, item)]
+        if not matches:
+            return evidence
+        hydrated = {item['evidence_id']: item for item in recover(matches)}
+        return [hydrated.get(item.get('evidence_id'), item) for item in evidence]
 
     @classmethod
     def _text_support_coverage(cls, question: str, evidence: list[dict]) -> float:
@@ -420,6 +433,7 @@ class QueryPipeline:
                 seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
         context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
         context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
+        context["evidence"] = self._enrich_matrix_evidence(question, context["evidence"])
         sufficiency = assess_evidence_sufficiency(question, context["evidence"])
         sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
         supplemental_retrieval = False
@@ -465,6 +479,7 @@ class QueryPipeline:
                 expanded = expand_adjacent(expanded, seed_ids)
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
             context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
+            context["evidence"] = self._enrich_matrix_evidence(question, context["evidence"])
             sufficiency = assess_evidence_sufficiency(question, context["evidence"])
             sufficiency = self._with_claim_grounding(sufficiency, context["claims"])
             supplemental_retrieval = True
@@ -472,6 +487,11 @@ class QueryPipeline:
 
         sufficiency["supplemental_retrieval"] = supplemental_retrieval
         visual_intent = bool(retrieval.metadata.get("visual_intent"))
+        multiple_visual_targets = (
+            visual_intent
+            and getattr(self.multimodal_reasoner, "enabled", False)
+            and LocalMultimodalReasoner.requires_multiple_targets(question)
+        )
         structured_synthesis = synthesize(
             question,
             context["evidence"],
@@ -576,6 +596,7 @@ class QueryPipeline:
         chart_resolver = getattr(self.retriever, "resolve_chart_percentage", None)
         if (
             visual_intent
+            and not multiple_visual_targets
             and document_id is not None
             and caller_claims_supported
             and callable(chart_resolver)
@@ -664,6 +685,7 @@ class QueryPipeline:
         text_support = self._text_support_coverage(question, answer_evidence)
         structured_table_answer = (
             select_entity_percentage_cells(question, answer_evidence)
+            or matrix_lookup(question, answer_evidence)[1]
             or select_percentage_point_difference(question, answer_evidence)
             or select_table_growth(question, answer_evidence)
             or select_year_cells(question, answer_evidence)
@@ -682,7 +704,7 @@ class QueryPipeline:
                     break
         needs_visual_reasoning = (
             visual_intent or text_support < 0.65
-        ) and structured_table_answer is None
+        ) and (structured_table_answer is None or multiple_visual_targets)
         # Native PDF text can answer coordinated narrative questions even when
         # a page-render copy has low literal coverage due to paraphrasing.
         # Actual visual elements and quantitative requests still use the usual path.
@@ -757,6 +779,13 @@ class QueryPipeline:
                         sufficiency["multimodal_refusal"] = True
             except Exception as exc:
                 multimodal_error = str(exc)
+
+        if not answer and multiple_visual_targets:
+            # A single-target answer cannot satisfy an explicit visual comparison.
+            sufficiency["sufficient"] = False
+            sufficiency["multimodal_refusal"] = True
+            if not multimodal_validation_rejection:
+                multimodal_validation_rejection = "insufficient_evidence"
 
         if not answer and not sufficiency["sufficient"]:
             answer = unsupported_answer(question, sufficiency)

@@ -1,5 +1,6 @@
 """Native PDF layout baseline. Coordinates are PDF points, not image pixels."""
 
+import math
 import re
 import statistics
 from .aligned_tables import extract_aligned_tables
@@ -67,6 +68,11 @@ def extract_native(page):
 
     for block in blocks:
         if block["type"] == 1:
+            x0, y0, x1, y1 = block["bbox"]
+            # MuPDF may report an empty/inverted rectangle for a clipped-out
+            # image. It has no visible region to cite or render.
+            if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
+                continue
             elements.append({
                 "type": "figure",
                 "content": "",
@@ -323,7 +329,7 @@ def normalize_table_rows(rows):
     ]
 
 
-def _extract_table_rows_by_cell(page, table):
+def _extract_table_rows_by_cell(page, table, page_words=None):
     """Use detected table geometry but read native text directly in each cell.
 
     `table.extract()` sometimes breaks words in Vietnamese / English PDFs,
@@ -346,6 +352,19 @@ def _extract_table_rows_by_cell(page, table):
                 # Merged/absent cells have no independent text box.
                 values.append("")
                 continue
+            if page_words is not None:
+                x0, y0, x1, y1 = cell
+                hits = [word for word in page_words
+                        if word[0] < x1 and word[2] > x0
+                        and word[1] < y1 and word[3] > y0]
+                if not hits:
+                    values.append("")
+                    continue
+                if len(hits) == 1:
+                    word = hits[0]
+                    if x0 <= word[0] and word[2] <= x1 and y0 <= word[1] and word[3] <= y1:
+                        values.append(word[4].strip())
+                        continue
             text = page.get_text(
                 "text", clip=pymupdf.Rect(cell), sort=True
             )
@@ -355,17 +374,65 @@ def _extract_table_rows_by_cell(page, table):
     return rows
 
 
+def _matrix_column_headers(table, rows, headers, page_words):
+    """Recover a detached, centered header line immediately above a native grid."""
+    if not rows or len(rows[0]) < 3 or len(headers) != len(rows[0]):
+        return None
+    if not str(headers[0] or '').strip() and all(str(h or '').strip() for h in headers[1:]):
+        return headers
+    if not page_words or not all(re.search(r'\d', str(v)) for v in rows[0][1:]):
+        return None
+    first_cells = table.rows[0].cells
+    if len(first_cells) != len(headers) or any(cell is None for cell in first_cells):
+        return None
+    top = table.bbox[1]
+    words = [w for w in page_words if top - 25 <= w[1] and w[3] <= top + .5
+             and table.bbox[0] <= w[0] and w[2] <= table.bbox[2]]
+    for baseline in sorted({w[3] for w in words}, reverse=True):
+        line = [w for w in words if abs(w[3] - baseline) <= 2]
+        groups = [[w for w in line if cell[0] <= w[0] and w[2] <= cell[2]]
+                  for cell in first_cells]
+        if groups[0] or any(not group for group in groups[1:]):
+            continue
+        if sum(map(len, groups)) != len(line):
+            continue
+        labels = ['']
+        for cell, group in zip(first_cells[1:], groups[1:]):
+            group.sort(key=lambda w: w[0])
+            label = ' '.join(w[4] for w in group)
+            center = (group[0][0] + group[-1][2]) / 2
+            if (len(group) > 4 or len(label) > 35 or not re.search(r'[^\W\d_]', label)
+                    or abs(center - (cell[0] + cell[2]) / 2) > (cell[2] - cell[0]) * .18):
+                break
+            labels.append(label)
+        if len(labels) == len(headers) and len(set(labels[1:])) == len(labels) - 1:
+            return labels
+    return None
+
+
 def extract_tables(page):
     elements = []
 
-    for table in page.find_tables().tables:
-        raw_rows = _extract_table_rows_by_cell(page, table)
+    tables = page.find_tables().tables
+    # Reuse native words for empty and single-word cells. Keep the clipped
+    # extraction for multi-word or boundary-crossing cells so text order and
+    # partial-word handling stay unchanged.
+    page_words = None
+    if tables and isinstance(page, pymupdf.Page) and page.rotation == 0:
+        page_words = page.get_text("words", flags=pymupdf.TEXTFLAGS_TEXT)
+        if any(w[0] >= w[2] or w[1] >= w[3] for w in page_words):
+            page_words = None
+    for table in tables:
+        raw_rows = _extract_table_rows_by_cell(page, table, page_words)
         rows = normalize_table_rows(raw_rows)
         columns = [i for i in range(max(map(len, raw_rows), default=0))
                    if any(i < len(row) and str(row[i] or "").strip() for row in raw_rows)]
         if not columns and rows:
             columns = list(range(len(rows[0])))
         headers = list(getattr(getattr(table, "header", None), "names", []) or [])
+        matrix_headers = _matrix_column_headers(table, raw_rows, headers, page_words)
+        if matrix_headers:
+            headers = matrix_headers
         grid = getattr(table, "rows", None)
         cells = None
         if grid is not None and len(grid) == len(rows) and all(
@@ -376,6 +443,7 @@ def extract_tables(page):
                          "content": "\n".join(" | ".join(row) for row in rows),
                          "metadata": {"rows": rows,
                                       "column_headers": [headers[i] for i in columns] if all(i < len(headers) for i in columns) else [],
+                                      "matrix_column_headers": bool(matrix_headers),
                                       "cell_bboxes": cells,
                                       "unit": _native_table_unit(page, table.bbox),
                                       "format": "row_serialization"},

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import gc
 from pathlib import Path
 from typing import Any, Callable
 
@@ -8,8 +9,33 @@ import numpy as np
 from app.reasoning.answer_selection import selection_bonus
 
 
+def resolve_reranker_device(requested: str) -> str:
+    """Use CUDA automatically only when a desktop-class GPU has safe headroom."""
+    normalized = (requested or "auto").strip().lower()
+    if normalized != "auto":
+        return normalized
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return "cpu"
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+    except Exception:
+        return "cpu"
+
+    minimum_total_bytes = 8 * 1024**3
+    minimum_free_bytes = 2 * 1024**3
+    if total_bytes >= minimum_total_bytes and free_bytes >= minimum_free_bytes:
+        return "cuda"
+    return "cpu"
+
+
 class CandidateReranker:
     """Lightweight offline reranker used before an optional model reranker."""
+
+    _CHAPTER_SCOPE_WEIGHT = 0.25
+    _CHAPTER_PATTERN = re.compile(r"\b(?:chương|chapter)\s+(\d+)\b(?![.\-]\d)", re.IGNORECASE)
 
     @staticmethod
     def _tokens(text: str) -> set[str]:
@@ -174,6 +200,15 @@ class CandidateReranker:
             "chart", "figure", "image", "table", "formula", "diagram", "plot"
         } else 0.0
 
+    @staticmethod
+    def _is_chart_query(query: str) -> bool:
+        lowered = query.casefold()
+        lowered = re.sub(r"\bđồ thị\s+tri thức\b|\bknowledge\s+graph\b", "", lowered)
+        if re.search(r"\b(?:biểu\s+đồ|đồ\s+thị|charts?|graphs?|plots?)\b", lowered):
+            return True
+        return (len(set(re.findall(r"\b(?:19|20)\d{2}\b", lowered))) >= 2
+                and bool(re.search(r"\b(?:xu\s+hướng|trend)\b", lowered)))
+
     @classmethod
     def _requested_granularity(cls, query: str) -> str | None:
         lowered = query.lower()
@@ -197,6 +232,24 @@ class CandidateReranker:
         if requested is None:
             return 0.0
         return 1.0 if candidate.get("level") == requested else 0.0
+
+    @classmethod
+    def _chapter_scope_match(cls, query: str, candidate: dict) -> float:
+        """Distinguish repeated item labels using an explicitly requested chapter."""
+        if cls._requested_granularity(query) != "item":
+            return 0.0
+        requested = {int(number) for number in cls._CHAPTER_PATTERN.findall(query)}
+        if len(requested) != 1:
+            return 0.0
+
+        chapters = set()
+        for label in candidate.get("context_path") or []:
+            match = cls._CHAPTER_PATTERN.match(str(label).strip())
+            if match:
+                chapters.add(int(match.group(1)))
+        if len(chapters) != 1:
+            return 0.0
+        return 1.0 if chapters == requested else -1.0
 
     def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
         query_tokens = self._tokens(query)
@@ -269,7 +322,12 @@ class CandidateReranker:
             components["explicit_comparison"] = comparison_bonus
             module_inventory_bonus = self._module_inventory_bonus(query, candidate)
             components["module_inventory"] = module_inventory_bonus
+            chapter_scope = self._chapter_scope_match(query, candidate)
+            components["chapter_scope"] = chapter_scope
             score += answer_selection + comparison_bonus + module_inventory_bonus
+            score += self._CHAPTER_SCOPE_WEIGHT * chapter_scope
+            score += 0.65 * float(components.get("chart_topic", 0.0))
+            score += 2.0 * float(components.get("matrix_cell", 0.0))
             # A complete enumerated answer beats isolated mentions of a topic.
             if (re.search(r"\b(?:ba|3)\s+(?:lĩnh vực|trụ cột)\b", query.casefold())
                     and any(word in query.casefold() for word in ("trọng tâm", "chính", "trụ cột"))
@@ -298,7 +356,9 @@ class CrossEncoderReranker:
         model_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.model_path = Path(model_path)
-        self.device = device
+        self.requested_device = (device or "auto").strip().lower()
+        self.device = resolve_reranker_device(self.requested_device)
+        self.device_fallback_reason: str | None = None
         self.batch_size = max(int(batch_size), 1)
         self.fallback = fallback or CandidateReranker()
         self._model_factory = model_factory
@@ -330,18 +390,44 @@ class CrossEncoderReranker:
         clipped = np.clip(scores, -30.0, 30.0)
         return 1.0 / (1.0 + np.exp(-clipped))
 
+    @staticmethod
+    def _is_cuda_oom(error: Exception) -> bool:
+        message = str(error).casefold()
+        return "out of memory" in message or "cublas_status_alloc_failed" in message
+
+    def _predict(self, pairs: list[tuple[str, str]]) -> np.ndarray:
+        options = {
+            "batch_size": self.batch_size,
+            "show_progress_bar": False,
+            "convert_to_numpy": True,
+        }
+        try:
+            return self._load().predict(pairs, **options)
+        except Exception as error:
+            if not self.device.startswith("cuda") or not self._is_cuda_oom(error):
+                raise
+
+            error.__traceback__ = None
+            self._model = None
+            gc.collect()
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+            self.device = "cpu"
+            self.device_fallback_reason = "cuda_out_of_memory"
+            return self._load().predict(pairs, **options)
+
     def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
         if not candidates:
             self.mode = "cross-encoder"
             return []
         try:
             pairs = [(query, self.fallback._candidate_text(item)) for item in candidates]
-            raw_scores = self._load().predict(
-                pairs,
-                batch_size=self.batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
+            raw_scores = self._predict(pairs)
             normalized = self._normalize(raw_scores)
         except Exception:
             self.mode = "heuristic-fallback"
@@ -400,7 +486,12 @@ class CrossEncoderReranker:
             components["explicit_comparison"] = comparison_bonus
             module_inventory_bonus = self.fallback._module_inventory_bonus(query, candidate)
             components["module_inventory"] = module_inventory_bonus
+            chapter_scope = self.fallback._chapter_scope_match(query, candidate)
+            components["chapter_scope"] = chapter_scope
             score += answer_selection + comparison_bonus + module_inventory_bonus
+            score += self.fallback._CHAPTER_SCOPE_WEIGHT * chapter_scope
+            score += 0.65 * float(components.get("chart_topic", 0.0))
+            score += 2.0 * float(components.get("matrix_cell", 0.0))
             ranked.append({**candidate, "score": score, "component_scores": components})
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:top_k]
@@ -410,7 +501,7 @@ def create_reranker(
     provider: str,
     *,
     model_path: str | Path | None = None,
-    device: str = "cpu",
+    device: str = "auto",
     batch_size: int = 4,
 ):
     normalized = provider.strip().lower()
