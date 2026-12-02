@@ -4,18 +4,23 @@ from difflib import SequenceMatcher
 import re
 
 from app.reasoning.answer_selection import (
+    anonymous_table_label,
     entity_ownership_row_match,
     entity_percentage_request,
     matrix_lookup,
     matrix_header_recovery_candidate,
+    ownership_request,
+    select_anonymous_table_name,
     select_entity_percentage_cells,
     select_metric_row,
     select_percentage_point_difference,
     select_table_growth,
     select_year_cells,
+    table_footnote_request,
 )
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.document_summary import is_document_summary_query, summarize_document
+from app.reasoning.multi_source import resolve_multi_source
 from app.reasoning.multimodal_reasoner import (
     DisabledMultimodalReasoner,
     LocalMultimodalReasoner,
@@ -128,7 +133,7 @@ class QueryPipeline:
         Only open PDF pages containing an exact legal-name row. This avoids
         rescanning unrelated tables in every retrieval/expansion result.
         """
-        if not entity_percentage_request(question):
+        if not ownership_request(question):
             return evidence
         complete_headers = getattr(self.retriever, "complete_table_column_headers", None)
         if not callable(complete_headers):
@@ -395,6 +400,40 @@ class QueryPipeline:
     ) -> dict:
         if is_document_summary_query(question) and not claims:
             return summarize_document(question, self.retriever, document_id)
+        if not claims:
+            multi_source = resolve_multi_source(question, self.retriever, document_id)
+            if multi_source is not None:
+                return multi_source
+        footnote = table_footnote_request(question)
+        alias = anonymous_table_label(question)
+        if footnote or alias:
+            if footnote:
+                resolve_footnote = getattr(self.retriever, 'table_footnote', None)
+                match = resolve_footnote(question, document_id) if callable(resolve_footnote) else None
+                missing_source, generator = 'chú thích khớp với bảng', 'table-footnote'
+            else:
+                batch = self.retriever.search(question, top_k=max(top_k, 10), document_id=document_id)
+                match = select_anonymous_table_name(question, alias, self.retriever.expand(batch.evidence))
+                missing_source, generator = 'tên thật được nêu rõ trong bảng', 'table-label-lookup'
+            text, source = match if match else ('', {})
+            evidence = [{**source, 'content': text}] if source else []
+            ids = [source['evidence_id']] if source else []
+            context = self.reasoning.prepare_answer_context(evidence, ids, claims or [])
+            sufficiency = self._with_claim_grounding(
+                {'sufficient': bool(source), 'missing': [] if source else [missing_source]},
+                context['claims'],
+            )
+            if sufficiency['sufficient']:
+                result = {
+                    'answer': text, 'grounding_status': 'grounded', 'pages': [source['page']],
+                    'evidence': [source], 'metadata': {'query': question, 'generator': generator,
+                                                   'answer_evidence_ids': ids, 'selected_cells': [],
+                                                   'evidence_sufficiency': sufficiency},
+                }
+            else:
+                result = unsupported_answer(question, sufficiency)
+            result['claims'] = context['claims']
+            return result
         retrieval = self.retriever.search(question, top_k=top_k, document_id=document_id)
         formula_answer = self._native_formula_answer(
             question, retrieval.evidence, retrieval.metadata, claims,
@@ -512,6 +551,7 @@ class QueryPipeline:
                 ]
                 structured_visual_deferable = bool(
                     visual_intent
+                    and not ownership_request(question)
                     and caller_claims_supported
                     and unsupported_requirements
                     and all(
@@ -703,7 +743,7 @@ class QueryPipeline:
                 if structured_table_answer is not None:
                     break
         needs_visual_reasoning = (
-            visual_intent or text_support < 0.65
+            not ownership_request(question) and (visual_intent or text_support < 0.65)
         ) and (structured_table_answer is None or multiple_visual_targets)
         # Native PDF text can answer coordinated narrative questions even when
         # a page-render copy has low literal coverage due to paraphrasing.

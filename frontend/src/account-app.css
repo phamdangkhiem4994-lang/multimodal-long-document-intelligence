@@ -853,13 +853,37 @@
 .account-app .conversation-composer textarea { height: 58px; min-height: 58px; max-height: 160px; padding: 10px 11px; border-radius: 10px; font-size: 13px; resize: vertical; }
 .account-app .composer-actions .primary { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; padding: 0; flex-shrink: 0; }
 .composer-actions small { white-space: normal; }
+.conversation-resizer { display: none; }
 @media (min-width: 851px) {
-  .reader-panel main.workspace { grid-template-columns: minmax(150px, 205px) minmax(0, 1fr) minmax(300px, min(37%, 640px)); }
-  .reader-panel.reader-library-hidden main.workspace { grid-template-columns: minmax(0, 1fr) minmax(300px, min(40%, 660px)); }
+  .reader-panel main.workspace { grid-template-columns: minmax(150px, 205px) minmax(0, 1fr) var(--reader-chat-width, clamp(275px, 30%, 400px)); }
+  .reader-panel.reader-library-hidden main.workspace { grid-template-columns: minmax(0, 1fr) var(--reader-chat-width, clamp(275px, 30%, 400px)); }
+  .reader-panel .workspace > .conversation { position: relative; min-width: 0; }
+  .conversation-resizer {
+    display: grid;
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 10px;
+    z-index: 4;
+    place-items: center;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .conversation-resizer::before {
+    content: "";
+    width: 3px;
+    height: 33px;
+    border-radius: 4px;
+    background: var(--app-line);
+  }
+  .conversation-resizer:is(:hover, :focus-visible),
+  .workspace-chat-resizing .conversation-resizer { background: var(--app-soft); outline: none; }
+  .conversation-resizer:is(:hover, :focus-visible)::before,
+  .workspace-chat-resizing .conversation-resizer::before { background: var(--app-accent); }
+  .workspace-chat-resizing, .workspace-chat-resizing * { cursor: col-resize !important; user-select: none !important; }
 }
 @media (min-width: 851px) and (max-width: 1100px) {
-  .reader-panel main.workspace { grid-template-columns: minmax(135px, 160px) minmax(0, 1fr) minmax(245px, 35%); }
-  .reader-panel.reader-library-hidden main.workspace { grid-template-columns: minmax(0, 1fr) minmax(270px, 40%); }
+  .reader-panel main.workspace { grid-template-columns: minmax(135px, 160px) minmax(0, 1fr) var(--reader-chat-width, clamp(215px, 30%, 400px)); }
+  .reader-panel.reader-library-hidden main.workspace { grid-template-columns: minmax(0, 1fr) var(--reader-chat-width, clamp(215px, 30%, 400px)); }
   .account-app .conversation-body { padding: 14px 10px; }
   .chat-assistant { gap: 7px; }
 }

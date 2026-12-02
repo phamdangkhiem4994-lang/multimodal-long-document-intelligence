@@ -379,8 +379,8 @@ def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, or
     for index, (item, cell) in enumerate(operands, 1):
         raw = cell["value"]
         facts.append({
-            "fact_id": f"f{ordinal}-{index}", "metric": cell["label"],
-            "entity": item.get("document_id"), "period": cell["header"],
+            "fact_id": f"f{ordinal}-{index}", "metric": cell.get("metric", cell["label"]),
+            "entity": cell.get("entity", item.get("document_id")), "period": None if cell.get("entity") else cell["header"],
             "value": _format_decimal(_number(raw)), "raw_value": raw,
             "unit": cell.get("unit") or ("percent" if is_pp else ""),
             "source_refs": [_source(item, cell)],

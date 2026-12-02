@@ -8,9 +8,10 @@ from typing import Any
 import pymupdf
 
 from app.ingestion.layout import extract_tables, table_cell_bboxes, table_rows_match
-from app.reasoning.answer_selection import entity_ownership_row_match, entity_percentage_request, focus_tokens, matrix_lookup, matrix_header_recovery_candidate
+from app.reasoning.answer_selection import entity_ownership_row_match, focus_tokens, matrix_lookup, matrix_header_recovery_candidate, ownership_request
+from app.reasoning.answer_selection import table_footnote_markers, table_footnote_texts
 from .context_expansion import expand_context
-from .chart_resolver import resolve_percentage_from_legend
+from .chart_resolver import resolve_labeled_horizontal_value, resolve_percentage_from_legend
 from .reranker import CandidateReranker
 
 
@@ -45,7 +46,7 @@ class HybridRetrievalService:
         These are candidate hints only: the answer pipeline still checks the
         real table headers and cell values before grounding a percentage.
         """
-        if self.indexer is None or not entity_percentage_request(query):
+        if self.indexer is None or not ownership_request(query):
             return []
         hits = []
         for key, item in getattr(self.indexer, "elements", {}).items():
@@ -73,6 +74,41 @@ class HybridRetrievalService:
                 hits.append({**item, 'id': item['evidence_id'], '_index_key': key,
                              'score': 1.0 if answer else 0.5})
         return hits
+
+    def table_footnote(self, query: str, document_id: str | None) -> tuple[str, dict] | None:
+        requested_pages = self.requested_pages(query)
+        matches: dict[str, dict] = {}
+        for identity, document in getattr(self.indexer, 'documents', {}).items():
+            if document_id is not None and identity != document_id:
+                continue
+            for page in document.get('pages', []):
+                if requested_pages and page['number'] not in requested_pages:
+                    continue
+                positioned = [item for item in page.get('elements', []) if item.get('bbox')]
+                tables = [item for item in positioned if item.get('type') == 'table']
+                for table in tables:
+                    markers = table_footnote_markers(query, table)
+                    if len(markers) != 1:
+                        continue
+                    marker = next(iter(markers))
+                    box = table['bbox']
+                    below = box['y1']
+                    # Stop before a second table in the same column.
+                    stop = min((other['bbox']['y0'] for other in tables
+                                if below <= other['bbox']['y0']
+                                and other['bbox']['x0'] < box['x1'] and other['bbox']['x1'] > box['x0']),
+                               default=below + 96)
+                    for item in positioned:
+                        location = item['bbox']
+                        if (item.get('type') != 'text' or not item.get('element_id')
+                                or not below <= location['y0'] < min(stop, below + 96)
+                                or not box['x0'] - 6 <= location['x0'] < box['x1']):
+                            continue
+                        for text in table_footnote_texts(item.get('content') or '', marker):
+                            note = self.indexer.evidence(identity, item['element_id'])
+                            if note:
+                                matches.setdefault(text, note)
+        return next(iter(matches.items())) if len(matches) == 1 else None
 
     def complete_table_column_headers(self, evidence: list[dict]) -> list[dict]:
         """Resolve legacy table headers and cell rectangles from the original PDF.
@@ -452,6 +488,29 @@ class HybridRetrievalService:
             )
         return rendered
 
+    def labeled_chart_values(self, document_id: str, company: str, series: str, year: str, pages: set[int]):
+        document = getattr(self.indexer, "documents", {}).get(document_id)
+        source = Path(str((document or {}).get("source_path") or ""))
+        if not source.is_file():
+            return
+        candidates = [item for item in self.indexer.elements.values()
+                      if item.get("document_id") == document_id and item.get("type") == "chart"
+                      and item.get("bbox") and (not pages or item["page"] in pages)
+                      and company.casefold() in item.get("content", "").casefold()
+                      and "doanh số" in item["content"].casefold()]
+        if not candidates:
+            return
+        with pymupdf.open(source) as pdf:
+            for item in candidates:
+                if 1 <= item["page"] <= len(pdf):
+                    proof = resolve_labeled_horizontal_value(pdf[item["page"] - 1], item["bbox"], year, series)
+                    if proof:
+                        yield {
+                            **item, "bbox": proof["bbox"],
+                            "provenance": [*item.get("provenance", []), "native_pdf_text", "year_row", "vector_legend_color"],
+                            "metadata": {**(item.get("metadata") or {}), "chart_label_proof": proof},
+                        }
+
     def resolve_chart_percentage(
         self,
         document_id: str,
@@ -754,6 +813,34 @@ class HybridRetrievalService:
                 seen.add(identity)
 
         return neighbors
+
+    def fact_contexts(self, anchor: re.Pattern, document_id: str, pages: set[int]):
+        """Recall matching native passages, allowing line breaks within one column."""
+        by_page: dict[int, list[dict]] = {}
+        for item in getattr(self.indexer, 'elements', {}).values():
+            if (item.get('document_id') == document_id and item.get('type') in {'text', 'paragraph'}
+                    and item.get('content') and (not pages or item['page'] in pages)):
+                by_page.setdefault(item['page'], []).append(item)
+        for items in by_page.values():
+            positioned = [item for item in items if item.get('bbox')]
+            for seed in items:
+                if not anchor.search(seed['content']):
+                    continue
+                yield [seed]
+                if not seed.get('bbox'):
+                    continue
+                box = seed['bbox']
+                column = sorted((item for item in positioned
+                                 if abs(item['bbox']['x0'] - box['x0']) <= 10
+                                 and abs(item['bbox']['y0'] - box['y0']) <= 74),
+                                key=lambda item: item['bbox']['y0'])
+                position = next(i for i, item in enumerate(column) if item is seed)
+                for start in range(max(0, position - 2), position + 1):
+                    for stop in range(position + 1, min(len(column), position + 3) + 1):
+                        window = column[start:stop]
+                        if len(window) > 1 and all(-1 <= right['bbox']['y0'] - left['bbox']['y1'] <= 12
+                                                   for left, right in zip(window, window[1:])):
+                            yield window
 
     def _metric_narrative_neighbors(self, evidence: list[dict], radius: int = 3) -> list[dict]:
         """Join table-like metric text to its nearby narrative on the same page.

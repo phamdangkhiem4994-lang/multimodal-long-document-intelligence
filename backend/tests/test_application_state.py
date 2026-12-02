@@ -99,9 +99,29 @@ def test_workspace_query_scopes_document_sources(tmp_path, monkeypatch, sample_n
         result = event['result']
         assert all(item['document_id'] == result['document_id'] for item in result['answer']['evidence'])
     assert len(main.application_state.history(first)) == 2
+    monkeypatch.setattr(main, 'application_state', AppState(main.application_state.path))
+    history = client.get(f'{path}/query/history')
+    assert history.status_code == 200
+    rounds = history.json()
+    assert len(rounds) == 2 and rounds[0]['round_id'] != rounds[1]['round_id']
+    assert [entry['status'] for entry in rounds] == ['complete', 'complete']
+    assert rounds[1]['question'] == payload['question']
+    assert rounds[1]['synthesis'] == events[-1]['synthesis']
+    assert [result['document_id'] for result in rounds[1]['results']] == [first, second]
+    assert rounds[1]['results'][0]['answer']['query_id'] == events[1]['result']['answer']['query_id']
+    assert client.get('/workspaces/unknown/query/history').status_code == 404
+    owner = client.get('/auth/status').json()['user']['user_id']
+    interrupted = main.application_state.start_workspace_round(owner, workspace, 'Interrupted comparison')
+    main.application_state.save_workspace_round_result(interrupted, 0, results[0])
+    main.application_state.recover_interrupted_workspace_rounds()
+    restored = client.get(f'{path}/query/history').json()[-1]
+    assert restored['round_id'] == interrupted and restored['status'] == 'interrupted'
+    assert restored['results'] == [results[0]]
     assert client.post(f'/documents/{second}/archive').status_code == 200
     assert client.post(f'{path}/query', json=payload).status_code == 409
     assert client.post(f'{path}/query/stream', json=payload).status_code == 409
+    assert client.delete(path).status_code == 200
+    assert client.get(f'{path}/query/history').status_code == 404
 
 
 def test_workspace_compares_native_pdf_table_values(tmp_path, monkeypatch):
@@ -119,7 +139,7 @@ def test_workspace_compares_native_pdf_table_values(tmp_path, monkeypatch):
                 page.draw_line((x, 130), (x, 190))
             for y in (130, 160, 190):
                 page.draw_line((60, y), (400, y))
-            for y, row in ((150, ('Metric', '2024', '2025')), (180, ('Revenue', '100', str(value)))):
+            for y, row in ((150, ('Metric', '2024', '2025')), (180, ('Revenue', str(value - 20), str(value)))):
                 for x, text in zip((70, 210, 310), row):
                     page.insert_text((x, y), text)
             pdf.save(path)
@@ -153,8 +173,30 @@ def test_workspace_compares_native_pdf_table_values(tmp_path, monkeypatch):
     for identity in ids:
         assert main.application_state.history(identity)[0]['question'] == question
 
+    follow_up = 'Còn năm 2024 thì sao?'
+    streamed = client.post(f'/workspaces/{workspace}/query/stream', json={
+        'question': follow_up, 'document_ids': list(reversed(ids)),
+    })
+    assert streamed.status_code == 200
+    events = [json.loads(line) for line in streamed.iter_lines()]
+    assert events[0] == {'type': 'context', 'resolved_question': 'Compare Revenue in 2024 in million VND across documents'}
+    comparison = events[-1]['synthesis']['comparisons'][0]
+    assert comparison['period'] == '2024' and comparison['numeric_summary']['difference'] == '60'
+    assert {value['value'] for value in comparison['values']} == {'100', '160'}
+    assert all(event['result']['answer']['metadata']['answer_route'] == 'exact_financial_row'
+               for event in events if event['type'] == 'result')
+    saved = client.get(f'/workspaces/{workspace}/query/history').json()[-1]
+    assert saved['question'] == follow_up and saved['resolved_question'] == events[0]['resolved_question']
+    assert client.post(f'/workspaces/{workspace}/query', json={
+        'question': 'Còn năm 2025 thì sao?', 'document_ids': ids[:1],
+    }).status_code == 422
 
-def test_workspace_stream_disconnect_skips_remaining_documents(monkeypatch):
+
+def test_workspace_stream_disconnect_skips_remaining_documents(tmp_path, monkeypatch):
+    client = setup_app(tmp_path, monkeypatch)
+    client.post('/auth/register', json={'email': 'demo@example.com', 'password': 'demo-password', 'display_name': 'Demo User'})
+    user = client.get('/auth/status').json()['user']
+    workspace_id = client.post('/workspaces', json={'name': 'Interrupted'}).json()['workspace_id']
     monkeypatch.setattr(main, '_workspace_query_documents', lambda *args: ['first', 'second'])
     calls = []
 
@@ -171,7 +213,7 @@ def test_workspace_stream_disconnect_skips_remaining_documents(monkeypatch):
     monkeypatch.setattr(main, '_workspace_document_result', document_result)
     request = Request()
     payload = main.WorkspaceQueryRequest(question='Revenue', document_ids=['first', 'second'])
-    response = main.stream_workspace_query('workspace', payload, request, {})
+    response = main.stream_workspace_query(workspace_id, payload, request, user)
 
     async def consume():
         iterator = response.body_iterator
@@ -181,6 +223,9 @@ def test_workspace_stream_disconnect_skips_remaining_documents(monkeypatch):
         assert [event async for event in iterator] == []
 
     asyncio.run(consume())
+    rounds = client.get(f'/workspaces/{workspace_id}/query/history').json()
+    assert len(rounds) == 1 and rounds[0]['status'] == 'cancelled'
+    assert [result['document_id'] for result in rounds[0]['results']] == ['first']
     assert calls == ['first']
 
 

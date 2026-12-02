@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { PointerEvent } from 'react';
 import { getDocument, GlobalWorkerOptions, TextLayer } from 'pdfjs-dist';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -10,10 +11,14 @@ import { pdfMatchingSpanIndices, pdfTextMatches } from './pdfSearch';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
-interface Props { document: DocumentSummary; pageNumber: number; highlight: Evidence | null; onPage: (n: number) => void; defaultZoom: number }
-export default function PDFViewer({document, pageNumber, highlight, onPage, defaultZoom}: Props) {
+interface Props { document: DocumentSummary; pageNumber: number; highlight: Evidence | null; onPage: (n: number) => void; defaultZoom: number; outlineJump: number }
+export default function PDFViewer({document, pageNumber, highlight, onPage, defaultZoom, outlineJump}: Props) {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [zoom, setZoom] = useState(defaultZoom / 100);
+  const [panOverride, setPanOverride] = useState<boolean | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{id: number; x: number; y: number; left: number; top: number} | null>(null);
+  const panEnabled = panOverride ?? zoom > 1;
   useEffect(() => setZoom(defaultZoom / 100), [defaultZoom, document.document_id]);
   const [fitWidth, setFitWidth] = useState(600);
   const [dimensions, setDimensions] = useState({width: 600, height: 800, sourceWidth:600, sourceHeight:800});
@@ -34,12 +39,20 @@ export default function PDFViewer({document, pageNumber, highlight, onPage, defa
 
   useEffect(() => {setDraftPage(String(pageNumber));}, [pageNumber]);
   useEffect(() => {
+    if (!outlineJump) return;
+    searchToken.current++;
+    setSearching(false);
+    setSearchedTerm('');
+    viewport.current?.scrollTo({top: 0, left: 0});
+  }, [outlineJump]);
+  useEffect(() => {
     const observer = new ResizeObserver(entries => setFitWidth(Math.max(200, entries[0].contentRect.width - 30)));
     if(viewport.current) observer.observe(viewport.current);
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
     setPdf(null); setError(''); setRendered(false); setFoundPages([]); setSearched(false); setTerm(''); setSearchedTerm(''); setSearching(false);
+    setPanOverride(null); setDragging(false); drag.current = null;
     searchToken.current++;
     let active = true;
     const controller = new AbortController();
@@ -147,6 +160,32 @@ export default function PDFViewer({document, pageNumber, highlight, onPage, defa
     finally {if(searchToken.current === token) setSearching(false);}
   }
   const bbox = highlight?.page === pageNumber && highlight.document_id === document.document_id ? highlight.bbox : null;
+
+  function startPan(event: PointerEvent<HTMLDivElement>) {
+    const frame = viewport.current;
+    if (!panEnabled || !rendered || event.pointerType !== 'mouse' || event.button !== 0 || !frame
+        || (frame.scrollWidth <= frame.clientWidth && frame.scrollHeight <= frame.clientHeight)) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = {id: event.pointerId, x: event.clientX, y: event.clientY,
+      left: frame.scrollLeft, top: frame.scrollTop};
+    setDragging(true);
+  }
+
+  function movePan(event: PointerEvent<HTMLDivElement>) {
+    const start = drag.current;
+    const frame = viewport.current;
+    if (!start || start.id !== event.pointerId || !frame) return;
+    frame.scrollLeft = start.left + start.x - event.clientX;
+    frame.scrollTop = start.top + start.y - event.clientY;
+  }
+
+  function stopPan(event: PointerEvent<HTMLDivElement>) {
+    if (drag.current?.id !== event.pointerId) return;
+    drag.current = null;
+    setDragging(false);
+  }
+
   return <div className="pdf-reader">
     <div className="pdf-toolbar">
       <button aria-label="Trang trước" disabled={pageNumber <= 1} onClick={() => onPage(pageNumber-1)}>←</button>
@@ -158,6 +197,9 @@ export default function PDFViewer({document, pageNumber, highlight, onPage, defa
       <span aria-label="Mức phóng to">{Math.round(zoom*100)}%</span>
       <button aria-label="Phóng to" disabled={zoom >= 2.5} onClick={() => setZoom(z => Math.min(2.5,z+.25))}>+</button>
       <button onClick={() => setZoom(1)}>Vừa chiều rộng</button>
+      <button type="button" className="pdf-pan-toggle" aria-pressed={panEnabled}
+        title={panEnabled ? 'Tắt kéo trang để chọn chữ' : 'Giữ chuột trái và kéo để di chuyển trang'}
+        onClick={() => setPanOverride(!panEnabled)}>Kéo trang</button>
     </div>
     <form className="pdf-find" onSubmit={e => {e.preventDefault(); void findText();}}>
       <input aria-label="Tìm chữ trong PDF" placeholder="Tìm chữ trong PDF…" value={term} onChange={e => setTerm(e.target.value)}/>
@@ -169,7 +211,10 @@ export default function PDFViewer({document, pageNumber, highlight, onPage, defa
     {error && <p role="alert" className="error">{error}</p>}
     <div className="pdf-scroll" ref={viewport}>
       {!rendered && !error && <p role="status" className="subtle">Đang hiển thị PDF…</p>}
-      <div className="pdf-paper" style={{width:dimensions.width,height:dimensions.height,visibility:rendered?'visible':'hidden'}}>
+      <div className={`pdf-paper${panEnabled ? ' pdf-pan-enabled' : ''}${dragging ? ' pdf-panning' : ''}`}
+        onPointerDown={startPan} onPointerMove={movePan} onPointerUp={stopPan}
+        onPointerCancel={stopPan} onLostPointerCapture={stopPan}
+        style={{width:dimensions.width,height:dimensions.height,visibility:rendered?'visible':'hidden'}}>
         <canvas ref={canvas} aria-label={`Trang PDF ${pageNumber}`}/>
         <div ref={textContainer} className="textLayer"/>
         {bbox && <div ref={overlay} data-testid="evidence-highlight" className="highlight pdf-evidence" style={{left:`${bbox.x0/dimensions.sourceWidth*100}%`,top:`${bbox.y0/dimensions.sourceHeight*100}%`,width:`${(bbox.x1-bbox.x0)/dimensions.sourceWidth*100}%`,height:`${(bbox.y1-bbox.y0)/dimensions.sourceHeight*100}%`}}/>}

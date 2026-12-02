@@ -10,6 +10,31 @@ from app.retrieval.chart_resolver import _ocr_words, resolve_percentage_from_leg
 from app.retrieval.service import HybridRetrievalService
 
 
+@pytest.mark.parametrize("label_present", [True, False])
+def test_horizontal_chart_resolves_only_requested_series_and_year(label_present):
+    electric, motorcycle = (0.0, 0.7, 0.45), (0.8, 0.2, 0.2)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=450, height=250)
+        for index, (year, labels) in enumerate([("2023", ("77.000", "65.000")), ("2024", ("97.399", "70.977"))]):
+            y = 90 + index * 36
+            page.insert_text((25, y), year)
+            for x, color, raw in zip((62, 210), (electric, motorcycle), labels):
+                page.draw_rect(pymupdf.Rect(x, y - 12, x + 103, y + 4), color=None, fill=color)
+                if label_present or year != "2024" or color != electric:
+                    page.insert_text((x + 23, y), raw)
+        for x, name, color in [(40, "Electric cars", electric), (190, "Electric motorcycles", motorcycle)]:
+            page.draw_rect(pymupdf.Rect(x, 177, x + 6, 183), color=None, fill=color)
+            page.insert_text((x + 12, 184), name)
+        result = chart_resolver.resolve_labeled_horizontal_value(
+            page, {"x0": 10, "y0": 50, "x1": 420, "y1": 220}, "2024", "Electric cars",
+        )
+        if not label_present:
+            assert result is None
+        else:
+            assert result["value"] == "97.399"
+            assert 80 < result["bbox"]["x0"] < 100
+
+
 def test_resolve_percentage_from_legend_matches_marker_color_to_native_value_label(tmp_path):
     target = tmp_path / "chart.pdf"
     with pymupdf.open() as document:

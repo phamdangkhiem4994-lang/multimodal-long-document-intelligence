@@ -9,6 +9,7 @@ import pymupdf
 
 
 _PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[.,]\d+)?)\s*%")
+_COUNT_LABEL_RE = re.compile(r"(?:\d{1,3}(?:\.\d{3})+|\d+)")
 
 
 def _normalized_text(value: str) -> str:
@@ -121,6 +122,54 @@ def _percentage_spans(page, region_bbox: dict[str, Any]) -> list[dict[str, Any]]
                     }
                 )
     return candidates
+
+
+def resolve_labeled_horizontal_value(page, region_bbox, year: str, series: str) -> dict | None:
+    """Verify a printed label through the year row, bar fill and legend swatch."""
+    region = _rect_from_bbox(region_bbox)
+    words = _region_words(page, region_bbox)
+    axes = [word for word in words if _YEAR_WORD_RE.fullmatch(word["text"])]
+    matching_years = [axis for axis in axes if axis["text"] == year]
+    if len(matching_years) != 1:
+        return None
+    axis = matching_years[0]
+    if not any(other["text"] != year and abs(other["x"] - axis["x"]) < 8 for other in axes):
+        return None
+    shapes = [(drawing["rect"], drawing["fill"]) for drawing in page.get_drawings()
+              if region.contains(drawing["rect"]) and len(drawing.get("fill") or ()) == 3]
+    colors = set()
+    legend_boxes = []
+    for block in page.get_text("dict", clip=region, flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines", []):
+            label = "".join(span["text"] for span in line["spans"])
+            # Some Vietnamese PDFs encode the initial đ of "điện" as a control character.
+            label = re.sub(r"[\x00-\x1f](?=iện\b)", "đ", label)
+            if _normalized_text(label) != _normalized_text(series):
+                continue
+            box = pymupdf.Rect(line["bbox"])
+            if box.y0 <= max(other["y"] for other in axes):
+                continue
+            swatches = [(rect, color) for rect, color in shapes if 3 <= rect.width <= 16
+                        and .7 <= rect.width / max(rect.height, 1) <= 1.4
+                        and 0 <= box.x0 - rect.x1 <= 18 and box.y0 <= (rect.y0 + rect.y1) / 2 <= box.y1]
+            if len(swatches) == 1:
+                colors.add(swatches[0][1])
+                legend_boxes.append(_bbox_dict(box))
+    if len(colors) != 1 or len(legend_boxes) != 1:
+        return None
+    color = next(iter(colors))
+    bars = [rect for rect, fill in shapes if fill == color and rect.width >= rect.height * 2
+            and rect.y0 <= axis["y"] <= rect.y1 and rect.x0 > axis["x"]]
+    if len(bars) != 1:
+        return None
+    bar = bars[0]
+    values = [word for word in words if _COUNT_LABEL_RE.fullmatch(word["text"])
+              and bar.contains(pymupdf.Point(word["x"], word["y"]))]
+    if len(values) != 1:
+        return None
+    value = values[0]
+    return {"value": value["text"], "bbox": value["bbox"], "axis_bbox": axis["bbox"],
+            "legend_bbox": legend_boxes[0], "bar_bbox": _bbox_dict(bar)}
 
 
 def resolve_percentage_from_legend(

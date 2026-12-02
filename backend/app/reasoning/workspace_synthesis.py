@@ -31,6 +31,32 @@ def document_lookup_question(question):
     return f'{subject} là bao nhiêu?' if vietnamese else f'What was {subject}?'
 
 
+def workspace_followup_year(question):
+    match = re.fullmatch(
+        r'\s*(?:(?:thế\s+)?còn\s+(?:năm\s+)?|(?:what|how)\s+about\s+(?:in\s+)?)'
+        r'((?:19|20)\d{2})(?:\s+thì\s+sao)?\s*[?.!]*\s*', question, re.I,
+    )
+    return match[1] if match else None
+
+
+def resolve_workspace_followup(year, context, document_ids):
+    if not context or set(context['document_ids']) != set(document_ids):
+        return None
+    comparisons = context['comparisons']
+    if len(comparisons) != 1:
+        return None
+    comparison = comparisons[0]
+    if not (comparison.get('metric') and comparison.get('unit') and comparison.get('numeric_summary')):
+        return None
+    if {value['document_id'] for value in comparison['values']} != set(document_ids):
+        return None
+    prior = context['question']
+    dates = list(re.finditer(r'\b(?:19|20)\d{2}\b', prior))
+    if len(dates) != 1 or dates[0][0] != str(comparison['period']):
+        return None
+    return prior[:dates[0].start()] + year + prior[dates[0].end():]
+
+
 def _numeric_value(raw, canonical=False):
     """Parse only unambiguous numbers; a single separator with 3 digits is ambiguous."""
     value = str(raw).strip()

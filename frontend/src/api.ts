@@ -1,7 +1,7 @@
 import type {
-  Answer, DocumentSummary, Page, UploadResult, HistoryItem, UploadJob, ModelRuntime,
+  Answer, DocumentOutline, DocumentSummary, Page, UploadResult, HistoryItem, UploadJob, ModelRuntime,
   ModelJob, ModelActivation, AuthStatus, AuthSession, UserProfile, WorkspaceSummary,
-  WorkspaceDetail, KnowledgeEntry, AppSettings, DashboardData, GlobalHistoryItem, WorkspaceQueryResponse, WorkspaceQueryEvent,
+  WorkspaceDetail, KnowledgeEntry, AppSettings, DashboardData, GlobalHistoryItem, WorkspaceQueryResponse, WorkspaceQueryEvent, WorkspaceQueryRound,
 } from './contracts';
 
 export class ApiError extends Error {
@@ -38,6 +38,7 @@ async function streamWorkspace(workspaceId: string, question: string, document_i
     // A running older backend may not have the new streaming route yet.
     if (!(error instanceof ApiError && error.status === 404 && error.message === 'Not Found')) throw error;
     const data = await request<WorkspaceQueryResponse>(path, options);
+    if (data.resolved_question) onEvent({type: 'context', resolved_question: data.resolved_question});
     for (const result of data.results) onEvent({type: 'result', result});
     onEvent({type: 'complete', synthesis: data.synthesis});
     return;
@@ -91,6 +92,8 @@ export const api = {
   storageUsage: () => request<{pdf_bytes: number; index_bytes: number; database_bytes: number}>('/settings/storage'),
   workspaces: () => request<WorkspaceSummary[]>('/workspaces'),
   workspace: (id: string) => request<WorkspaceDetail>(`/workspaces/${encodeURIComponent(id)}`),
+  workspaceQueryHistory: (id: string, signal: AbortSignal) =>
+    request<WorkspaceQueryRound[]>(`/workspaces/${encodeURIComponent(id)}/query/history`, {signal}),
   createWorkspace: (payload: {name: string; description: string}) =>
     request<WorkspaceDetail>('/workspaces', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)}),
   updateWorkspace: (id: string, payload: {name: string; description: string}) =>
@@ -108,6 +111,7 @@ export const api = {
   deleteKnowledge: (id: string) => request(`/knowledge/${encodeURIComponent(id)}`, {method: 'DELETE'}),
   allHistory: (search = '') => request<GlobalHistoryItem[]>(`/history?search=${encodeURIComponent(search)}&limit=250`),
   documents: (archived = false) => request<DocumentSummary[]>(`/documents?archived=${archived}`),
+  outline: (id: string, signal: AbortSignal) => request<DocumentOutline>(`/documents/${id}/outline`, {signal}),
   history: (id: string) => request<HistoryItem[]>(`/documents/${id}/history`),
   archive: (id: string) => request(`/documents/${id}/archive`, {method: 'POST'}),
   restore: (id: string) => request(`/documents/${id}/restore`, {method: 'POST'}),

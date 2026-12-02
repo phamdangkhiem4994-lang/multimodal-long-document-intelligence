@@ -224,6 +224,8 @@ function ViewToggle({view, onChange}: {view: 'grid' | 'list'; onChange: (view: '
   return <div className="segmented view-toggle"><button aria-label="Dạng lưới" title="Dạng lưới" aria-pressed={view === 'grid'} onClick={() => onChange('grid')}><NavIcon name="grid"/></button><button aria-label="Dạng danh sách" title="Dạng danh sách" aria-pressed={view === 'list'} onClick={() => onChange('list')}><NavIcon name="list"/></button></div>;
 }
 
+type WorkspaceTab = 'documents' | 'chat' | 'notes' | 'info';
+
 function WorkspacePage({revision, refresh, open, selectedId, setSelectedId, userId, topK, uploadBlocked, uploading, onUploadBusy}: {revision: number; refresh: () => void; open: OpenDocument; selectedId: string; setSelectedId: (id: string) => void; userId: string; topK: number; uploadBlocked: boolean; uploading: boolean; onUploadBusy: (busy: boolean) => void}) {
   const list = useData<WorkspaceSummary[]>(api.workspaces, revision);
   const docs = useData(() => api.documents(), revision);
@@ -232,7 +234,13 @@ function WorkspacePage({revision, refresh, open, selectedId, setSelectedId, user
   const action = useAction(refresh);
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'documents' | 'chat' | 'notes' | 'info'>('documents');
+  const tabKey = `mldi-workspace-tab:${userId}:${selectedId}`;
+  const [tab, setTab] = useState<WorkspaceTab>(() => {
+    try {
+      const saved = localStorage.getItem(tabKey);
+      return saved === 'chat' || saved === 'notes' || saved === 'info' ? saved : 'documents';
+    } catch { return 'documents'; }
+  });
   const [documentSearch, setDocumentSearch] = useState('');
   const [documentStatus, setDocumentStatus] = useState('all');
   const [documentSort, setDocumentSort] = useState('default');
@@ -249,6 +257,10 @@ function WorkspacePage({revision, refresh, open, selectedId, setSelectedId, user
   if (documentSort === 'name') workspaceDocuments.sort((a, b) => a.title.localeCompare(b.title, 'vi'));
   if (documentSort === 'pages') workspaceDocuments.sort((a, b) => (b.active?.page_count || 0) - (a.active?.page_count || 0));
   function selectWorkspace(id: string) {setSelectedId(id); setCreating(false); setTab('documents'); setDocumentSearch(''); setDocumentStatus('all');}
+  function selectTab(next: WorkspaceTab) {
+    setTab(next);
+    try { localStorage.setItem(tabKey, next); } catch { /* Storage can be disabled. */ }
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -266,7 +278,7 @@ function WorkspacePage({revision, refresh, open, selectedId, setSelectedId, user
       <div className="workspace-card-grid">{workspaces.map(item => <button className="workspace-tile" key={item.workspace_id} onClick={() => selectWorkspace(item.workspace_id)}><span className="workspace-tile-icon"><NavIcon name="workspaces"/></span><strong>{item.name}</strong><span className="workspace-description">{item.description || 'Chưa có mô tả'}</span><small>{item.document_count} tài liệu · {dateLabel(item.updated_at)}</small></button>)}</div>
       {!list.loading && !list.error && !workspaces.length && <div className="workspace-empty"><span className="workspace-tile-icon"><NavIcon name="workspaces"/></span><h2>{search ? 'Không tìm thấy workspace' : 'Chưa có workspace nào'}</h2><p>{search ? 'Thử tìm với từ khóa khác.' : 'Tạo workspace để nhóm tài liệu và quản lý kiến thức theo dự án.'}</p>{!search && <button className="accent" onClick={() => setCreating(true)}><NavIcon name="plus"/> Tạo workspace đầu tiên</button>}</div>}
     </>}
-    {selected && !creating && <><div className="workspace-overview"><div><span>Tài liệu</span><strong>{selected.document_ids.length}</strong></div><div><span>Sẵn sàng</span><strong>{activeDocuments.filter(doc => doc.status !== 'partial').length}</strong></div><div><span>Ghi chú</span><strong>{relatedNotes.length}</strong></div><div><span>Cập nhật</span><strong className="workspace-date">{dateLabel(selected.updated_at)}</strong></div></div><div className="workspace-tabs" aria-label="Nội dung workspace"><button aria-pressed={tab === 'documents'} onClick={() => setTab('documents')}><NavIcon name="file"/> Tài liệu ({selected.document_ids.length})</button><button aria-pressed={tab === 'chat'} onClick={() => setTab('chat')}><NavIcon name="search"/> Hỏi đáp AI</button><button aria-pressed={tab === 'notes'} onClick={() => setTab('notes')}><NavIcon name="knowledge"/> Ghi chú ({relatedNotes.length})</button><button aria-pressed={tab === 'info'} onClick={() => setTab('info')}><NavIcon name="settings"/> Thông tin</button></div></>}
+    {selected && !creating && <><div className="workspace-overview"><div><span>Tài liệu</span><strong>{selected.document_ids.length}</strong></div><div><span>Sẵn sàng</span><strong>{activeDocuments.filter(doc => doc.status !== 'partial').length}</strong></div><div><span>Ghi chú</span><strong>{relatedNotes.length}</strong></div><div><span>Cập nhật</span><strong className="workspace-date">{dateLabel(selected.updated_at)}</strong></div></div><div className="workspace-tabs" aria-label="Nội dung workspace"><button aria-pressed={tab === 'documents'} onClick={() => selectTab('documents')}><NavIcon name="file"/> Tài liệu ({selected.document_ids.length})</button><button aria-pressed={tab === 'chat'} onClick={() => selectTab('chat')}><NavIcon name="search"/> Hỏi đáp AI</button><button aria-pressed={tab === 'notes'} onClick={() => selectTab('notes')}><NavIcon name="knowledge"/> Ghi chú ({relatedNotes.length})</button><button aria-pressed={tab === 'info'} onClick={() => selectTab('info')}><NavIcon name="settings"/> Thông tin</button></div></>}
     {(creating || (selected && tab === 'info')) && <section className="app-card workspace-edit">
         <h2>{creating ? 'Tạo workspace' : 'Thông tin workspace'}</h2>
         <form key={creating ? 'new' : `${selected?.workspace_id}:${selected?.updated_at}`} className="app-form" onSubmit={submit}>
@@ -285,12 +297,12 @@ function WorkspacePage({revision, refresh, open, selectedId, setSelectedId, user
           <div className={view === 'grid' ? 'document-card-grid' : 'document-card-list'}>{workspaceDocuments.map(doc => <article className="document-tile" key={doc.document_id}><button className="document-tile-main" disabled={docs.loading || !!docs.error} onClick={() => open(doc.document_id, !doc.active)}><span className="pdf-tile-icon"><NavIcon name="file"/></span><span><strong>{doc.title}</strong><small>{doc.active ? `${doc.active.page_count} trang` : 'PDF'}</small></span></button><div className="document-tile-footer"><span className={`document-status${doc.active?.status === 'partial' ? ' needs-review' : ''}`}>{docs.loading ? 'Đang tải…' : docs.error ? 'Chưa xác định' : !doc.active ? 'Đã lưu trữ' : doc.active.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</span><button disabled={action.busy} onClick={() => void action.run(() => api.removeWorkspaceDocument(selected.workspace_id, doc.document_id), 'Đã gỡ tài liệu khỏi workspace.')}>Gỡ</button></div></article>)}</div>
           {!workspaceDocuments.length && <div className="empty-state"><NavIcon name="file"/><strong>{selected.document_ids.length ? 'Không tìm thấy tài liệu phù hợp' : 'Chưa có tài liệu trong workspace'}</strong></div>}
     </section>}
-    {selected && !creating && <div hidden={tab !== 'chat'}>{(docs.data || !docs.loading) && <WorkspaceChat key={selected.workspace_id} workspaceId={selected.workspace_id} documents={activeDocuments} open={open} refresh={refresh} topK={topK}/>}</div>}
+    {selected && !creating && <div hidden={tab !== 'chat'}>{(docs.data || !docs.loading) && <WorkspaceChat key={selected.workspace_id} workspaceId={selected.workspace_id} userId={userId} documents={activeDocuments} open={open} refresh={refresh} topK={topK}/>}</div>}
     {selected && !creating && tab === 'notes' && <WorkspaceNotes key={selected.workspace_id} documents={selected.documents || []} notes={relatedNotes} refresh={refresh}/>}
   </Page>;
 }
 
-function KnowledgePage({revision, refresh, open, initialId, sort}: {revision: number; refresh: () => void; open: OpenDocument; initialId: string; sort: AppSettings['note_sort']}) {
+function KnowledgePage({revision, refresh, open, initialId, sort}: {revision: number; refresh: () => void; open: (id: string, queryId?: string) => void; initialId: string; sort: AppSettings['note_sort']}) {
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState(initialId);
   const [view, setView] = useState<'grid' | 'list'>('grid');
@@ -319,7 +331,7 @@ function KnowledgePage({revision, refresh, open, initialId, sort}: {revision: nu
       <label>Nội dung<textarea name="content" required rows={8} maxLength={30000} defaultValue={editing === 'new' ? '' : editing.content}/></label>
       <div className="button-row"><button className="accent" disabled={action.busy}>Lưu ghi chú</button><button type="button" onClick={() => setEditing(null)}>Hủy</button></div>
     </form></section>}
-    {!editing && selected && <article className="app-card knowledge-detail"><div className="knowledge-detail-header"><span className="home-metric-icon"><NavIcon name="knowledge"/></span><span className="note-kind">{selected.document_id ? 'Ghi chú từ tài liệu' : 'Ghi chú cá nhân'}</span><div className="button-row">{selected.document_id && <button onClick={() => open(selected.document_id!)}>Mở tài liệu nguồn</button>}<button onClick={() => setEditing(selected)}>Sửa</button><button className="danger-button" disabled={action.busy} onClick={() => {if (window.confirm('Xóa ghi chú này?')) void action.run(async () => {await api.deleteKnowledge(selected.entry_id); setSelectedId('');}, 'Đã xóa ghi chú.');}}>Xóa</button></div></div><div className="knowledge-content">{selected.content}</div></article>}
+    {!editing && selected && <article className="app-card knowledge-detail"><div className="knowledge-detail-header"><span className="home-metric-icon"><NavIcon name="knowledge"/></span><span className="note-kind">{selected.document_id ? 'Ghi chú từ tài liệu' : 'Ghi chú cá nhân'}</span><div className="button-row">{selected.document_id && <button onClick={() => open(selected.document_id!, selected.source_query_id ?? undefined)}>{selected.source_query_id ? 'Mở lượt hỏi gốc' : 'Mở tài liệu nguồn'}</button>}<button onClick={() => setEditing(selected)}>Sửa</button><button className="danger-button" disabled={action.busy} onClick={() => {if (window.confirm('Xóa ghi chú này?')) void action.run(async () => {await api.deleteKnowledge(selected.entry_id); setSelectedId('');}, 'Đã xóa ghi chú.');}}>Xóa</button></div></div><div className="knowledge-content">{selected.content}</div></article>}
     {!editing && !selected && !notes.loading && <><div className="filter-bar note-toolbar"><input type="search" className="page-search" aria-label="Tìm ghi chú" placeholder="Tìm trong sổ tay…" value={search} onChange={event => setSearch(event.target.value)}/><select aria-label="Sắp xếp ghi chú" value={order} onChange={event => setOrder(event.target.value as AppSettings['note_sort'])}><option value="recent">Mới nhất</option><option value="oldest">Cũ nhất</option><option value="title">Tên A–Z</option></select><ViewToggle view={view} onChange={setView}/></div>
     <div className="knowledge-layout"><aside className="knowledge-filters" aria-label="Lọc ghi chú">{([{id: 'all', label: 'Tất cả', count: notes.data?.length}, {id: 'document', label: 'Từ tài liệu', count: notes.data?.filter(note => note.document_id).length}, {id: 'manual', label: 'Ghi chú cá nhân', count: notes.data?.filter(note => !note.document_id).length}] as const).map(filter => <button key={filter.id} aria-pressed={source === filter.id} onClick={() => setSource(filter.id)}><NavIcon name={filter.id === 'document' ? 'file' : 'knowledge'}/><span>{filter.label}</span><small>{filter.count ?? 0}</small></button>)}</aside>
     <div><div className={view === 'grid' ? 'note-grid' : 'knowledge-list'}>{entries.map(note => <button key={note.entry_id} className="knowledge-tile" onClick={() => setSelectedId(note.entry_id)}><span className="knowledge-tile-heading"><span className="home-metric-icon"><NavIcon name="knowledge"/></span><span><strong>{note.title}</strong><small className="note-kind">{note.document_id ? 'Từ tài liệu' : 'Cá nhân'}</small></span></span><span className="knowledge-excerpt">{note.content}</span><small className="knowledge-date">Cập nhật {dateLabel(note.updated_at)}</small></button>)}</div>
@@ -652,10 +664,25 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
     }
     uploadPicker.current?.click();
   }
-  async function openSource(id: string, history?: GlobalHistoryItem) {
+  async function openSource(id: string, source?: GlobalHistoryItem | string) {
     try {
       const [active, archived] = await Promise.all([api.documents(), api.documents(true)]);
-      if (!active.some(doc => doc.document_id === id) && !archived.some(doc => doc.document_id === id)) throw new Error('Không tìm thấy tài liệu nguồn.');
+      const document = active.find(doc => doc.document_id === id) ?? archived.find(doc => doc.document_id === id);
+      if (!document) throw new Error('Không tìm thấy tài liệu nguồn.');
+      let history = typeof source === 'string' ? undefined : source;
+      if (typeof source === 'string') {
+        const turn = (await api.history(id)).find(item => item.query_id === source);
+        if (turn) {
+          const citedIds = turn.answer.metadata?.answer_evidence_ids;
+          const focus = turn.answer.grounding_status === 'grounded' && Array.isArray(citedIds)
+            ? turn.answer.evidence.find(item => citedIds.includes(item.evidence_id)
+              && item.document_id === id && item.bbox && item.page >= 1 && item.page <= document.page_count)
+            : undefined;
+          history = {...turn, document_id: id, document_title: document.title, focus_evidence: focus};
+        } else {
+          setNotice('Lượt hỏi gốc không còn trong lịch sử. Đã mở tài liệu nguồn.');
+        }
+      }
       open(id, archived.some(doc => doc.document_id === id), history);
     } catch (error) {setError(message(error));}
   }
@@ -681,8 +708,8 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
     {reader && <div className={`reader-panel${libraryHidden ? ' reader-library-hidden' : ''}`} hidden={screen !== 'reader'}><DocumentWorkspace key={reader.key} initialArchived={reader.archived} onSaveAnswer={saveNote} onDataChanged={refresh} historySelection={reader.history} openDocumentId={reader.id} defaultTopK={settings.default_top_k} autoSaveNotes={settings.auto_save_notes} readerZoom={settings.reader_zoom} restoreReadingPage={settings.restore_reading_page} uploadFile={uploadFile} onUploadHandled={setUploadFile} onUploadBusyChange={setReaderUploading} externalUploadBusy={workspaceUploading}/></div>}
     {screen === 'home' && <Home user={user} revision={revision} refresh={refresh} navigate={navigate} open={open} openHistory={item => void openSource(item.document_id, item)} openWorkspace={openWorkspace} openNote={id => {navigate('knowledge'); setNoteId(id);}} onSearch={() => setSearchOpen(true)} onUpload={chooseUpload}/>}
     {screen === 'library' && <Library revision={revision} refresh={() => {if (!readerUploading && !uploadFile) setReader(null); refresh();}} open={open} onUpload={chooseUpload}/>}
-    {(screen === 'workspaces' || workspaceId) && <div hidden={screen !== 'workspaces'}><WorkspacePage key={workspaceId} revision={revision} refresh={refresh} open={open} selectedId={workspaceId} setSelectedId={id => {if (workspaceUploading && id !== workspaceId) {setNotice('Workspace đang xử lý PDF. Hãy đợi trước khi chuyển workspace.'); return;} setWorkspaceId(id);}} userId={user.user_id} topK={settings.default_top_k} uploadBlocked={readerUploading || !!uploadFile || !!localStorage.getItem('mldi-upload-job')} uploading={workspaceUploading} onUploadBusy={setWorkspaceUploading}/></div>}
-    {screen === 'knowledge' && <KnowledgePage key={noteId} revision={revision} refresh={refresh} open={id => void openSource(id)} initialId={noteId} sort={settings.note_sort}/>}
+    {(screen === 'workspaces' || workspaceId) && <div hidden={screen !== 'workspaces'}><WorkspacePage key={workspaceId} revision={revision} refresh={refresh} open={(id, archived, history) => history ? void openSource(id, history) : open(id, archived)} selectedId={workspaceId} setSelectedId={id => {if (workspaceUploading && id !== workspaceId) {setNotice('Workspace đang xử lý PDF. Hãy đợi trước khi chuyển workspace.'); return;} setWorkspaceId(id);}} userId={user.user_id} topK={settings.default_top_k} uploadBlocked={readerUploading || !!uploadFile || !!localStorage.getItem('mldi-upload-job')} uploading={workspaceUploading} onUploadBusy={setWorkspaceUploading}/></div>}
+    {screen === 'knowledge' && <KnowledgePage key={noteId} revision={revision} refresh={refresh} open={(id, queryId) => void openSource(id, queryId)} initialId={noteId} sort={settings.note_sort}/>}
     {screen === 'history' && <HistoryPage revision={revision} openHistory={item => void openSource(item.document_id, item)}/>}
     {screen === 'settings' && <SettingsPage settings={settings} onSettings={value => setSettings({...defaultSettings, ...value})} navigate={navigate}/>}
     {screen === 'profile' && <ProfilePage user={user} onProfile={onProfile} onSignOut={onSignOut} onLogout={() => void logout()} signingOut={signingOut} onSettings={() => navigate('settings')} revision={revision}/>}

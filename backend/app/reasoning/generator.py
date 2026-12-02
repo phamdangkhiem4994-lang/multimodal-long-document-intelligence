@@ -1061,7 +1061,7 @@ class GroundedAnswerGenerator:
             )
             if calculated_answer:
                 answer, evidence_id, selected_cells, calculation = calculated_answer
-                answer_ids = [evidence_id]
+                answer_ids = list(dict.fromkeys(cell['evidence_id'] for cell in selected_cells)) or [evidence_id]
 
         if not answer:
             table_answer = (select_entity_percentage_cells(query, evidence)

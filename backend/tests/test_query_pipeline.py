@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.main import app, reset_index
@@ -325,6 +326,68 @@ def test_compound_question_recovers_evidence_for_second_clause():
     assert len(answer["metadata"]["retrieval"]["subqueries"]) == 2
 
 
+@pytest.mark.parametrize("missing_plan", [False, True])
+def test_independent_delivery_and_production_facts_keep_separate_sources(missing_plan):
+    def text(eid, page, y, content, x=60):
+        return {"element_id": eid, "type": "text", "page": page, "content": content,
+                "bbox": {"x0": x, "y0": y, "x1": x + 200, "y1": y + 11}}
+
+    delivery = [
+        text("market", 4, 80, "Tại Việt Nam,"),
+        text("deliveries", 4, 93, "Alpha ghi nhận gần 88 nghìn xe ô tô"),
+        text("period", 4, 106, "được bàn giao trong năm 2024."),
+        text("wrong-columns", 4, 93, "Alpha dự kiến giao 100 nghìn ô tô tại Việt Nam năm 2024.", 330),
+    ]
+    plans = [
+        text("factory", 8, 140, "Các nhà máy lắp ráp tại Indonesia và Ấn Độ"),
+        text("plan-year", 8, 153, "sẽ bắt đầu đi vào sản xuất từ năm 2025."),
+    ]
+    unrelated = [
+        text("wrong-year", 9, 80, "Các nhà máy lắp ráp tại Pháp và Đức bắt đầu sản xuất năm 2024."),
+        text("cancelled-plan", 9, 110, "Các nhà máy lắp ráp tại Nhật Bản và Hàn Quốc sẽ không bắt đầu sản xuất năm 2025."),
+    ]
+    index = HierarchicalIndexer()
+    index.index({"document_id": "report", "elements": delivery + ([] if missing_plan else plans) + unrelated})
+    answer = QueryPipeline(HybridRetrievalService(index)).run(
+        "Năm 2024 Alpha giao gần bao nhiêu ô tô tại Việt Nam, và theo kế hoạch 2025 "
+        "hai quốc gia nào dự kiến bắt đầu sản xuất tại nhà máy lắp ráp?",
+        document_id="report", top_k=1,
+    )
+    assert answer["grounding_status"] == "grounded"
+    assert "gần 88.000" in answer["answer"] and "100 nghìn" not in answer["answer"]
+    proof = answer["metadata"]["synthesis"]
+    assert proof["status"] == ("partial" if missing_plan else "supported")
+    assert answer["pages"] == ([4] if missing_plan else [4, 8])
+    assert [claim["status"] for claim in proof["claims"]] == ["supported", "unsupported" if missing_plan else "supported"]
+    assert proof["claims"][0]["source_refs"][0]["bbox"] == {"x0": 60, "y0": 80, "x1": 260, "y1": 117}
+    if missing_plan:
+        assert "chưa đủ bằng chứng" in answer["answer"]
+    else:
+        assert "Indonesia và Ấn Độ" in answer["answer"]
+        assert proof["claims"][1]["source_refs"][0]["page"] == 8
+    assert "Pháp" not in answer["answer"] and "Đức" not in answer["answer"]
+
+
+def test_chart_and_emissions_question_keeps_verified_text_when_chart_label_is_missing():
+    index = HierarchicalIndexer()
+    index.index({"document_id": "report", "elements": [
+        {"element_id": "emissions", "type": "text", "page": 9,
+         "content": "Với số xe bàn giao năm 2024, lượng CO2 giảm trong quá trình sử dụng "
+                    "có thể đạt đến 5,9 triệu tấn."},
+        {"element_id": "different-year", "type": "text", "page": 10,
+         "content": "Năm 2023, lượng CO2 giảm trong quá trình sử dụng có thể đạt đến 9 triệu tấn."},
+    ]})
+    result = QueryPipeline(HybridRetrievalService(index)).run(
+        "Năm 2024 Alpha bán bao nhiêu ô tô điện, và báo cáo ước tính lượng CO₂ tránh phát thải "
+        "trong quá trình sử dụng là bao nhiêu?",
+        document_id="report",
+    )
+    assert result["pages"] == [9]
+    assert result["metadata"]["synthesis"]["status"] == "partial"
+    assert result["metadata"]["answer_evidence_ids"] == ["emissions"]
+    assert "5,9 triệu tấn" in result["answer"] and "vế 1" in result["answer"]
+
+
 def test_compound_year_lookup_retrieves_and_cites_each_requested_cell():
     def table(eid, page, metric, year, value):
         return {"evidence_id": eid, "document_id": "report", "page": page,
@@ -641,6 +704,83 @@ def test_query_pipeline_recalls_matrix_by_detached_headers_and_field():
     assert 'January 2024' in result['answer'] and 'February 2025' in result['answer']
     assert [(cell['row_index'], cell['column_index'])
             for cell in result['metadata']['selected_cells']] == [(0, 1), (0, 2)]
+
+
+@pytest.mark.parametrize(('question', 'second_value', 'expected'), [
+    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu km?', '602', '387 km'),
+    ('Thiết bị A có phạm vi di chuyển tối đa nhỏ hơn Thiết bị B bao nhiêu km?', '602', '387 km'),
+    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu km?', '590 – 602', None),
+    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu m?', '602', None),
+    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị C bao nhiêu km?', '602', None),
+])
+def test_query_pipeline_matrix_difference_uses_exact_cited_operands(question, second_value, expected):
+    left = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
+    right = {**left, 'x0': 150, 'x1': 200}
+    table = {
+        'element_id': 'matrix', 'type': 'table', 'page': 2,
+        'content': f'Khả năng di chuyển tối đa / lần sạc (km) | 215 | {second_value}',
+        'metadata': {
+            'column_headers': ['', 'Thiết bị A', 'Thiết bị B'],
+            'matrix_column_headers': True,
+            'rows': [['Khả năng di chuyển tối đa / lần sạc (km)', '215', second_value],
+                     ['Hệ dẫn động', 'RWD', 'AWD']],
+            'cell_bboxes': [[None, left, right], [None, left, right]],
+        },
+    }
+    indexer = HierarchicalIndexer()
+    indexer.index({'document_id': 'matrix-doc', 'pages': [
+        {'number': 2, 'width': 600, 'height': 800, 'elements': [table]},
+    ]})
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(question, document_id='matrix-doc')
+    if expected is None:
+        assert result['grounding_status'] == 'unsupported'
+        assert result['metadata']['answer_evidence_ids'] == []
+        return
+    assert result['grounding_status'] == 'grounded'
+    assert expected in result['answer'] and '602' in result['answer'] and '215' in result['answer']
+    assert result['pages'] == [2]
+    assert result['metadata']['answer_evidence_ids'] == ['matrix']
+    cells = result['metadata']['selected_cells']
+    assert [(cell['row_index'], cell['column_index'], cell['value'], cell['bbox'])
+            for cell in cells] == [(0, 1, '215', left), (0, 2, '602', right)]
+
+
+@pytest.mark.parametrize('has_matching_note', [True, False])
+def test_query_pipeline_answers_only_the_footnote_linked_to_the_requested_table_field(has_matching_note):
+    table_box = {'x0': 30, 'y0': 80, 'x1': 290, 'y1': 155}
+    note_box = {'x0': 30, 'y0': 165, 'x1': 235, 'y1': 200}
+    note = '** Chuẩn thử nghiệm là NEDC hoặc WLTP.\nQuãng đường thực tế phụ thuộc tốc độ, nhiệt độ và địa hình.'
+    blocks = [
+        {'element_id': 'table', 'type': 'table', 'page': 2, 'bbox': table_box,
+         'content': 'Khả năng di chuyển tối đa / lần sạc (km)** | 215 | 602',
+         'metadata': {'rows': [['Khả năng di chuyển tối đa / lần sạc (km)**', '215', '602']]}},
+        {'element_id': 'note', 'type': 'text', 'page': 2, 'bbox': note_box,
+         'content': '* Danh sách các mẫu xe.\n' + (note if has_matching_note else '*** Một quy ước khác.')},
+        {'element_id': 'parallel-note', 'type': 'text', 'page': 2,
+         'bbox': {**note_box, 'x0': 320, 'x1': 500}, 'content': '** Chuẩn khác cho một bảng bên cạnh.'},
+        {'element_id': 'above-table-note', 'type': 'text', 'page': 2,
+         'bbox': {**note_box, 'y0': 30, 'y1': 50}, 'content': '** Chú thích của bảng trước.'},
+    ]
+    indexer = HierarchicalIndexer()
+    indexer.index({'document_id': 'report', 'pages': [
+        {'number': 2, 'width': 600, 'height': 800, 'elements': blocks},
+        {'number': 3, 'width': 600, 'height': 800, 'elements': [
+            {'element_id': 'different-page', 'type': 'text', 'page': 3, 'bbox': note_box, 'content': note},
+        ]},
+    ]})
+    question = ('Chú thích bảng phạm vi di chuyển tối đa sử dụng chuẩn thử nghiệm nào '
+                'và vì sao phạm vi thực tế có thể thấp hơn?')
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(question, document_id='report', top_k=1)
+    if not has_matching_note:
+        assert result['grounding_status'] == 'unsupported'
+        assert result['metadata']['answer_evidence_ids'] == []
+        return
+    assert result['grounding_status'] == 'grounded'
+    assert 'NEDC hoặc WLTP' in result['answer'] and 'nhiệt độ và địa hình' in result['answer']
+    assert 'Danh sách các mẫu xe' not in result['answer']
+    assert result['pages'] == [2]
+    assert result['metadata']['answer_evidence_ids'] == ['note']
+    assert next(item for item in result['evidence'] if item['evidence_id'] == 'note')['bbox'] == note_box
 
 
 def test_query_pipeline_skips_vlm_when_structured_table_can_select_metric_row():

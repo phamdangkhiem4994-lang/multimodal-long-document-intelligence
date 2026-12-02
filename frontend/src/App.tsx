@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import ChatAnswer from './ChatAnswer';
+import OutlinePanel from './OutlinePanel';
+import { useReaderChatResize } from './useReaderChatResize';
 import type {
-  Answer, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef, UploadJob,
+  Answer, DocumentOutline, DocumentSummary, Evidence, HistoryItem, ModelRuntime, SourceRef, UploadJob,
   GlobalHistoryItem,
 } from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
@@ -55,8 +57,15 @@ interface DocumentWorkspaceProps {
 }
 
 export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection, openDocumentId, defaultTopK, initialArchived, autoSaveNotes, readerZoom, restoreReadingPage, uploadFile, onUploadHandled, onUploadBusyChange, externalUploadBusy = false}: DocumentWorkspaceProps) {
+  const chatResize = useReaderChatResize();
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
+  const [outlineResult, setOutlineResult] = useState<{id: string; result: DocumentOutline | null} | null>(null);
+  const [sidebarTab, setSidebarTab] = useState<'outline' | 'documents' | null>(null);
+  const [outlineJump, setOutlineJump] = useState(0);
+  const selectedId = selected?.document_id;
+  const outline = outlineResult?.id === selectedId ? outlineResult : null;
+  const sidebarView = selectedId ? sidebarTab ?? (outline?.result?.entries.length ? 'outline' : 'documents') : 'documents';
   const [pageNumber, setPageNumber] = useState(1);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState<Answer | null>(null);
@@ -105,7 +114,19 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
     setHistory([]); setPendingPrompt(''); setVisibleTurns(8); setCopiedId(null);
     setConversationTab('answer');
     setMobilePanel('conversation');
+    setSidebarTab(null);
+    setOutlineJump(0);
   }
+  useEffect(() => {
+    if (!selectedId) return;
+    const controller = new AbortController();
+    api.outline(selectedId, controller.signal).then(result => {
+      if (!controller.signal.aborted) setOutlineResult({id: selectedId, result});
+    }).catch(() => {
+      if (!controller.signal.aborted) setOutlineResult({id: selectedId, result: null});
+    });
+    return () => controller.abort();
+  }, [selectedId]);
   useEffect(() => () => {queryToken.current++;}, []);
   useEffect(() => {
     onUploadBusyChange(uploadProgress !== null || !!jobId);
@@ -382,17 +403,22 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
         <span className="chat-avatar chat-bot" aria-hidden="true"><ChatIcon kind="bot"/></span>
         <div className="chat-reply">
           <strong className="chat-name">AI</strong>
-          <ChatAnswer text={answer.answer}/><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : answer.metadata?.synthesis?.status === 'supported' ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
+          <ChatAnswer text={answer.answer}/><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.'
+            : answer.metadata?.synthesis?.status === 'partial' ? 'Tìm được bằng chứng cho một phần câu hỏi.'
+            : answer.metadata?.synthesis?.status === 'supported'
+              ? (answer.metadata.synthesis.calculations.length ? 'Đã kiểm tra bằng chứng và phép tính có cấu trúc.' : 'Có nguồn cho từng vế của câu hỏi.')
+              : 'Có bằng chứng truy xuất; chưa phải kiểm chứng ngữ nghĩa.'}</p>
           {answer.metadata?.synthesis && <details className="chat-synthesis"><summary>Kiểm chứng chi tiết · {answer.metadata.synthesis.claims.length} ý</summary><section className="synthesis" aria-label="Dẫn chứng cho câu trả lời">
-            <div className="synthesis-heading"><h3>Kiểm chứng · {answer.metadata.synthesis.claims.length} ý</h3><small>{answer.metadata.synthesis.status === 'supported' ? 'Đủ bằng chứng' : 'Chưa đủ bằng chứng'}</small></div>
+            <div className="synthesis-heading"><h3>Kiểm chứng · {answer.metadata.synthesis.claims.length} ý</h3><small>{answer.metadata.synthesis.status === 'supported' ? 'Đủ bằng chứng' : answer.metadata.synthesis.status === 'partial' ? 'Có bằng chứng một phần' : 'Chưa đủ bằng chứng'}</small></div>
             {answer.metadata.synthesis.claims.map(claim => {
               const synthesis = answer.metadata!.synthesis!;
               const calculations = synthesis.calculations.filter(calc => claim.calculation_ids.includes(calc.calculation_id));
               const factIds = new Set(calculations.flatMap(calc => calc.operand_fact_ids));
               const facts = synthesis.facts.filter(fact => factIds.has(fact.fact_id));
               const sources = facts.length ? facts.flatMap(fact => fact.source_refs) : claim.source_refs;
+              const requested = synthesis.requirements.find(requirement => requirement.requirement_id === claim.requirement_id);
               return <article className="synthesis-claim" key={claim.claim_id}>
-                <div className="claim-title"><strong>{claim.text || 'Yêu cầu chưa được chứng minh'}</strong><small>{claim.status === 'supported' ? 'Đã chứng minh' : claim.reason || 'Thiếu bằng chứng'}</small></div>
+                <div className="claim-title"><strong>{claim.text || requested?.question_text || 'Yêu cầu chưa được chứng minh'}</strong><small>{claim.status === 'supported' ? 'Đã chứng minh' : claim.reason || 'Thiếu bằng chứng'}</small></div>
                 {calculations.map(calc => <div className="calculation" key={calc.calculation_id}>
                   <span>{operationLabels[calc.operation] || calc.operation}</span>
                   <strong>{calc.result}{calc.unit ? ` ${unitLabels[calc.unit] || calc.unit}` : ''}</strong>
@@ -438,7 +464,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
   return <>
     <div className="legacy-workspace-heading"><div><strong>Không gian tài liệu</strong><span className="subtle">Đọc PDF, hỏi đáp và kiểm tra nguồn.</span></div></div>
     <nav className="mobile-workspace-nav" aria-label="Chuyển khu vực làm việc">
-      <button type="button" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel('library')}>Tài liệu</button>
+      <button type="button" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel('library')}>{sidebarView === 'outline' ? 'Mục lục' : 'Tài liệu'}</button>
       <button type="button" aria-pressed={mobilePanel === 'viewer'} onClick={() => setMobilePanel('viewer')}>Đọc PDF</button>
       <button type="button" aria-pressed={mobilePanel === 'conversation'} onClick={() => setMobilePanel('conversation')}>Hỏi đáp</button>
     </nav>
@@ -449,11 +475,21 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
       {jobId && jobProgress?.elapsed_seconds !== undefined && <small className="upload-elapsed">{jobProgress.elapsed_seconds} giây</small>}
       {jobId && <button type="button" onClick={stopTracking}>Đóng theo dõi</button>}
     </section>}
-    <main className={`workspace workspace-panel-${mobilePanel}`}>
-      <aside className="library">
-        <h2>Tài liệu</h2>
+    <main ref={chatResize.workspaceRef} style={chatResize.style}
+      className={`workspace workspace-panel-${mobilePanel}${chatResize.resizing ? ' workspace-chat-resizing' : ''}`}>
+      <aside ref={chatResize.libraryRef} className="library">
+        {selected ? <div className="reader-sidebar-tabs" role="group" aria-label="Thanh bên tài liệu">
+          <button type="button" aria-pressed={sidebarView === 'outline'} onClick={() => setSidebarTab('outline')}>Mục lục</button>
+          <button type="button" aria-pressed={sidebarView === 'documents'} onClick={() => setSidebarTab('documents')}>Tài liệu</button>
+        </div> : <h2>Tài liệu</h2>}
         {libraryError && <p role="alert" className="error">Không tải được thư viện: {libraryError}</p>}
         {error && <p role="alert" className="error">{error}</p>}
+        {sidebarView === 'outline' && (outline?.result?.entries.length
+          ? <OutlinePanel key={selectedId} entries={outline.result.entries} page={pageNumber}
+            onPage={page => {setPageNumber(page); setHighlight(null); setOutlineJump(version => version + 1); setMobilePanel('viewer');}}/>
+          : <p className="subtle" role="status">{!outline ? 'Đang đọc mục lục…'
+            : !outline.result ? 'Không tải được mục lục của PDF này.' : 'PDF này chưa có mục lục để điều hướng.'}</p>)}
+        <div hidden={sidebarView !== 'documents'}>
         <label className={`upload ${busy ? 'disabled' : ''}`}>+ Tải PDF lên
           <input aria-label="Tải PDF lên" type="file" accept="application/pdf" disabled={!!busy || !!jobId || archivedView || externalUploadBusy}
             onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
@@ -483,15 +519,17 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
         {!documents.length && <p className="empty">{archivedView ? 'Chưa có tài liệu lưu trữ.' : 'Tải tài liệu đầu tiên để bắt đầu.'}</p>}
         {documents.length > 0 && !documents.some(d => d.title.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi'))) && <p className="empty">Không có tài liệu khớp tên.</p>}
         {selected && <button className="archive-action" disabled={!!busy || !!jobId} onClick={() => void moveDocument()}>{archivedView ? 'Khôi phục tài liệu' : 'Chuyển vào lưu trữ'}</button>}
+        </div>
       </aside>
       <section className="viewer" aria-label="Trang tài liệu">
         <nav><span>{selected?.title || 'Xem tài liệu'}</span>{selected && <a href={api.pdf(selected.document_id)} target="_blank" rel="noreferrer">Mở PDF gốc ↗</a>}</nav>
         {(answer || history.length > 0) && <button type="button" className="mobile-return-answer" onClick={() => setMobilePanel('conversation')}>← Quay lại câu trả lời</button>}
         {selected ? <>
-          <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} defaultZoom={readerZoom} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
+          <Suspense fallback={<p className="subtle">Đang mở trình đọc PDF…</p>}><PDFViewer document={selected} pageNumber={pageNumber} highlight={highlight} defaultZoom={readerZoom} outlineJump={outlineJump} onPage={n => {setPageNumber(n); setHighlight(null);}}/></Suspense>
         </> : <div className="empty viewer-empty"><h1>Đọc tài liệu cùng bằng chứng</h1><p>Chọn PDF bên trái. Khi có câu trả lời, bấm vào bằng chứng để xem vùng nguồn.</p></div>}
       </section>
-      <section className="conversation">
+      <section className="conversation" id={chatResize.chatId}>
+        <div className="conversation-resizer" {...chatResize.handle}/>
         <div className="conversation-top"><h2>Hỏi đáp AI</h2><p className="subtle">{selected ? selected.title : 'Chọn tài liệu để bắt đầu'}</p>
           <div className="conversation-tabs" aria-label="Chế độ hỏi đáp"><button type="button" aria-pressed={conversationTab === 'answer'} onClick={() => setConversationTab('answer')}>Hỏi đáp AI</button><button type="button" aria-pressed={conversationTab === 'history'} onClick={() => setConversationTab('history')}>Lịch sử <span>{history.length}</span></button></div></div>
         <div className="conversation-body" ref={conversationBody}>

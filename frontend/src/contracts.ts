@@ -1,5 +1,7 @@
 export interface BoundingBox { x0: number; y0: number; x1: number; y1: number }
 export interface DocumentSummary { document_id: string; title: string; page_count: number; status: string }
+export interface OutlineEntry { title: string; page: number; level: number }
+export interface DocumentOutline { source: 'bookmarks' | 'printed' | null; entries: OutlineEntry[] }
 export interface Evidence {
   evidence_id: string; document_id: string; page: number; bbox?: BoundingBox | null;
   type: string; content: string; section_id?: string | null; caption?: string;
@@ -79,8 +81,20 @@ export interface WorkspaceSynthesis {
 export interface WorkspaceQueryResponse {
   results: {document_id: string; answer?: Answer; error?: string}[];
   synthesis: WorkspaceSynthesis;
+  resolved_question?: string;
+}
+export interface WorkspaceQueryRound {
+  round_id: string;
+  question: string;
+  resolved_question?: string | null;
+  created_at: string;
+  status: 'running' | 'complete' | 'failed' | 'cancelled' | 'interrupted';
+  results: (WorkspaceQueryResponse['results'][number] & {document_title: string})[];
+  synthesis: WorkspaceSynthesis | null;
+  error: string | null;
 }
 export type WorkspaceQueryEvent =
+  | {type: 'context'; resolved_question: string}
   | {type: 'progress'; stage: 'querying' | 'synthesizing'; document_id?: string; completed: number; total: number}
   | {type: 'result'; result: WorkspaceQueryResponse['results'][number]}
   | {type: 'complete'; synthesis: WorkspaceSynthesis}

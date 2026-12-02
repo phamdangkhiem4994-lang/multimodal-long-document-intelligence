@@ -20,6 +20,7 @@ from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.multimodal_reasoner import create_multimodal_reasoner
 from app.ingestion.pipeline import DocumentIngestionPipeline
 from app.ingestion.ocr import create_ocr
+from app.ingestion.outline import read_pdf_outline
 from app.indexing.indexer import HierarchicalIndexer
 from app.indexing.text_embeddings import create_text_embedder, SentenceTransformerTextEmbedder
 from app.indexing.visual_embeddings import create_visual_embedder
@@ -28,7 +29,7 @@ from app.retrieval.service import HybridRetrievalService
 from app.retrieval.reranker import create_reranker
 from app.runtime.model_manager import ModelManager, ModelNotInstalledError, UnknownProfileError
 from app.models.api import QueryRequest, IngestRequest, WorkspaceQueryRequest
-from app.reasoning.workspace_synthesis import compare_documents, document_lookup_question
+from app.reasoning.workspace_synthesis import compare_documents, document_lookup_question, resolve_workspace_followup, workspace_followup_year
 from app.reasoning.workspace_financial_rows import exact_financial_answer, normalize_financial_comparison, recover_financial_facts
 from app.models.answer import Answer
 from app.models.document import DocumentIR
@@ -155,6 +156,7 @@ upload_dir = Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
 document_workspace = DocumentWorkspace(settings.data_dir)
 application_state.recover_interrupted_jobs()
+application_state.recover_interrupted_workspace_rounds()
 processing_lock = RLock()
 model_processing_lock = RLock()
 model_download_jobs: dict[str, dict] = {}
@@ -595,6 +597,15 @@ def source_pdf(document_id: str):
     return FileResponse(_source(document_id), media_type='application/pdf')
 
 
+@app.get('/documents/{document_id}/outline')
+def document_outline(document_id: str):
+    source = _source(document_id)
+    try:
+        return read_pdf_outline(source)
+    except (OSError, pymupdf.FileDataError, RuntimeError) as exc:
+        raise HTTPException(422, 'Không đọc được mục lục PDF') from exc
+
+
 @app.get('/documents/{document_id}/pdf-data')
 def pdf_data(document_id: str):
     """Binary transport for the in-app reader, separate from browser PDF navigation."""
@@ -680,7 +691,8 @@ def query(payload: QueryRequest) -> dict:
     return _query_answer(payload)
 
 
-def _query_answer(payload: QueryRequest, history_question: str | None = None, comparison_question: str | None = None) -> dict:
+def _query_answer(payload: QueryRequest, history_question: str | None = None, comparison_question: str | None = None,
+                  workspace_fact: tuple[str, str] | None = None) -> dict:
     if payload.document_id:
         _document(payload.document_id)
         if payload.document_id in application_state.archived():
@@ -690,9 +702,12 @@ def _query_answer(payload: QueryRequest, history_question: str | None = None, co
     with processing_lock:
         result = None
         if payload.document_id and not payload.claims:
-            result = exact_financial_answer(comparison_question or payload.question,
-                                            _document(payload.document_id), indexer.elements.values(),
-                                            allow_single_period=bool(comparison_question and comparison_question != payload.question))
+            native_query, unit = workspace_fact or (comparison_question or payload.question, None)
+            result = exact_financial_answer(
+                native_query, _document(payload.document_id), indexer.elements.values(),
+                allow_single_period=bool(workspace_fact or (comparison_question and comparison_question != payload.question)),
+                expected_unit=unit,
+            )
         if result is None:
             result = QueryPipeline(
                 HybridRetrievalService(indexer, reranker=configured_reranker),
@@ -911,11 +926,12 @@ def _workspace_query_documents(workspace_id: str, payload: WorkspaceQueryRequest
     return identities
 
 
-def _workspace_document_result(identity: str, payload: WorkspaceQueryRequest, lookup: str, comparison_question: str | None = None) -> dict:
+def _workspace_document_result(identity: str, payload: WorkspaceQueryRequest, lookup: str, comparison_question: str | None = None,
+                               workspace_fact: tuple[str, str] | None = None) -> dict:
     try:
         answer = _query_answer(QueryRequest(question=lookup, document_id=identity,
                                             top_k=payload.top_k, claims=payload.claims),
-                               history_question=payload.question, comparison_question=comparison_question)
+                               history_question=payload.question, comparison_question=comparison_question, workspace_fact=workspace_fact)
         return {'document_id': identity, 'answer': Answer.model_validate(answer).model_dump(mode='json')}
     except HTTPException as exc:
         return {'document_id': identity, 'error': str(exc.detail)}
@@ -931,53 +947,108 @@ def _workspace_synthesis(payload: WorkspaceQueryRequest, results: list[dict], co
             recover_financial_facts(comparison_question or payload.question, _document(identity).get('source_path'), evidence))
 
 
-def _workspace_lookup(payload: WorkspaceQueryRequest, identities: list[str]) -> tuple[str, str]:
+def _workspace_lookup(payload: WorkspaceQueryRequest, identities: list[str], resolved: str | None = None) -> tuple[str, str]:
+    question = resolved or payload.question
     if len(identities) <= 1 or payload.claims:
-        return payload.question, payload.question
-    comparison = normalize_financial_comparison(payload.question, [indexer.documents.get(identity, {}) for identity in identities])
+        return question, question
+    comparison = normalize_financial_comparison(question, [indexer.documents.get(identity, {}) for identity in identities])
     return document_lookup_question(comparison), comparison
+
+
+def _workspace_followup(workspace_id, user, payload, identities):
+    year = workspace_followup_year(payload.question)
+    if not year or payload.claims:
+        return None, None
+    context = application_state.workspace_followup_context(user['user_id'], workspace_id)
+    resolved = resolve_workspace_followup(year, context, identities)
+    if resolved is None:
+        raise HTTPException(422, f'Bạn muốn hỏi chỉ tiêu nào cho năm {year} trong các PDF đang chọn?')
+    comparison = context['comparisons'][0]
+    exact = f"So sánh {comparison['metric']} năm {year} giữa các tài liệu"
+    return resolved, (exact, comparison['unit'])
+
+
+@app.get('/workspaces/{workspace_id}/query/history')
+def workspace_query_history(workspace_id: str, user: dict = Depends(_require_user)):
+    get_workspace(workspace_id, user)
+    return application_state.workspace_rounds(user['user_id'], workspace_id)
+
+
+def _record_workspace_result(round_id, ordinal, result):
+    identity = result['document_id']
+    title = indexer.documents.get(identity, {}).get('title') or identity
+    application_state.save_workspace_round_result(round_id, ordinal, {**result, 'document_title': title})
 
 
 @app.post('/workspaces/{workspace_id}/query')
 def query_workspace(workspace_id: str, payload: WorkspaceQueryRequest, user: dict = Depends(_require_user)):
     identities = _workspace_query_documents(workspace_id, payload, user)
-    lookup, comparison = _workspace_lookup(payload, identities)
-    results = [_workspace_document_result(identity, payload, lookup, comparison) for identity in identities]
-    return {'results': results, 'synthesis': _workspace_synthesis(payload, results, comparison)}
+    resolved, workspace_fact = _workspace_followup(workspace_id, user, payload, identities)
+    lookup, comparison = _workspace_lookup(payload, identities, resolved)
+    round_id = application_state.start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
+    if round_id is None:
+        raise HTTPException(404, 'Không tìm thấy workspace.')
+    results = []
+    try:
+        for ordinal, identity in enumerate(identities):
+            result = _workspace_document_result(identity, payload, lookup, comparison, workspace_fact)
+            _record_workspace_result(round_id, ordinal, result)
+            results.append(result)
+        synthesis = _workspace_synthesis(payload, results, comparison)
+        application_state.finish_workspace_round(round_id, 'complete', synthesis)
+        response = {'results': results, 'synthesis': synthesis}
+        if resolved:
+            response['resolved_question'] = resolved
+        return response
+    except Exception:
+        application_state.finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
+        raise
 
 
 @app.post('/workspaces/{workspace_id}/query/stream')
 def stream_workspace_query(workspace_id: str, payload: WorkspaceQueryRequest, request: Request,
                            user: dict = Depends(_require_user)):
     identities = _workspace_query_documents(workspace_id, payload, user)
-    lookup, comparison = _workspace_lookup(payload, identities)
+    resolved, workspace_fact = _workspace_followup(workspace_id, user, payload, identities)
+    lookup, comparison = _workspace_lookup(payload, identities, resolved)
 
     def line(event: dict) -> str:
         return json.dumps(event, ensure_ascii=False) + '\n'
 
     async def events():
+        round_id = application_state.start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
+        if round_id is None:
+            yield line({'type': 'error', 'error': 'Không tìm thấy workspace.'})
+            return
         results = []
         total = len(identities)
-        for index, identity in enumerate(identities):
-            if await request.is_disconnected():
-                return
-            yield line({'type': 'progress', 'stage': 'querying', 'document_id': identity,
-                        'completed': index, 'total': total})
-            if await request.is_disconnected():
-                return
-            result = await run_in_threadpool(_workspace_document_result, identity, payload, lookup, comparison)
-            results.append(result)
-            yield line({'type': 'result', 'result': result})
-        if await request.is_disconnected():
-            return
-        yield line({'type': 'progress', 'stage': 'synthesizing', 'completed': total, 'total': total})
-        if await request.is_disconnected():
-            return
         try:
+            if resolved:
+                yield line({'type': 'context', 'resolved_question': resolved})
+            for index, identity in enumerate(identities):
+                if await request.is_disconnected():
+                    return
+                yield line({'type': 'progress', 'stage': 'querying', 'document_id': identity,
+                            'completed': index, 'total': total})
+                if await request.is_disconnected():
+                    return
+                result = await run_in_threadpool(_workspace_document_result, identity, payload, lookup, comparison, workspace_fact)
+                _record_workspace_result(round_id, index, result)
+                results.append(result)
+                yield line({'type': 'result', 'result': result})
+            if await request.is_disconnected():
+                return
+            yield line({'type': 'progress', 'stage': 'synthesizing', 'completed': total, 'total': total})
+            if await request.is_disconnected():
+                return
             synthesis = await run_in_threadpool(_workspace_synthesis, payload, results, comparison)
+            application_state.finish_workspace_round(round_id, 'complete', synthesis)
             yield line({'type': 'complete', 'synthesis': synthesis})
         except Exception:
+            application_state.finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
             yield line({'type': 'error', 'error': 'Không thể tổng hợp kết quả đối chiếu.'})
+        finally:
+            application_state.finish_workspace_round(round_id, 'cancelled')
 
     return StreamingResponse(events(), media_type='application/x-ndjson',
                              headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})

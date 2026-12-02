@@ -31,7 +31,7 @@ def selection_bonus(query, item, *, retrieval=False):
     if locator_query(query):
         return 0.0
     kind = item.get('type', '').lower()
-    if retrieval and entity_percentage_request(query) and kind == 'table':
+    if retrieval and ownership_request(query) and kind == 'table':
         # For ownership lookups, a complete legal-name match within a single
         # numeric row is more discriminating than table-level keyword overlap.
         # Legacy PDFs may not have column headers until the page is reopened.
@@ -108,22 +108,45 @@ def entity_percentage_request(query):
     )
 
 
+def _ownership_comparison_metric(query):
+    normalized = _normalized_label(query)
+    if 'diem phan tram' not in normalized:
+        return None
+    metrics = [metric for metric in ('bieu quyet', 'loi ich') if f'ty le {metric}' in normalized]
+    return metrics[0] if len(metrics) == 1 else None
+
+
+def ownership_request(query):
+    return entity_percentage_request(query) or bool(_ownership_comparison_metric(query))
+
+
+def _ownership_name(name):
+    normalized = _normalized_label(name)
+    return normalized.removeprefix('cong ty ') if len(normalized) >= 18 else ''
+
+
+def _ownership_name_match(name, normalized_query):
+    label = _ownership_name(name)
+    return re.search(r'\b' + re.escape(label) + r'\b', normalized_query) if label else None
+
+
 def entity_ownership_row_match(query, item):
     """Find the requested legal entity and two numeric rates in one table row.
 
     This is a retrieval hint, not proof of which rate belongs to which metric.
     Sufficiency and answer generation require actual column headers as well.
     """
-    if (not entity_percentage_request(query) or item.get('type') != 'table'
-            or not _table_matches(query, item)):
+    if (not ownership_request(query) or item.get('type') != 'table'
+            or not _table_matches(query, item, check_scope=False)):
         return False
-    rows = (item.get('metadata') or {}).get('rows') or []
+    metadata = item.get('metadata') or {}
+    rows = metadata.get('rows') or []
+    names = _ownership_name_columns(metadata.get('column_headers') or (rows[0] if rows else []))
     query_name = _normalized_label(query)
     for row in rows:
         matched_names = [
             index for index, value in enumerate(row)
-            if len(_normalized_label(value)) >= 18
-            and _normalized_label(value) in query_name
+            if (not names or index in names) and _ownership_name_match(value, query_name)
         ]
         if not matched_names:
             continue
@@ -137,6 +160,11 @@ def entity_ownership_row_match(query, item):
     return False
 
 
+def _ownership_name_columns(headers):
+    legal_names = {'ten cong ty', 'ten phap nhan', 'ten doanh nghiep', 'company name', 'legal name'}
+    return {index for index, header in enumerate(headers) if _normalized_label(header) in legal_names}
+
+
 def select_entity_percentage_cells(query, evidence):
     """Select two ownership rates only from the same, explicitly named entity row."""
     if not entity_percentage_request(query):
@@ -144,7 +172,7 @@ def select_entity_percentage_cells(query, evidence):
     normalized_query = _normalized_label(query)
     options = []
     for rank, item in enumerate(evidence):
-        if item.get('type') != 'table' or not _table_matches(query, item):
+        if item.get('type') != 'table' or not _table_matches(query, item, check_scope=False):
             continue
         metadata = item.get('metadata') or {}
         rows = metadata.get('rows') or []
@@ -160,6 +188,7 @@ def select_entity_percentage_cells(query, evidence):
         interest = next((i for i, cell in enumerate(headers) if 'loi ich' in cell), None)
         if voting is None or interest is None or voting == interest:
             continue
+        name_columns = _ownership_name_columns(declared or rows[0])
         first_row_labels = [_normalized_label(cell) for cell in rows[0]]
         header_in_rows = (
             first_row_labels[voting] == headers[voting]
@@ -171,9 +200,9 @@ def select_entity_percentage_cells(query, evidence):
                 continue
             names = [
                 str(cell).strip() for i, cell in enumerate(row)
-                if i not in {voting, interest} and len(_normalized_label(cell)) >= 18
+                if i not in {voting, interest} and (not name_columns or i in name_columns)
             ]
-            matches = [name for name in names if _normalized_label(name) in normalized_query]
+            matches = [name for name in names if _ownership_name_match(name, normalized_query)]
             if not matches:
                 continue
             company_name = max(matches, key=lambda name: len(_normalized_label(name)))
@@ -183,6 +212,9 @@ def select_entity_percentage_cells(query, evidence):
             options.append((len(_normalized_label(company_name)), -rank, item,
                             row_index, company_name, (voting, interest), values))
     if not options:
+        return None
+    most_specific = max(option[0] for option in options)
+    if len({tuple(map(_parse_decimal, option[-1])) for option in options if option[0] == most_specific}) != 1:
         return None
     _, _, item, row_index, company_name, columns, values = max(options, key=lambda result: result[:2])
     boxes = (item.get('metadata') or {}).get('cell_bboxes') or []
@@ -199,8 +231,8 @@ def select_entity_percentage_cells(query, evidence):
     return answer, item['evidence_id'], cells
 
 
-def _table_matches(query, item):
-    if not _scope_matches(query, item):
+def _table_matches(query, item, *, check_scope=True):
+    if check_scope and not _scope_matches(query, item):
         return False
     requested = re.search(r'\b(?:bảng|table)\s*(\d+)\b', query.casefold())
     if requested and not re.search(r'\b(?:bảng|table)\s*' + requested[1] + r'\b', str(item.get('caption', '')), re.I):
@@ -380,6 +412,78 @@ def _matrix_field_matches(label, query):
     return any(alias and re.search(r'\b' + re.escape(alias) + r'\b', query) for alias in aliases)
 
 
+def table_footnote_request(query):
+    return bool(re.match(
+        r'^(?:(?:theo|according to) )?(?:chu thich (?:cua )?bang|(?:the )?table footnote)\b',
+        _normalized_label(query),
+    ))
+
+
+def anonymous_table_label(query):
+    if not re.search(r'\b(?:ten thuong hieu that|ten that|ten phap nhan|real name|actual name)\b',
+                     _normalized_label(query)):
+        return None
+    if not re.search(r'\b(?:bang|table)\b', _normalized_label(query)):
+        return None
+    return re.search(r'\b(?i:hãng|thương hiệu|công ty|brand|company)\s+([A-Z])\b', query)
+
+
+def select_anonymous_table_name(query, alias, evidence):
+    code_headers = {'ky hieu', 'ma', 'ma hang', 'nhan', 'hang', 'thuong hieu', 'alias', 'code', 'label'}
+    name_headers = {'ten thuong hieu', 'ten thuong hieu that', 'ten that', 'ten cong ty', 'ten phap nhan',
+                    'actual name', 'real name', 'brand name', 'legal name'}
+    labels = {_normalized_label(alias[0]), alias[1].casefold()}
+    matches = {}
+    for item in evidence:
+        if item.get('type') != 'table' or not _table_matches(query, item):
+            continue
+        metadata = item.get('metadata') or {}
+        rows = metadata.get('rows') or []
+        headers = [_normalized_label(value) for value in (metadata.get('column_headers') or (rows[0] if rows else []))]
+        codes = [index for index, header in enumerate(headers) if header in code_headers]
+        names = [index for index, header in enumerate(headers) if header in name_headers]
+        if len(codes) != 1 or len(names) != 1:
+            continue
+        code, name = codes[0], names[0]
+        for row in rows:
+            if len(row) <= max(code, name) or _normalized_label(row[code]) not in labels:
+                continue
+            value = ' '.join(str(row[name] or '').split())
+            normalized = _normalized_label(value)
+            if len(normalized) > 1 and normalized not in labels and any(char.isalpha() for char in value):
+                matches.setdefault(normalized, (f'{alias[0][0].upper() + alias[0][1:]} là {value}.', item))
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def table_footnote_markers(query, table):
+    if not _table_matches(query, table):
+        return set()
+    metadata = table.get('metadata') or {}
+    labels = [row[0] for row in metadata.get('rows', []) if row]
+    labels.extend(metadata.get('column_headers') or [])
+    markers = set()
+    normalized = _normalized_label(query)
+    for label in labels:
+        marker = re.search(r'(?:\((\*+\d*)\)|(\*+\d*))\s*$', str(label))
+        if marker and _matrix_field_matches(label, normalized):
+            markers.add(marker[1] or marker[2])
+    return markers
+
+
+def table_footnote_texts(content, marker):
+    notes = list(re.finditer(
+        r'^[ \t]*(?:(?:chú thích|footnote|note)[ \t]+)?'
+        r'(?:\((\*+\d*)\)|(\*+\d*))[ \t]*[.:]?[ \t]*',
+        content, re.I | re.M,
+    ))
+    for index, note in enumerate(notes):
+        if (note[1] or note[2]) == marker:
+            stop = notes[index + 1].start() if index + 1 < len(notes) else len(content)
+            text = ' '.join(content[note.end():stop].split())
+            if text:
+                yield text
+
+
 def matrix_header_recovery_candidate(query, item):
     metadata = item.get('metadata') or {}
     rows = metadata.get('rows') or []
@@ -391,6 +495,36 @@ def matrix_header_recovery_candidate(query, item):
         row and _matrix_field_matches(row[0], _normalized_label(query)) for row in rows)
 
 
+def _matrix_difference(query, comparison, amount, cells):
+    if len(cells) != 2 or cells[0]['metric'] != cells[1]['metric']:
+        return None
+    unit = cells[0]['unit']
+    if not unit or (amount[1] and amount[1] != _normalized_label(unit)):
+        return None
+
+    left, right = [], []
+    for cell in cells:
+        entity = r'\b' + re.escape(_normalized_label(cell['entity'])) + r'\b'
+        if re.search(entity, query[:comparison.start()]):
+            left.append(cell)
+        if re.search(entity, query[comparison.end():amount.start()]):
+            right.append(cell)
+    if len(left) != 1 or len(right) != 1 or left[0] is right[0]:
+        return None
+    smaller_requested = comparison[1] in {'nho', 'thap', 'it'}
+    high, low = (right[0], left[0]) if smaller_requested else (left[0], right[0])
+    # A separator followed by three digits may be a decimal or a thousands
+    # separator. A range or an ambiguous value cannot be used as a scalar.
+    if any(not re.fullmatch(r'[+-]?\d+(?:[.,]\d{1,2})?', cell['value']) for cell in cells):
+        return None
+    delta = _parse_decimal(high['value']) - _parse_decimal(low['value'])
+    if delta <= 0:
+        return None
+    difference = _format_decimal(delta).replace('.', ',')
+    return (f"{high['entity']} lớn hơn {low['entity']} {difference} {unit} "
+            f"({high['value']} − {low['value']}).")
+
+
 def matrix_lookup(query, evidence):
     """Resolve explicit entity/field intersections, retaining original grid coordinates.
 
@@ -398,8 +532,13 @@ def matrix_lookup(query, evidence):
     A partial or contradictory matrix must not be serialized as an answer.
     """
     normalized = _normalized_label(query)
+    comparison = re.search(r'\b(lon|cao|nhieu|nho|thap|it) hon\b', normalized)
+    amount = re.search(r'\bbao nhieu(?: (\w+))?$', normalized)
+    difference_requested = comparison and amount and comparison.end() < amount.start()
     if (locator_query(query) or entity_percentage_request(query)
-            or re.search(r'\b(?:so sanh|so voi|lon hon|nho hon|cao hon|thap hon|chenh lech|tang|giam|difference|compare|footnote|chu thich)\b', normalized)):
+            or re.search(r'\b(?:footnote|chu thich)\b', normalized)
+            or (not difference_requested and re.search(
+                r'\b(?:so sanh|so voi|lon hon|nho hon|cao hon|thap hon|chenh lech|tang|giam|difference|compare)\b', normalized))):
         return False, None
     requested_entities = set()
     requested_fields = set()
@@ -469,6 +608,9 @@ def matrix_lookup(query, evidence):
     if len(signatures) != 1:
         return True, None
     _, _, item, cells = complete[0]
+    if difference_requested:
+        answer = _matrix_difference(normalized, comparison, amount, cells)
+        return True, (answer, item['evidence_id'], cells) if answer else None
     answers = []
     for entity in dict.fromkeys(cell['entity'] for cell in cells):
         values = []
@@ -559,7 +701,67 @@ def _format_decimal(value):
     return format(normalized, 'f').rstrip('0').rstrip('.')
 
 
+def _select_ownership_difference(query, evidence, metric):
+    normalized = _normalized_label(query)
+    entities = {}
+    for item in evidence:
+        if not entity_ownership_row_match(query, item):
+            continue
+        metadata = item['metadata']
+        rows = metadata['rows']
+        headers = metadata.get('column_headers') or rows[0]
+        columns = [index for index, header in enumerate(headers) if metric in _normalized_label(header)]
+        name_columns = _ownership_name_columns(headers)
+        if len(columns) != 1 or len(name_columns) != 1:
+            continue
+        col, name_col = columns[0], next(iter(name_columns))
+        boxes = metadata.get('cell_bboxes') or []
+        for row_index, row in enumerate(rows):
+            if len(row) <= max(col, name_col):
+                continue
+            name = ' '.join(str(row[name_col]).split())
+            match = _ownership_name_match(name, normalized)
+            if not match:
+                continue
+            raw = str(row[col]).strip()
+            bbox = boxes[row_index][col] if row_index < len(boxes) and col < len(boxes[row_index]) else None
+            if not bbox or not re.fullmatch(r'\d{1,3}(?:[.,]\d{1,2})?%?', raw):
+                continue
+            value = _parse_decimal(raw)
+            if not 0 <= value <= 100:
+                continue
+            cell = {'evidence_id': item['evidence_id'], 'page': item.get('page'),
+                    'row_index': row_index, 'column_index': col, 'header': ' '.join(str(headers[col]).split()),
+                    'label': name, 'entity': name, 'metric': 'Tỷ lệ biểu quyết' if metric == 'bieu quyet' else 'Tỷ lệ lợi ích',
+                    'value': raw, 'unit': 'percent', 'bbox': bbox}
+            entities.setdefault(_ownership_name(name), []).append((value, match.span(), item.get('document_id'), cell))
+    if len(entities) != 2:
+        return None
+    groups = list(entities.values())
+    if any(len({(entry[0], entry[2]) for entry in group}) != 1 for group in groups):
+        return None
+    first, second = sorted((group[0] for group in groups), key=lambda entry: entry[1])
+    if first[2] != second[2] or first[1][1] > second[1][0]:
+        return None
+    high, low = sorted((first, second), key=lambda entry: entry[0], reverse=True)
+    delta = _format_decimal(high[0] - low[0])
+    def display(value):
+        return _format_decimal(value).replace('.', ',') + '%'
+    answer = f"{first[3]['label']}: {display(first[0])}. {second[3]['label']}: {display(second[0])}. "
+    answer += (f"{high[3]['label']} cao hơn {delta.replace('.', ',')} điểm phần trăm."
+               if high[0] != low[0] else 'Hai công ty có tỷ lệ bằng nhau, chênh lệch 0 điểm phần trăm.')
+    cells = [high[3], low[3]]
+    calculation = {'operation': 'subtract', 'unit': 'percentage_point', 'result': delta}
+    for side, (value, _, _, cell) in zip(('left', 'right'), (high, low)):
+        calculation[side] = {'evidence_id': cell['evidence_id'], 'page': cell['page'],
+                             'value': _format_decimal(value)}
+    return answer, cells[0]['evidence_id'], cells, calculation
+
+
 def select_percentage_point_difference(query, evidence):
+    ownership_metric = _ownership_comparison_metric(query)
+    if ownership_metric:
+        return _select_ownership_difference(query, evidence, ownership_metric)
     lowered = query.casefold()
     if not any(phrase in lowered for phrase in ('điểm phần trăm', 'percentage point')):
         return None

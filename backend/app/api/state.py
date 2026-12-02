@@ -48,6 +48,14 @@ class AppState:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (workspace_id, document_id)
                 );
+                CREATE TABLE IF NOT EXISTS workspace_rounds (
+                    round_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, question TEXT NOT NULL,
+                    created_at TEXT NOT NULL, status TEXT NOT NULL, synthesis TEXT, error TEXT, resolved_question TEXT
+                );
+                CREATE TABLE IF NOT EXISTS workspace_round_results (
+                    round_id TEXT NOT NULL, ordinal INTEGER NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY (round_id, ordinal)
+                );
                 CREATE TABLE IF NOT EXISTS knowledge_entries (
                     entry_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -67,12 +75,16 @@ class AppState:
                 CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_knowledge_user_updated ON knowledge_entries(user_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_workspaces_user_updated ON workspaces(user_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_workspace_rounds_created ON workspace_rounds(workspace_id, created_at);
             ''')
             columns = {row[1] for row in db.execute('PRAGMA table_info(users)')}
             if 'bio' not in columns:
                 db.execute("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
             if 'avatar' not in columns:
                 db.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+            round_columns = {row[1] for row in db.execute('PRAGMA table_info(workspace_rounds)')}
+            if 'resolved_question' not in round_columns:
+                db.execute('ALTER TABLE workspace_rounds ADD COLUMN resolved_question TEXT')
             db.commit()
 
     def archived(self):
@@ -321,6 +333,12 @@ class AppState:
 
     def delete_workspace(self, user_id, workspace_id):
         with closing(sqlite3.connect(self.path)) as db:
+            owned_workspace = 'SELECT workspace_id FROM workspaces WHERE workspace_id=? AND user_id=?'
+            db.execute(
+                'DELETE FROM workspace_round_results WHERE round_id IN (SELECT round_id FROM workspace_rounds '
+                f'WHERE workspace_id IN ({owned_workspace}))', (workspace_id, user_id),
+            )
+            db.execute(f'DELETE FROM workspace_rounds WHERE workspace_id IN ({owned_workspace})', (workspace_id, user_id))
             db.execute(
                 'DELETE FROM workspace_documents WHERE workspace_id=? AND workspace_id IN '
                 '(SELECT workspace_id FROM workspaces WHERE user_id=?)', (workspace_id, user_id),
@@ -330,6 +348,78 @@ class AppState:
             )
             db.commit()
         return cursor.rowcount > 0
+
+    def start_workspace_round(self, user_id, workspace_id, question, resolved_question=None):
+        identity = uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.path)) as db:
+            cursor = db.execute(
+                "INSERT INTO workspace_rounds (round_id, workspace_id, question, created_at, status, resolved_question) "
+                "SELECT ?,workspace_id,?,?,'running',? FROM workspaces WHERE user_id=? AND workspace_id=?",
+                (identity, question, now, resolved_question, user_id, workspace_id),
+            )
+            db.commit()
+            return identity if cursor.rowcount else None
+
+    def save_workspace_round_result(self, round_id, ordinal, result):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                "INSERT INTO workspace_round_results SELECT ?,?,? WHERE EXISTS "
+                "(SELECT 1 FROM workspace_rounds WHERE round_id=? AND status='running')",
+                (round_id, ordinal, json.dumps(result, ensure_ascii=False), round_id),
+            )
+            db.commit()
+
+    def finish_workspace_round(self, round_id, status, synthesis=None, error=None):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                "UPDATE workspace_rounds SET status=?,synthesis=?,error=? WHERE round_id=? AND status='running'",
+                (status, json.dumps(synthesis, ensure_ascii=False) if synthesis is not None else None, error, round_id),
+            )
+            db.commit()
+
+    def recover_interrupted_workspace_rounds(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE workspace_rounds SET status='interrupted' WHERE status='running'")
+            db.commit()
+
+    def workspace_rounds(self, user_id, workspace_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                'SELECT r.round_id,r.question,r.created_at,r.status,r.synthesis,r.error,r.resolved_question,result.payload '
+                'FROM workspace_rounds AS r JOIN workspaces AS w ON w.workspace_id=r.workspace_id '
+                'LEFT JOIN workspace_round_results AS result ON result.round_id=r.round_id '
+                'WHERE w.workspace_id=? AND w.user_id=? ORDER BY r.created_at,r.rowid,result.ordinal',
+                (workspace_id, user_id),
+            ).fetchall()
+        rounds = {}
+        for identity, question, created_at, status, synthesis, error, resolved_question, result in rows:
+            if identity not in rounds:
+                rounds[identity] = {'round_id': identity, 'question': question, 'created_at': created_at,
+                                    'status': status, 'synthesis': json.loads(synthesis) if synthesis else None,
+                                    'error': error, 'resolved_question': resolved_question, 'results': []}
+            if result:
+                rounds[identity]['results'].append(json.loads(result))
+        return list(rounds.values())
+
+    def workspace_followup_context(self, user_id, workspace_id):
+        """Read the latest completed answer with sources, without hydrating the history."""
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                "SELECT r.round_id,COALESCE(r.resolved_question,r.question),r.synthesis "
+                "FROM workspace_rounds AS r JOIN workspaces AS w ON w.workspace_id=r.workspace_id "
+                "WHERE w.workspace_id=? AND w.user_id=? AND r.status='complete' AND r.synthesis IS NOT NULL "
+                "ORDER BY r.created_at DESC,r.rowid DESC", (workspace_id, user_id),
+            )
+            for round_id, question, raw_synthesis in rows:
+                synthesis = json.loads(raw_synthesis)
+                if not synthesis.get('supported_document_ids'):
+                    continue
+                results = db.execute('SELECT payload FROM workspace_round_results WHERE round_id=?', (round_id,))
+                document_ids = [json.loads(row[0])['document_id'] for row in results]
+                return {'question': question, 'comparisons': synthesis.get('comparisons', []),
+                        'document_ids': document_ids}
+        return None
 
     def attach_document(self, user_id, workspace_id, document_id):
         now = datetime.now(timezone.utc).isoformat()

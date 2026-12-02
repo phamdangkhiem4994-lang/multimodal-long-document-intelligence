@@ -146,7 +146,7 @@ export function WorkspaceAttach({workspace, userId, documents, refresh, disabled
 }
 
 type QueryResult = {doc: WorkspaceDocument; answer?: Answer; error?: string; createdAt: string};
-type QueryRound = {id: number; question: string; results: QueryResult[]; synthesis?: WorkspaceSynthesis; error?: string; cancelled?: boolean};
+type QueryRound = {id: number | string; question: string; resolvedQuestion?: string; results: QueryResult[]; synthesis?: WorkspaceSynthesis; error?: string; cancelled?: boolean; pending?: boolean};
 const unitLabel = (unit: string) => unit.replace('billion:', 'tỷ ').replace('million:', 'triệu ').replace('thousand:', 'nghìn ').replace(/vnd/g, 'VND').replace(/usd/g, 'USD');
 const displayNumber = (value: string) => /^-?\d+(\.\d+)?$/.test(value) ? value.replace(/^-?\d+/, integer => integer.replace(/\B(?=(\d{3})+(?!\d))/g, ' ')).replace('.', ',') : value;
 function ComparisonPanel({round, open}: {round: QueryRound; open: OpenDocument}) {
@@ -175,10 +175,18 @@ function ComparisonPanel({round, open}: {round: QueryRound; open: OpenDocument})
     {synthesis.missing_document_ids.length > 0 && <p className="subtle">Chưa xác định đủ bằng chứng từ {synthesis.missing_document_ids.map(id => round.results.find(item => item.doc.document_id === id)?.doc.title || id).join(', ')}.</p>}
   </article>;
 }
-export function WorkspaceChat({workspaceId, documents, open, refresh, topK}: {workspaceId: string; documents: WorkspaceDocument[]; open: OpenDocument; refresh: () => void; topK: number}) {
-  const [chosen, setChosen] = useState<string[]>(() => documents.map(doc => doc.document_id));
+export function WorkspaceChat({workspaceId, userId, documents, open, refresh, topK}: {workspaceId: string; userId: string; documents: WorkspaceDocument[]; open: OpenDocument; refresh: () => void; topK: number}) {
+  const selectionKey = `mldi-workspace-chat-selection:${userId}:${workspaceId}`;
+  const [chosen, setChosen] = useState<string[] | null>(() => {
+    try {
+      const value: unknown = JSON.parse(localStorage.getItem(selectionKey) ?? 'null');
+      return Array.isArray(value) && value.every(id => typeof id === 'string') ? value : null;
+    } catch { return null; }
+  });
   const [question, setQuestion] = useState('');
   const [rounds, setRounds] = useState<QueryRound[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState('');
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState({label: '', completed: 0, total: 0});
   const [elapsed, setElapsed] = useState(0);
@@ -190,16 +198,46 @@ export function WorkspaceChat({workspaceId, documents, open, refresh, topK}: {wo
   const nextId = useRef(0);
   useEffect(() => {active.current = true; return () => {active.current = false; controller.current?.abort();};}, []);
   useEffect(() => {
+    const request = new AbortController();
+    setHistoryLoading(true);
+    setHistoryError('');
+    api.workspaceQueryHistory(workspaceId, request.signal).then(history => {
+      if (request.signal.aborted) return;
+      setRounds(history.map(round => ({
+        id: round.round_id,
+        question: round.question,
+        resolvedQuestion: round.resolved_question ?? undefined,
+        synthesis: round.synthesis ?? undefined,
+        error: round.error ?? undefined,
+        cancelled: round.status === 'cancelled' || round.status === 'interrupted',
+        pending: round.status === 'running',
+        results: round.results.map(result => ({
+          doc: {document_id: result.document_id, title: result.document_title},
+          answer: result.answer, error: result.error, createdAt: round.created_at,
+        })),
+      })));
+    }).catch(error => {
+      if (!request.signal.aborted) setHistoryError(errorText(error));
+    }).finally(() => {
+      if (!request.signal.aborted) setHistoryLoading(false);
+    });
+    return () => request.abort();
+  }, [workspaceId]);
+  useEffect(() => {
     if (!busy) return;
     const started = Date.now();
     const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => window.clearInterval(timer);
   }, [busy]);
-  const selected = documents.filter(doc => chosen.includes(doc.document_id));
+  const selected = chosen === null ? documents : documents.filter(doc => chosen.includes(doc.document_id));
+  function chooseDocuments(ids: string[]) {
+    setChosen(ids);
+    try { localStorage.setItem(selectionKey, JSON.stringify(ids)); } catch { /* Storage can be disabled. */ }
+  }
   async function ask(event: FormEvent) {
     event.preventDefault();
     const prompt = question.trim();
-    if (!prompt || !selected.length || selected.length > 12 || controller.current) return;
+    if (!prompt || !selected.length || selected.length > 12 || controller.current || historyLoading) return;
     const id = ++nextId.current;
     const request = new AbortController();
     controller.current = request;
@@ -209,7 +247,9 @@ export function WorkspaceChat({workspaceId, documents, open, refresh, topK}: {wo
     try {
       await api.streamWorkspace(workspaceId, prompt, selected.map(doc => doc.document_id), topK, event => {
         if (!active.current || request.signal.aborted) return;
-        if (event.type === 'progress') {
+        if (event.type === 'context') {
+          setRounds(previous => previous.map(round => round.id === id ? {...round, resolvedQuestion: event.resolved_question} : round));
+        } else if (event.type === 'progress') {
           const title = selected.find(doc => doc.document_id === event.document_id)?.title;
           setProgress({label: event.stage === 'synthesizing' ? 'Đang tổng hợp kết quả…' : `Đang tra cứu: ${title || 'tài liệu'}`, completed: event.completed, total: event.total});
         } else if (event.type === 'result') {
@@ -224,6 +264,7 @@ export function WorkspaceChat({workspaceId, documents, open, refresh, topK}: {wo
       }, request.signal);
     } catch (error) {
       if (active.current) setRounds(previous => previous.map(round => round.id === id ? {...round, ...(request.signal.aborted ? {cancelled: true} : {error: errorText(error)})} : round));
+      if (active.current && error instanceof ApiError && error.status === 422) setQuestion(prompt);
     } finally {
       if (controller.current === request) {
         controller.current = null;
@@ -239,12 +280,15 @@ export function WorkspaceChat({workspaceId, documents, open, refresh, topK}: {wo
     finally {setSaving('');}
   }
   return <section className="app-card workspace-chat-panel"><div><h2>Hỏi đáp tài liệu</h2><p className="subtle">Tra cứu tối đa 12 PDF cùng lúc, đối chiếu dữ kiện và mở nguồn theo từng tài liệu.</p></div>
-    <DocumentChoices documents={documents} chosen={selected.map(doc => doc.document_id)} onChange={setChosen} disabled={busy}/>
+    <DocumentChoices documents={documents} chosen={selected.map(doc => doc.document_id)} onChange={chooseDocuments} disabled={busy}/>
     {!documents.length && <p className="subtle">Thêm PDF đang hoạt động để bắt đầu hỏi đáp.</p>}
-    <div className="workspace-chat-history" aria-live="polite">{rounds.map(round => <div className="workspace-chat-round" key={round.id}><div className="workspace-question">{round.question}</div>{round.error && <p className="error" role="alert">{round.error}</p>}<ComparisonPanel round={round} open={open}/>{round.results.map(result => {const key = `${round.id}:${result.doc.document_id}`; const answer = result.answer; return <article className="workspace-result" key={key}><h3>{result.doc.title}</h3>{result.error ? <p className="error">{result.error}</p> : answer && <><ChatAnswer text={answer.answer}/><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : `Trang tham chiếu: ${answer.pages.join(', ') || 'Chưa xác định'}`}</p><div className="button-row"><button onClick={() => open(result.doc.document_id, false, {query_id: answer.query_id || key, question: round.question, answer, created_at: result.createdAt, document_id: result.doc.document_id, document_title: result.doc.title})}>Mở tài liệu & nguồn</button><button disabled={!!saving || saved.includes(key)} onClick={() => void save(round, result, key)}>{saved.includes(key) ? 'Đã lưu ghi chú' : saving === key ? 'Đang lưu…' : 'Lưu ghi chú'}</button></div></>}</article>;})}</div>)}</div>
+    <div className="workspace-chat-history" aria-live="polite">{rounds.map(round => <div className="workspace-chat-round" key={round.id}><div className="workspace-question">{round.question}</div>{round.resolvedQuestion && <p className="subtle">Tra cứu theo lượt trước: {round.resolvedQuestion}</p>}{round.error && <p className="error" role="alert">{round.error}</p>}<ComparisonPanel round={round} open={open}/>{round.results.map(result => {const key = `${round.id}:${result.doc.document_id}`; const answer = result.answer; return <article className="workspace-result" key={key}><h3>{result.doc.title}</h3>{result.error ? <p className="error">{result.error}</p> : answer && <><ChatAnswer text={answer.answer}/><p className="subtle">{answer.grounding_status === 'unsupported' ? 'Chưa tìm thấy bằng chứng phù hợp.' : `Trang tham chiếu: ${answer.pages.join(', ') || 'Chưa xác định'}`}</p><div className="button-row"><button onClick={() => open(result.doc.document_id, false, {query_id: answer.query_id || key, question: round.question, answer, created_at: result.createdAt, document_id: result.doc.document_id, document_title: result.doc.title})}>Mở tài liệu & nguồn</button><button disabled={!!saving || saved.includes(key)} onClick={() => void save(round, result, key)}>{saved.includes(key) ? 'Đã lưu ghi chú' : saving === key ? 'Đang lưu…' : 'Lưu ghi chú'}</button></div></>}</article>;})}</div>)}</div>
+    {historyLoading && <p className="subtle" role="status">Đang mở lịch sử hỏi đáp…</p>}
+    {historyError && <p className="error" role="alert">Không tải được lịch sử: {historyError}</p>}
     {rounds.at(-1)?.cancelled && <p className="subtle" role="status">Đã dừng nhận kết quả. Các câu trả lời đã nhận vẫn được giữ lại.</p>}
+    {rounds.at(-1)?.pending && <p className="subtle" role="status">Lượt hỏi gần nhất chưa kết thúc.</p>}
     {busy && <div className="workspace-query-progress"><div role="status"><span>{progress.label}</span><small>{progress.completed}/{progress.total} tài liệu · {elapsed}s</small></div><progress aria-label="Tiến độ tra cứu" value={progress.completed} max={Math.max(1, progress.total)}/><button type="button" onClick={() => controller.current?.abort()}>Dừng</button></div>}{error && <p className="error" role="alert">{error}</p>}
-    <form className="app-form workspace-chat-form" onSubmit={ask}><label>Nhập câu hỏi<textarea value={question} onChange={event => setQuestion(event.target.value)} placeholder="Bạn muốn tìm hiểu điều gì?" required rows={3} maxLength={4000}/></label>{selected.length > 12 && <p className="error">Chọn tối đa 12 PDF cho mỗi câu hỏi.</p>}<button className="accent" disabled={busy || !selected.length || selected.length > 12 || !question.trim()}>Gửi câu hỏi</button></form>
+    <form className="app-form workspace-chat-form" onSubmit={ask}><label>Nhập câu hỏi<textarea value={question} onChange={event => setQuestion(event.target.value)} placeholder="Bạn muốn tìm hiểu điều gì?" required rows={3} maxLength={4000}/></label>{selected.length > 12 && <p className="error">Chọn tối đa 12 PDF cho mỗi câu hỏi.</p>}<button className="accent" disabled={historyLoading || busy || !selected.length || selected.length > 12 || !question.trim()}>Gửi câu hỏi</button></form>
   </section>;
 }
 

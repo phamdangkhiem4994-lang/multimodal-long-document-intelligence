@@ -1,1 +1,9 @@
 .pdf-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:16px 0;font-size:12px}.pdf-toolbar form{margin:0;display:inline-flex;align-items:center;gap:6px}.pdf-toolbar input{width:54px;padding:7px;border:1px solid #d7dfd9;border-radius:4px}.pdf-find{display:flex;gap:8px;margin:0 0 10px}.pdf-find input{min-width:0;flex:1;padding:9px;border:1px solid #d7dfd9;border-radius:4px}.pdf-results{font-size:12px;line-height:1.8;padding-bottom:12px}.pdf-results button{padding:3px 8px;margin:4px}.pdf-scroll{overflow:auto;max-height:calc(100vh - 255px);min-height:350px;padding:10px 0 24px}.pdf-paper{position:relative;background:white;box-shadow:0 3px 16px #22332918;flex-shrink:0}.pdf-paper canvas{display:block}.pdf-evidence{z-index:3}.pdf-paper .textLayer{position:absolute;inset:0}.pdf-search-match{background:#e6b53f70;border-radius:2px}.evidence-detail{margin-top:18px;padding:14px 0;border-top:1px solid #dce2de}.evidence-detail p{white-space:pre-wrap;font-size:13px;line-height:1.8;max-height:260px;overflow:auto}@media(max-width:850px){.pdf-scroll{max-height:70vh}}
+.pdf-toolbar .pdf-pan-toggle[aria-pressed=true] {
+  background: var(--app-soft, #eaf2ee);
+  border-color: var(--app-accent, #225d47);
+  color: var(--app-accent, #225d47);
+}
+
+.pdf-paper.pdf-pan-enabled, .pdf-paper.pdf-pan-enabled .textLayer span { cursor: grab; user-select: none; }
+.pdf-paper.pdf-panning, .pdf-paper.pdf-panning .textLayer span { cursor: grabbing; }

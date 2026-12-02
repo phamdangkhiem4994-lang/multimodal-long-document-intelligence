@@ -10,6 +10,7 @@ from .structured_synthesis import _source, _unit
 from .workspace_synthesis import _normalized, _numeric_value, _currency_scale
 
 logger = logging.getLogger(__name__)
+_UNIT_PREFIX = re.compile(r'^(?:đơn vị tính|units?)\s*:\s*')
 
 
 def _label(text):
@@ -67,7 +68,8 @@ def _lines(page):
 
 
 def _declared_unit(text):
-    match = re.fullmatch(r'(?:đơn vị tính\s*:\s*)?((?:(?:triệu|tỷ|nghìn|million|billion|thousand)\s+)?(?:vnd|vnđ|đồng|usd))', _normalized(text))
+    value = _UNIT_PREFIX.sub('', _normalized(text), count=1)
+    match = re.fullmatch(r'((?:(?:triệu|tỷ|nghìn|million|billion|thousand)\s+)?(?:vnd|vnđ|đồng|usd))', value)
     if not match:
         return None
     unit = _unit(match[1])
@@ -129,9 +131,9 @@ def _facts_on_page(item, lines, metric, period):
             column_units = {_declared_unit(text) for rect, text in above
                             if header_box.y0 <= rect.y0 <= header_box.y1 + height
                             and abs(rect.x1 - cell_box.x1) <= 1.5 * height
-                            and not _normalized(text).startswith('đơn vị tính')}
+                            and not _UNIT_PREFIX.match(_normalized(text))}
             shared_units = {_declared_unit(text) for rect, text in above
-                            if _normalized(text).startswith('đơn vị tính:')
+                            if _UNIT_PREFIX.match(_normalized(text))
                             and 0 <= header_box.y0 - rect.y1 <= 3 * height}
             units = (column_units - {None}) or (shared_units - {None})
             if len(units) != 1:
@@ -166,7 +168,7 @@ def recover_financial_facts(question, path, evidence):
     return facts
 
 
-def exact_financial_answer(question, document, elements, *, allow_single_period=True):
+def exact_financial_answer(question, document, elements, *, allow_single_period=True, expected_unit=None):
     """Answer only an unambiguous indexed native row; otherwise defer to retrieval."""
     request = _year_comparison_request(question) or (_request(question) if allow_single_period else None)
     if request is None or not document.get('source_path'):
@@ -220,7 +222,7 @@ def exact_financial_answer(question, document, elements, *, allow_single_period=
                          'raw_value': raw, 'value': format(number, 'f')})
     refs = [fact['source_refs'][0] for fact in verified]
     unit = verified[0]['unit']
-    if any(fact['unit'] != unit for fact in verified):
+    if (expected_unit is not None and unit != expected_unit) or any(fact['unit'] != unit for fact in verified):
         return None
     display_unit = {'vnd': 'VND', 'million:vnd': 'triệu VND', 'billion:vnd': 'tỷ VND',
                     'thousand:vnd': 'nghìn VND', 'usd': 'USD', 'million:usd': 'triệu USD',
