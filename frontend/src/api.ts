@@ -143,6 +143,7 @@ export const api = {
     xhr.send(form);
   }),
   job: (id: string) => request<UploadJob>(`/document-jobs/${id}`),
+  reindex: (documentId: string) => request<UploadJob>(`/documents/${encodeURIComponent(documentId)}/reindex`, {method: 'POST'}),
   page: (id: string, number: number) => request<Page>(`/documents/${id}/pages/${number}`),
   image: (id: string, number: number) => `/api/documents/${id}/pages/${number}/image`,
   evidenceImage: (id: string, evidenceId: string, queryId?: string | null) => `/api/documents/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/image${queryId ? `?query_id=${encodeURIComponent(queryId)}` : ''}`,

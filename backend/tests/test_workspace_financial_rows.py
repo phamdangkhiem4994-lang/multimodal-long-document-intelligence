@@ -31,6 +31,24 @@ def test_relative_fiscal_year_uses_local_unit_and_exact_cell():
     assert _facts_on_page(evidence, lines, 'doanh thu thuần', '2023')[0]['value'] == '161.427.568'
 
 
+def test_financial_header_can_cover_lower_rows_without_using_the_percentage_column():
+    item = {
+        'document_id': 'vg', 'evidence_id': 'table', 'page': 63, 'type': 'table',
+        'bbox': {'x0': 10, 'y0': 50, 'x1': 330, 'y1': 330},
+        'metadata': {'rows': [['Lợi nhuận sau thuế', '5.276', '2.056 157%']]},
+    }
+    lines = [
+        line(155, 34, 201, '2024 (tỷ đồng)'), line(214, 34, 260, '2023 (tỷ đồng)'),
+        line(20, 305, 100, 'Lợi nhuận sau thuế'), line(172, 305, 201, '5.276'),
+        line(231, 305, 260, '2.056'), line(290, 305, 320, '157%'),
+    ]
+    a = _facts_on_page(item, lines, 'lợi nhuận sau thuế', '2024', report_numbers=True)
+    b = _facts_on_page(item, lines, 'lợi nhuận sau thuế', '2023', report_numbers=True)
+    assert [(facts[0]['value'], facts[0]['unit']) for facts in (a, b)] == [
+        ('5.276', 'billion:vnd'), ('2.056', 'billion:vnd'),
+    ]
+
+
 def test_relative_year_without_fiscal_date_or_with_conflicting_units_is_rejected():
     lines, evidence = sample()
     assert not _facts_on_page(evidence, lines[1:], 'doanh thu thuần', '2024')

@@ -34,7 +34,8 @@ from app.reasoning.sufficiency import (
     coordinated_action_clauses,
     unsupported_answer,
 )
-from app.reasoning.structured_synthesis import synthesize
+from app.reasoning.structured_synthesis import comparison_pages, period_comparison, synthesize
+from app.reasoning.workspace_financial_rows import recover_financial_pair
 from app.retrieval.service import HybridRetrievalService
 
 
@@ -389,6 +390,60 @@ class QueryPipeline:
             return "unsupported_output"
         return None
 
+    @staticmethod
+    def _structured_answer(question, structured_synthesis, context, sufficiency, retrieval_metadata):
+        sufficiency["sufficient"] = True
+        sufficiency["missing"] = []
+        sufficiency["verified_by"] = "structured_synthesis"
+        answer_ids = structured_synthesis["answer_evidence_ids"]
+        evidence_by_id = {
+            item["evidence_id"]: item
+            for item in context["evidence"]
+            if item.get("evidence_id")
+        }
+        answer_evidence = [
+            evidence_by_id[evidence_id]
+            for evidence_id in answer_ids
+            if evidence_id in evidence_by_id
+        ]
+        synthesis_metadata = {
+            key: structured_synthesis[key]
+            for key in (
+                "version",
+                "status",
+                "requirements",
+                "claims",
+                "facts",
+                "calculations",
+            )
+        }
+        metadata = {
+            "query": question,
+            "generator": "structured-synthesis",
+            "answer_evidence_ids": answer_ids,
+            "selected_cells": structured_synthesis["selected_cells"],
+            "evidence_sufficiency": sufficiency,
+            "synthesis": synthesis_metadata,
+            "retrieval": retrieval_metadata,
+        }
+        if structured_synthesis["legacy_calculation"] is not None:
+            legacy_calculation = structured_synthesis["legacy_calculation"]
+            if (
+                isinstance(legacy_calculation, list)
+                and len(legacy_calculation) == 1
+                and len(structured_synthesis["calculations"]) == 1
+            ):
+                legacy_calculation = legacy_calculation[0]
+            metadata["calculation"] = legacy_calculation
+        return {
+            "answer": structured_synthesis["answer"],
+            "grounding_status": "grounded",
+            "pages": structured_synthesis["pages"],
+            "evidence": answer_evidence,
+            "metadata": metadata,
+            "claims": context["claims"],
+        }
+
     def run(
         self,
         question: str,
@@ -434,6 +489,19 @@ class QueryPipeline:
                 result = unsupported_answer(question, sufficiency)
             result['claims'] = context['claims']
             return result
+        pages = comparison_pages(question)
+        comparison_index = getattr(self.retriever, "indexer", None)
+        if pages and not claims and period_comparison(question) and comparison_index is not None and document_id:
+            document = comparison_index.documents.get(document_id)
+            if document:
+                evidence = [item for item in comparison_index.elements.values()
+                            if item.get("document_id") == document_id and item.get("page") in pages and item.get("type") == "table"]
+                proof = synthesize(
+                    question, evidence, document_id=document_id,
+                    recover_pair=lambda query, items, periods: recover_financial_pair(query, document, items, periods),
+                )
+                if proof and proof["status"] == "supported":
+                    return self._structured_answer(question, proof, {"evidence": evidence, "claims": []}, {}, {})
         retrieval = self.retriever.search(question, top_k=top_k, document_id=document_id)
         formula_answer = self._native_formula_answer(
             question, retrieval.evidence, retrieval.metadata, claims,
@@ -531,11 +599,39 @@ class QueryPipeline:
             and getattr(self.multimodal_reasoner, "enabled", False)
             and LocalMultimodalReasoner.requires_multiple_targets(question)
         )
+        recover_pair = None
+        comparison_index = getattr(self.retriever, "indexer", None)
+        if period_comparison(question) and comparison_index is not None and document_id:
+            document = comparison_index.documents.get(document_id)
+            pages = comparison_pages(question)
+            if document and pages:
+                by_id = {item["evidence_id"]: item for item in context["evidence"]}
+                for item in comparison_index.elements.values():
+                    if item.get("document_id") == document_id and item.get("page") in pages and item.get("type") == "table":
+                        by_id.setdefault(item["evidence_id"], item)
+                context["evidence"] = list(by_id.values())
+            if document:
+                recover_pair = lambda query, evidence, periods: recover_financial_pair(query, document, evidence, periods)
         structured_synthesis = synthesize(
             question,
             context["evidence"],
             document_id=document_id,
+            recover_pair=recover_pair,
         )
+        if (structured_synthesis and structured_synthesis["reason"] == "missing_or_incompatible_operands"
+                and recover_pair and not comparison_pages(question)):
+            # Older indexes can rank a nearby paragraph above the table containing the exact row.
+            candidates = {item["evidence_id"]: item for item in context["evidence"]}
+            for item in comparison_index.elements.values():
+                if item.get("document_id") == document_id and item.get("type") == "table":
+                    candidates.setdefault(item["evidence_id"], item)
+            tables = list(candidates.values())
+            proof = synthesize(question, tables, document_id=document_id, recover_pair=recover_pair)
+            if proof and proof["status"] == "supported":
+                structured_synthesis = proof
+                for identity in proof["answer_evidence_ids"]:
+                    if all(item["evidence_id"] != identity for item in context["evidence"]):
+                        context["evidence"].append(candidates[identity])
         caller_claims_supported = all(
             claim.get("status") == "supported"
             for claim in context["claims"]
@@ -581,57 +677,7 @@ class QueryPipeline:
             # verified structured proof resolves those missing requirements.
             # Caller-supplied unsupported claims and incomplete proofs never
             # reach this branch, so they keep their refusal metadata.
-            sufficiency["sufficient"] = True
-            sufficiency["missing"] = []
-            sufficiency["verified_by"] = "structured_synthesis"
-            answer_ids = structured_synthesis["answer_evidence_ids"]
-            evidence_by_id = {
-                item["evidence_id"]: item
-                for item in context["evidence"]
-                if item.get("evidence_id")
-            }
-            answer_evidence = [
-                evidence_by_id[evidence_id]
-                for evidence_id in answer_ids
-                if evidence_id in evidence_by_id
-            ]
-            synthesis_metadata = {
-                key: structured_synthesis[key]
-                for key in (
-                    "version",
-                    "status",
-                    "requirements",
-                    "claims",
-                    "facts",
-                    "calculations",
-                )
-            }
-            metadata = {
-                "query": question,
-                "generator": "structured-synthesis",
-                "answer_evidence_ids": answer_ids,
-                "selected_cells": structured_synthesis["selected_cells"],
-                "evidence_sufficiency": sufficiency,
-                "synthesis": synthesis_metadata,
-                "retrieval": retrieval.metadata,
-            }
-            if structured_synthesis["legacy_calculation"] is not None:
-                legacy_calculation = structured_synthesis["legacy_calculation"]
-                if (
-                    isinstance(legacy_calculation, list)
-                    and len(legacy_calculation) == 1
-                    and len(structured_synthesis["calculations"]) == 1
-                ):
-                    legacy_calculation = legacy_calculation[0]
-                metadata["calculation"] = legacy_calculation
-            return {
-                "answer": structured_synthesis["answer"],
-                "grounding_status": "grounded",
-                "pages": structured_synthesis["pages"],
-                "evidence": answer_evidence,
-                "metadata": metadata,
-                "claims": context["claims"],
-            }
+            return self._structured_answer(question, structured_synthesis, context, sufficiency, retrieval.metadata)
 
         chart_resolver = getattr(self.retriever, "resolve_chart_percentage", None)
         if (
@@ -691,8 +737,18 @@ class QueryPipeline:
                 or can_render_visual_evidence
             )
         )
-        if not sufficiency["sufficient"] and not visual_can_resolve:
+        comparison = period_comparison(question)
+        if not sufficiency["sufficient"] and (not visual_can_resolve or comparison):
             answer = unsupported_answer(question, sufficiency)
+            if comparison and caller_claims_supported and structured_synthesis is not None:
+                if structured_synthesis["reason"] == "ambiguous_operands":
+                    answer["answer"] = "Có nhiều bảng ghi các giá trị khác nhau. Hãy chỉ rõ bảng hoặc trang bạn muốn dùng để so sánh."
+                else:
+                    target, baseline = comparison
+                    answer["answer"] = (
+                        f"Chưa đủ căn cứ để tính mức thay đổi giữa năm {target} và {baseline}. "
+                        "Cần hai giá trị cùng chỉ tiêu, cùng đơn vị và một giá trị năm gốc dương để tính tỷ lệ."
+                    )
             answer["claims"] = context["claims"]
             if structured_synthesis is not None:
                 answer["metadata"]["synthesis"] = {

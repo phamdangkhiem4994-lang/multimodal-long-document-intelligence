@@ -1,5 +1,5 @@
 export interface BoundingBox { x0: number; y0: number; x1: number; y1: number }
-export interface DocumentSummary { document_id: string; title: string; page_count: number; status: string }
+export interface DocumentSummary { document_id: string; title: string; page_count: number; status: string; needs_reindex?: boolean }
 export interface OutlineEntry { title: string; page: number; level: number }
 export interface DocumentOutline { source: 'bookmarks' | 'printed' | null; entries: OutlineEntry[] }
 export interface Evidence {
@@ -111,6 +111,7 @@ export interface ModelProfile {
   missing_model_ids: string[]; download_size_mb: number;
 }
 export interface ModelRuntime {
+  can_manage_profiles?: boolean;
   hardware: {ram_gb: number; cpu_threads: number; gpu_name?: string | null; vram_gb?: number | null};
   recommended_profile: string; active_profile?: string | null; profiles: ModelProfile[];
   embedding_provider: string; reranker_provider: string; visual_embedding_provider: string;

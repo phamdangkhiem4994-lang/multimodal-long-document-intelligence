@@ -1,9 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
 
-const preferenceKey = 'mldi-reader-chat-width';
-
-function savedWidth(): number | null {
+function savedWidth(preferenceKey: string): number | null {
   try {
     const width = Number(localStorage.getItem(preferenceKey));
     return Number.isFinite(width) && width > 0 ? width : null;
@@ -12,11 +10,12 @@ function savedWidth(): number | null {
   }
 }
 
-export function useReaderChatResize() {
+export function useReaderChatResize(userId: string) {
+  const preferenceKey = `mldi-reader-chat-width:${userId}`;
   const workspaceRef = useRef<HTMLElement>(null);
   const libraryRef = useRef<HTMLElement>(null);
   const chatId = useId();
-  const [preferred, setPreferred] = useState(savedWidth);
+  const [preferred, setPreferred] = useState(() => savedWidth(preferenceKey));
   const [layout, setLayout] = useState({width: 0, libraryWidth: 0});
   const [resizing, setResizing] = useState(false);
   const drag = useRef<{pointerId: number; x: number; width: number; latest: number} | null>(null);

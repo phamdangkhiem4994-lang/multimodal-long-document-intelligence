@@ -235,6 +235,125 @@ def _cell(item: dict, row_index: int, column: int, label: str, year: str) -> dic
     }
 
 
+def period_comparison(query: str) -> tuple[str, str] | None:
+    """Recognize a neutral comparison between two periods of one indicator."""
+    if re.search(r"điểm phần trăm|percentage point|biểu đồ|đồ thị|\b(?:chart|graph)\b|giữa các tài liệu|across .*documents", query, re.I):
+        return None
+    if re.search(r"\btăng\s+bao nhiêu\b|\b(?:increase|increased|grew)\b", query, re.I):
+        return None
+    if not re.search(r"\b(?:so sánh|so với|bao nhiêu|chênh lệch|thay đổi|tăng hay giảm)\b", query, re.I):
+        return None
+    separator = r"(?:so\s+sánh\s+(?:so\s+)?với|so\s+với|vs\.?)"
+    if re.match(r"\s*so sánh\b", query, re.I):
+        separator = r"(?:so\s+sánh\s+(?:so\s+)?với|so\s+với|với|và)"
+    query = re.split(r"[,;]\s+(?=(?:theo |ở |tại )(?:báo cáo |bảng |trang ))", query, maxsplit=1, flags=re.I)[0]
+    match = re.search(
+        rf"\b{separator}\s+(?:năm\s+)?((?:19|20)\d{{2}}|năm trước|trước)"
+        r"\s*[?.!]*\s*$", query, re.I,
+    )
+    if not match:
+        return None
+    years = requested_years(query[:match.start()])
+    if len(years) != 1 or not focus_tokens(query[:match.start()]):
+        return None
+    target = years[0]
+    baseline = match[1] if match[1].isdigit() else str(int(target) - 1)
+    return (target, baseline) if target != baseline else None
+
+
+_INLINE_UNIT = re.compile(r"\s*\(([^()]+)\)\s*[*†]*\s*$")
+_VN_CURRENCY = re.compile(r"(?:tỷ|triệu|nghìn)\s+(?:đồng|vnđ|vnd|usd)", re.I)
+_KNOWN_UNIT = re.compile(
+    r"(?:%|đồng|vnd|vnđ|usd|tấn\b.*|kg|km|m[²³23]?|gwh|mwh|kwh|xe|chiếc|người|"
+    r"(?:tỷ|triệu|nghìn)\s+(?:đồng|vnđ|vnd|usd|xe|người)|"
+    r"(?:million|billion|thousand)\s+(?:vnd|usd|dollars?))", re.I
+)
+
+
+def comparison_pages(query: str) -> set[int]:
+    return {int(page) for page in re.findall(r"\b(?:trang|page)\s+(\d+)\b", query, re.I)}
+
+
+_CONSOLIDATED_RESULTS = re.compile(r"bao cao ket qua (?:hoat dong )?kinh doanh hop nhat")
+
+
+def comparison_source_matches(query, item, page_text=""):
+    if not _CONSOLIDATED_RESULTS.search(_normalized_label(query)):
+        return True
+    source = " ".join([str(item.get("caption") or ""), *item.get("context_path", []), page_text])
+    return bool(_CONSOLIDATED_RESULTS.search(_normalized_label(source)))
+
+
+def _comparison_number(cell: dict) -> Decimal | None:
+    raw = cell["value"]
+    if _VN_CURRENCY.fullmatch(cell["unit"]):
+        return _vietnamese_report_number(raw)
+    return _number(raw)
+
+
+def _comparison_operands(query, evidence, document_id, periods, recover_pair=None):
+    match_query = _normalized_label(query)
+    wanted_unit = _unit_signature(query)
+    pairs = []
+    pages = comparison_pages(query)
+    for item in evidence:
+        if item.get("type") != "table" or not item.get("evidence_id") or not item.get("document_id"):
+            continue
+        if (document_id and item["document_id"] != document_id) or not _scope_matches(query, item):
+            continue
+        if pages and item.get("page") not in pages:
+            continue
+        if not comparison_source_matches(query, item):
+            continue
+        table_number = re.search(r"\b(?:bảng|table)\s*(\d+)\b", query, re.I)
+        if table_number and not re.search(r"\b(?:bảng|table)\s*" + table_number[1] + r"\b", str(item.get("caption") or ""), re.I):
+            continue
+        rows = (item.get("metadata") or {}).get("rows") or []
+        if len(rows) < 2:
+            continue
+        header = [str(value).strip() for value in rows[0]]
+        if any(header.count(year) != 1 for year in periods):
+            continue
+        columns = [header.index(year) for year in periods]
+        for row_index, row in enumerate(rows[1:], 1):
+            if len(row) <= max(columns):
+                continue
+            full_label = str(row[0]).strip()
+            inline = _INLINE_UNIT.search(full_label)
+            if inline and not _KNOWN_UNIT.fullmatch(inline[1].strip()):
+                inline = None
+            label = full_label[:inline.start()].strip() if inline else full_label
+            normalized = _normalized_label(label).removeprefix("tong ")
+            if not normalized or not re.search(r"\b" + re.escape(normalized) + r"\b", match_query):
+                continue
+            cells = [_cell(item, row_index, column, full_label, year) for year, column in zip(periods, columns)]
+            declared = cells[0]["unit"]
+            unit = inline[1].strip() if inline else declared
+            if not unit or (declared and _unit(declared) != _unit(unit)):
+                continue
+            if wanted_unit and _unit_signature(unit) != wanted_unit:
+                continue
+            for cell in cells:
+                cell["unit"] = unit
+                cell["display_label"] = label
+            numbers = tuple(_comparison_number(cell) for cell in cells)
+            if None not in numbers:
+                key = (item["document_id"], normalized, _unit(unit), numbers)
+                pairs.append((key, [(item, cell) for cell in cells]))
+    unique = {}
+    specificity = max((len(key[1].split()) for key, _ in pairs), default=0)
+    for key, pair in pairs:
+        if len(key[1].split()) == specificity:
+            unique.setdefault(key, pair)
+    if len(unique) == 1:
+        return next(iter(unique.values())), ""
+    if not unique and recover_pair:
+        recovered = recover_pair(query, evidence, periods)
+        if recovered:
+            return recovered, ""
+    return None, "ambiguous_operands" if unique else "missing_or_incompatible_operands"
+
+
 def _periods(query: str) -> tuple[str, str] | None:
     years = requested_years(query)
     match = re.search(r"\b(?:năm\s+)?((?:19|20)\d{2})\s+tăng\b", query, re.I)
@@ -333,10 +452,15 @@ def _operands(query: str, evidence: list[dict], document_id: str | None) -> tupl
     return next(iter(unique.values())), ""
 
 
-def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, ordinal: int) -> tuple[dict | None, str]:
+def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, ordinal: int, recover_pair=None) -> tuple[dict | None, str]:
+    comparison = period_comparison(query)
     is_growth = bool(re.search(r"\b(?:tăng|increase|increased|grew)\b", query, re.I))
     is_pp = "điểm phần trăm" in query.casefold() or "percentage point" in query.casefold()
-    if is_pp:
+    if comparison:
+        operands, error = _comparison_operands(query, evidence, document_id, comparison, recover_pair)
+        if operands is None:
+            return None, error
+    elif is_pp:
         selected = select_percentage_point_difference(query, evidence)
         if selected is None:
             return None, "unsupported_percentage_point_operands"
@@ -363,11 +487,13 @@ def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, or
         return None, "not_structured"
 
     (target_item, target_cell), (baseline_item, baseline_cell) = operands
-    values = [_number(target_cell["value"]), _number(baseline_cell["value"])]
+    parse = _comparison_number if comparison else lambda cell: _number(cell["value"])
+    values = [parse(target_cell), parse(baseline_cell)]
     if any(value is None for value in values):
         return None, "unparseable_value"
     target_value, baseline_value = values
-    if not is_pp and (_unit(target_cell["unit"]) != _unit(baseline_cell["unit"]) or baseline_value == 0):
+    if not is_pp and (_unit(target_cell["unit"]) != _unit(baseline_cell["unit"]) or baseline_value == 0
+                      or comparison and baseline_value < 0):
         return None, "unit_mismatch_or_zero_baseline"
     delta = target_value - baseline_value
     if is_growth and delta < 0:
@@ -381,32 +507,55 @@ def _numeric_claim(query: str, evidence: list[dict], document_id: str | None, or
         facts.append({
             "fact_id": f"f{ordinal}-{index}", "metric": cell.get("metric", cell["label"]),
             "entity": cell.get("entity", item.get("document_id")), "period": None if cell.get("entity") else cell["header"],
-            "value": _format_decimal(_number(raw)), "raw_value": raw,
+            "value": _format_decimal(parse(cell)), "raw_value": raw,
             "unit": cell.get("unit") or ("percent" if is_pp else ""),
             "source_refs": [_source(item, cell)],
         })
     fact_ids = [fact["fact_id"] for fact in facts]
+    percent_comparison = comparison and _unit(target_cell["unit"]) == "percent"
+    delta_unit = "percentage_point" if is_pp or percent_comparison else target_cell["unit"]
     calculations = [{
         "calculation_id": f"calc-{ordinal}" if is_pp else f"calc-{2 * ordinal - 1}",
         "operation": "subtract", "operand_fact_ids": fact_ids,
         "result": _format_decimal(abs(delta) if is_pp else delta),
-        "unit": "percentage_point" if is_pp else target_cell["unit"],
+        "unit": delta_unit,
         "validation_status": "valid",
     }]
     if is_pp:
         text = answer
         legacy = legacy_calculation
     else:
-        relative = (delta / baseline_value * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+        relative = (delta / baseline_value * Decimal("100")).quantize(
+            Decimal("0.01") if comparison else Decimal("0.1"), rounding=ROUND_HALF_UP,
+        )
         calculations.append({
             "calculation_id": f"calc-{2 * ordinal}",
             "operation": "relative_growth", "operand_fact_ids": fact_ids,
             "result": _format_decimal(relative), "unit": "percent", "validation_status": "valid",
         })
         suffix = f" {target_cell['unit']}" if target_cell["unit"] else ""
-        text = f"Tăng {_format_decimal(delta)}{suffix}, tương ứng khoảng {_format_decimal(relative).replace('.', ',')}%."
+        if comparison:
+            # A Vietnamese report uses dots for grouped thousands and commas for decimals.
+            def display(value):
+                return ("-" if value < 0 else "") + _format_vietnamese_report_number(abs(value))
+            target, baseline = comparison
+            unit_suffix = "%" if percent_comparison else suffix
+            delta_suffix = " điểm phần trăm" if percent_comparison else suffix
+            label = target_cell["display_label"]
+            source = f"Theo bảng ở trang {target_item['page']}, "
+            if not label.split()[0].isupper():
+                label = label[0].lower() + label[1:]
+            prefix = f"{source}{label} năm {target} đạt {display(target_value)}{unit_suffix}"
+            baseline_text = f"mức {display(baseline_value)}{unit_suffix} của năm {baseline}"
+            if delta:
+                direction = "tăng" if delta > 0 else "giảm"
+                text = f"{prefix}, {direction} {display(abs(delta))}{delta_suffix} ({display(abs(relative))}%) so với {baseline_text}."
+            else:
+                text = f"{prefix}, không thay đổi so với {baseline_text}."
+        else:
+            text = f"Tăng {_format_decimal(delta)}{suffix}, tương ứng khoảng {_format_decimal(relative).replace('.', ',')}%."
         legacy = [
-            {"operation": "subtract", "unit": target_cell["unit"],
+            {"operation": "subtract", "unit": delta_unit,
              "left": {"evidence_id": target_item["evidence_id"], "page": target_item.get("page"), "value": _format_decimal(target_value)},
              "right": {"evidence_id": baseline_item["evidence_id"], "page": baseline_item.get("page"), "value": _format_decimal(baseline_value)},
              "result": _format_decimal(delta)},
@@ -500,18 +649,19 @@ def _prose_claim(query: str, evidence: list[dict], document_id: str | None, ordi
             "facts": [], "calculations": [], "selected_cells": [], "legacy_calculation": None}, ""
 
 
-def synthesize(question: str, evidence: list[dict], *, document_id: str | None = None) -> dict | None:
+def synthesize(question: str, evidence: list[dict], *, document_id: str | None = None, recover_pair=None) -> dict | None:
     """Return a complete proof or an explicit unsupported result.
 
     Non-structured requests return None so OCR, visual and other extractive
     handling keep their existing behavior.
     """
-    clauses = GroundedAnswerGenerator._compound_clauses(question) or [question]
+    comparison = period_comparison(question)
+    clauses = [question] if comparison else GroundedAnswerGenerator._compound_clauses(question) or [question]
     direct_lookups = len(clauses) > 1 and all(direct_year_question(clause) for clause in clauses)
-    if not direct_lookups and not any(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause) or
+    if not comparison and not direct_lookups and not any(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause) or
                "điểm phần trăm" in clause.casefold() for clause in clauses):
         return None
-    if not direct_lookups and evidence and not any(item.get("type") == "table" for item in evidence):
+    if not comparison and not direct_lookups and evidence and not any(item.get("type") == "table" for item in evidence):
         # Ordinary prose can state a growth rate directly without exposing
         # operands. Keep that on the extractive path. Only the report-specific
         # amount/delta form opts text evidence into strict numeric proof below;
@@ -531,13 +681,13 @@ def synthesize(question: str, evidence: list[dict], *, document_id: str | None =
     legacy_calculations = []
     failures = []
     for ordinal, clause in enumerate(clauses, 1):
-        numeric = bool(re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause)) or "điểm phần trăm" in clause.casefold()
+        numeric = bool(comparison or re.search(r"\b(?:tăng|increased?|grew)\b", clause, re.I) and requested_years(clause)) or "điểm phần trăm" in clause.casefold()
         kind = ("direct_lookup" if direct_lookups else "percentage_point_difference" if "điểm phần trăm" in clause.casefold()
                 else "growth" if numeric else "extractive")
         requirements.append({"requirement_id": f"r{ordinal}", "question_text": clause,
-                             "kind": kind, "requested_years": requested_years(clause),
+                             "kind": kind, "requested_years": list(comparison) if comparison else requested_years(clause),
                              "requested_unit": _unit_signature(clause), "document_scope": document_id})
-        result, error = (_lookup_claim(clause, evidence, document_id, ordinal) if direct_lookups else _numeric_claim(clause, evidence, document_id, ordinal)
+        result, error = (_lookup_claim(clause, evidence, document_id, ordinal) if direct_lookups else _numeric_claim(clause, evidence, document_id, ordinal, recover_pair)
                          if numeric else _prose_claim(clause, evidence, document_id, ordinal))
         if result is None:
             failures.append(error)

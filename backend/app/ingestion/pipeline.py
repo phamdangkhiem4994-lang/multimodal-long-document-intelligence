@@ -14,6 +14,9 @@ from .table_reconstruction import reconstruct_ruled_tables
 from .vector_charts import extract_vector_charts
 
 
+PDF_READER_VERSION = 1
+
+
 class DocumentIngestionPipeline:
     """Create a document representation while preserving page provenance."""
 
@@ -136,7 +139,7 @@ class DocumentIngestionPipeline:
             "source_path": str(Path(path).resolve()),
             "sha256": report.sha256,
             "kind": report.document_kind,
-            "metadata": {**report.model_dump(), "processing_status":
+            "metadata": {**report.model_dump(), "reader_version": PDF_READER_VERSION, "processing_status":
                          "partial" if any("ocr_error" in p["metadata"] or
                                           "layout_error" in p["metadata"] for p in pages)
                          else "ready"},

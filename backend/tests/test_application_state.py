@@ -14,6 +14,106 @@ def setup_app(tmp_path, monkeypatch):
     return TestClient(main.app)
 
 
+def test_reindex_publishes_new_reader_version_and_keeps_history(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    uploaded = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()
+    identity = uploaded['document_id']
+    main.indexer.documents[identity]['metadata'].pop('reader_version')
+    assert client.get('/documents').json()[0]['needs_reindex']
+    client.post('/query', json={'question': 'Revenue', 'document_id': identity})
+    previous = client.get(f'/documents/{identity}/history').json()
+    response = client.post(f'/documents/{identity}/reindex')
+    assert response.status_code == 202
+    job = client.get('/document-jobs/' + response.json()['job_id']).json()
+    assert job['stage'] in {'ready', 'partial'}
+    assert job['result']['document_id'] == identity
+    assert client.get(f'/documents/{identity}/history').json() == previous
+    assert not client.get('/documents').json()[0]['needs_reindex']
+    queued = {'job_id': 'b' * 32, 'filename': 'report', 'stage': 'queued', 'reindex_document_id': identity}
+    main.application_state.save_job(queued)
+    assert client.post(f'/documents/{identity}/reindex').json() == queued
+
+
+def test_reindex_keeps_live_and_saved_index_if_publish_fails(tmp_path, monkeypatch, sample_native_pdf):
+    client = setup_app(tmp_path, monkeypatch)
+    uploaded = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()
+    identity = uploaded['document_id']
+    live = main.indexer
+    live.documents[identity]['metadata'].pop('reader_version')
+    path = tmp_path / 'index.json'
+    live.save(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(main, 'index_file', path)
+
+    def fail_save(self, destination):
+        raise OSError('disk failure')
+
+    monkeypatch.setattr(type(live), 'save', fail_save)
+    response = client.post(f'/documents/{identity}/reindex')
+    job = client.get('/document-jobs/' + response.json()['job_id']).json()
+    assert job['stage'] == 'failed'
+    assert main.indexer is live
+    assert path.read_bytes() == before
+    assert client.get('/documents').json()[0]['needs_reindex']
+
+
+def test_registration_isolates_existing_data_and_same_pdf_across_accounts(tmp_path, monkeypatch, sample_native_pdf):
+    first = setup_app(tmp_path, monkeypatch)
+    original = first.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()['document_id']
+    first_credentials = {'email': 'first@example.com', 'password': 'first-password', 'display_name': 'First'}
+    second_credentials = {'email': 'second@example.com', 'password': 'second-password', 'display_name': 'Second'}
+    assert first.post('/auth/register', json=first_credentials).status_code == 201
+    assert first.get('/documents').json()[0]['document_id'] == original
+    question = {'question': 'Revenue', 'document_id': original}
+    assert first.post('/query', json=question).status_code == 200
+    workspace = first.post('/workspaces', json={'name': 'First workspace'}).json()['workspace_id']
+    assert first.post(f'/workspaces/{workspace}/documents/{original}').status_code == 200
+    assert first.post('/knowledge', json={'title': 'First note', 'content': 'Private note', 'document_id': original}).status_code == 201
+
+    second = TestClient(main.app)
+    assert second.post('/auth/register', json=second_credentials).status_code == 201
+    assert second.post('/auth/register', json={**second_credentials, 'email': 'SECOND@example.com'}).status_code == 409
+    for endpoint in ('/documents', '/history', '/workspaces', '/knowledge'):
+        assert second.get(endpoint).json() == []
+    assert second.get('/dashboard').json()['metrics']['query_count'] == 0
+    for suffix in ('', '/file', '/pdf-data', '/outline', '/history', '/pages/1', '/status'):
+        assert second.get('/documents/' + original + suffix).status_code == 404
+    assert second.post('/query', json=question).status_code == 404
+    assert second.post('/documents/' + original + '/reindex').status_code == 404
+    assert second.post('/query', json={'question': 'Revenue'}).json()['evidence'] == []
+    assert second.get(f'/workspaces/{workspace}/query/history').status_code == 404
+    assert second.post('/ingest', json={'path': str(sample_native_pdf)}).status_code == 403
+    assert second.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).status_code == 403
+    assert second.post('/index', json={}).status_code == 403
+
+    report = sample_native_pdf.read_bytes()
+    job_id = 'a' * 32
+    response = second.post(f'/document-jobs?request_id={job_id}', files={'file': ('same.pdf', report)})
+    assert response.status_code == 202
+    assert second.get(f'/document-jobs/{job_id}').json()['stage'] == 'ready'
+    assert first.get(f'/document-jobs/{job_id}').status_code == 404
+    assert second.get('/documents').json()[0]['document_id'] == original
+    assert second.get('/documents/' + original + '/history').json() == []
+    private_pdf = second.get('/documents/' + original).json()['source_path']
+    assert first.post('/ingest', json={'path': private_pdf}).status_code == 403
+    assert first.post('/index', json={'source_path': private_pdf}).status_code == 403
+
+    second_workspace = second.post('/workspaces', json={'name': 'Second workspace'}).json()['workspace_id']
+    assert second.post(f'/workspaces/{second_workspace}/documents/{original}').status_code == 200
+    results = second.post(f'/workspaces/{second_workspace}/query/stream', json={
+        'question': 'Revenue for second account', 'document_ids': [original],
+    })
+    assert json.loads(list(results.iter_lines())[-1])['type'] == 'complete'
+    assert first.get(f'/workspaces/{second_workspace}/query/history').status_code == 404
+    assert second.post('/documents/' + original + '/archive').status_code == 200
+    monkeypatch.setattr(main, 'account_libraries', {})
+    assert second.get('/documents').json() == []
+    assert second.get('/documents?archived=true').json()[0]['document_id'] == original
+    assert second.get(f'/workspaces/{second_workspace}/query/history').json()[0]['status'] == 'complete'
+    assert first.get('/documents').json()[0]['document_id'] == original
+    assert len(first.get('/history').json()) == 1
+
+
 def test_query_history_survives_reload_and_keeps_evidence(tmp_path, monkeypatch, sample_native_pdf):
     client = setup_app(tmp_path, monkeypatch)
     uploaded = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()

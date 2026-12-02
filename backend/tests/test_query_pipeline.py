@@ -2110,6 +2110,7 @@ def test_query_pipeline_retries_with_more_evidence_before_refusing():
                         "type": "table",
                         "content": "Doanh thu 2023 100; doanh thu 2024 130.",
                         "metadata": {
+                            "unit": "tỷ VNĐ",
                             "rows": [
                                 ["Chỉ tiêu", "2023", "2024"],
                                 ["Doanh thu", "100", "130"],
@@ -2134,7 +2135,7 @@ def test_query_pipeline_retries_with_more_evidence_before_refusing():
     )
 
     assert result["grounding_status"] == "grounded"
-    assert "2024: 130" in result["answer"]
+    assert "năm 2024 đạt 130" in result["answer"] and "30%" in result["answer"]
     assert result["metadata"]["evidence_sufficiency"]["supplemental_retrieval"] is True
 
 

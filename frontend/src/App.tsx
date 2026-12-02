@@ -9,8 +9,8 @@ import type {
 } from './contracts';
 const PDFViewer = lazy(() => import('./PDFViewer'));
 
-function readingState(id: string): {page?: number; question?: string; queryId?: string} {
-  try {return JSON.parse(localStorage.getItem(`mldi-reading:${id}`) || '{}');} catch {return {};}
+function readingState(userId: string, id: string): {page?: number; question?: string; queryId?: string} {
+  try {return JSON.parse(localStorage.getItem(`mldi-reading:${userId}:${id}`) || '{}');} catch {return {};}
 }
 const typeLabels: Record<string,string> = {text:'Văn bản',paragraph:'Đoạn văn',table:'Bảng',figure:'Hình',caption:'Chú thích',heading:'Tiêu đề',chart:'Biểu đồ',formula:'Công thức',page_image:'Trang ảnh'};
 const visualTypes = new Set(['page_image','figure','chart','table','formula']);
@@ -41,6 +41,7 @@ function ChatIcon({kind}: {kind: 'bot' | 'user' | 'copy' | 'note' | 'send'}) {
 }
 
 interface DocumentWorkspaceProps {
+  userId: string;
   onSaveAnswer: (payload: {title: string; content: string; document_id?: string | null; source_query_id?: string | null}) => void;
   onDataChanged: () => void;
   historySelection: GlobalHistoryItem | null;
@@ -56,8 +57,10 @@ interface DocumentWorkspaceProps {
   externalUploadBusy?: boolean;
 }
 
-export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection, openDocumentId, defaultTopK, initialArchived, autoSaveNotes, readerZoom, restoreReadingPage, uploadFile, onUploadHandled, onUploadBusyChange, externalUploadBusy = false}: DocumentWorkspaceProps) {
-  const chatResize = useReaderChatResize();
+export function DocumentWorkspace({userId, onSaveAnswer, onDataChanged, historySelection, openDocumentId, defaultTopK, initialArchived, autoSaveNotes, readerZoom, restoreReadingPage, uploadFile, onUploadHandled, onUploadBusyChange, externalUploadBusy = false}: DocumentWorkspaceProps) {
+  const chatResize = useReaderChatResize(userId);
+  const uploadJobKey = `mldi-upload-job:${userId}`;
+  const selectedDocumentKey = `mldi-selected-document:${userId}`;
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
   const [outlineResult, setOutlineResult] = useState<{id: string; result: DocumentOutline | null} | null>(null);
@@ -85,7 +88,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
   function requestChatScroll(target = '') {
     setScrollRequest(previous => ({target, version: previous.version + 1}));
   }
-  const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem('mldi-upload-job'));
+  const [jobId, setJobId] = useState<string | null>(() => localStorage.getItem(uploadJobKey));
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [jobProgress, setJobProgress] = useState<UploadJob | null>(null);
   const [warnings, setWarnings] = useState<number[]>([]);
@@ -102,13 +105,13 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
   const queryToken = useRef(0);
 
   function stopTracking() {
-    localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy('');
+    localStorage.removeItem(uploadJobKey); setJobId(null); setJobProgress(null); setBusy('');
     setNotice('Đã đóng theo dõi. Tác vụ trên backend có thể vẫn đang xử lý.');
   }
 
   function selectDocument(document: DocumentSummary) {
     queryToken.current++;
-    const saved = readingState(document.document_id);
+    const saved = readingState(userId, document.document_id);
     setSelected(document); setPageNumber(Math.max(1, Math.min(document.page_count, restoreReadingPage ? saved.page || 1 : 1))); setAnswer(null); setHighlight(null); setError('');
     setQuestion(saved.question || ''); setNotice(''); setWarnings([]);
     setHistory([]); setPendingPrompt(''); setVisibleTurns(8); setCopiedId(null);
@@ -174,7 +177,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
       setDocuments(d);
       if(!initialSelection.current) {
         initialSelection.current = true;
-        const last = d.find(doc => doc.document_id === (historySelection?.document_id || openDocumentId || localStorage.getItem('mldi-selected-document')));
+        const last = d.find(doc => doc.document_id === (historySelection?.document_id || openDocumentId || localStorage.getItem(selectedDocumentKey)));
         if(last) {
           selectDocument(last);
           if (historySelection) {
@@ -199,7 +202,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
     let active = true;
     const selectionToken = queryToken.current;
     if(selected) api.history(selected.document_id).then(h => {if(active && queryToken.current === selectionToken) {
-      const saved = readingState(selected.document_id);
+      const saved = readingState(userId, selected.document_id);
       const requested = pendingHistory.current;
       pendingHistory.current = null;
       if (requested?.document_id === selected.document_id && requested.focus_evidence) {
@@ -234,13 +237,13 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
         setJobProgress(job);
         if(['ready','partial','failed'].includes(job.stage)) {
           if(job.stage === 'failed') {
-            localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy('');
+            localStorage.removeItem(uploadJobKey); setJobId(null); setJobProgress(null); setBusy('');
             setError(job.error || 'Không xử lý được tài liệu.'); return;
           }
           if(job.result) {
             const docs = await api.documents();
             if(!active) return;
-            localStorage.removeItem('mldi-upload-job'); setJobId(null); setJobProgress(null); setBusy(''); setError('');
+            localStorage.removeItem(uploadJobKey); setJobId(null); setJobProgress(null); setBusy(''); setError('');
             setArchivedView(false); setDocuments(docs); selectDocument(job.result); onDataChanged();
             setMobilePanel('viewer');
             setWarnings(job.result.warnings.map(w => w.page));
@@ -257,9 +260,9 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
   }, [jobId]);
   useEffect(() => {
     if(!selected) return;
-    const saved = readingState(selected.document_id);
-    localStorage.setItem('mldi-selected-document', selected.document_id);
-    localStorage.setItem(`mldi-reading:${selected.document_id}`, JSON.stringify({page:pageNumber, question,
+    const saved = readingState(userId, selected.document_id);
+    localStorage.setItem(selectedDocumentKey, selected.document_id);
+    localStorage.setItem(`mldi-reading:${userId}:${selected.document_id}`, JSON.stringify({page:pageNumber, question,
       queryId:answer?.query_id || saved.queryId}));
   }, [selected, pageNumber, question, answer]);
 
@@ -289,7 +292,7 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
         if (percent === 100) setBusy('Đã truyền xong PDF · đang đợi backend xác nhận…');
       });
       setUploadProgress(null); setBusy('Đã tải PDF lên · đang chờ xử lý…');
-      localStorage.setItem('mldi-upload-job', job.job_id); setJobId(job.job_id);
+      localStorage.setItem(uploadJobKey, job.job_id); setJobId(job.job_id);
     } catch (e) { setError((e as Error).message); setUploadProgress(null); setBusy(''); }
   }
   async function ask() {
@@ -501,7 +504,8 @@ export function DocumentWorkspace({onSaveAnswer, onDataChanged, historySelection
           <p className="subtle">Gợi ý: <strong>{modelRuntime.recommended_profile}</strong> · RAM {modelRuntime.hardware.ram_gb} GB{modelRuntime.hardware.vram_gb ? ` · VRAM ${modelRuntime.hardware.vram_gb} GB` : ''}</p>
           <p className="subtle">Visual: <strong>{modelRuntime.visual_embedding_provider}</strong></p>
           <p className="subtle">VLM: <strong>{modelRuntime.vlm_provider}</strong>{modelRuntime.vlm_model && modelRuntime.vlm_provider !== 'none' ? ` · ${modelRuntime.vlm_model}` : ''}</p>
-          {modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
+          {modelRuntime.can_manage_profiles === false && <p className="subtle">Mô hình được quản lý bởi tài khoản đầu tiên trên máy.</p>}
+          {modelRuntime.can_manage_profiles !== false && modelRuntime.profiles.map(profile => <div className="model-profile" key={profile.id}>
             <div><strong>{profile.label}</strong>{profile.id === modelRuntime.recommended_profile && <small>Khuyên dùng</small>}</div>
             <p>{profile.description}</p>
             <button disabled={!!modelBusy || !!modelJobId || profile.id === modelRuntime.active_profile}

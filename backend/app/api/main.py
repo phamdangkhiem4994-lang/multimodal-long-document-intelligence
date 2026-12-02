@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from contextvars import ContextVar
+from dataclasses import dataclass
 from uuid import uuid4
 from time import monotonic
 import sqlite3
@@ -18,7 +20,7 @@ from app.config import Settings
 from app.reasoning.pipeline import ReasoningPipeline
 from app.reasoning.generator import GroundedAnswerGenerator
 from app.reasoning.multimodal_reasoner import create_multimodal_reasoner
-from app.ingestion.pipeline import DocumentIngestionPipeline
+from app.ingestion.pipeline import DocumentIngestionPipeline, PDF_READER_VERSION
 from app.ingestion.ocr import create_ocr
 from app.ingestion.outline import read_pdf_outline
 from app.indexing.indexer import HierarchicalIndexer
@@ -31,6 +33,7 @@ from app.runtime.model_manager import ModelManager, ModelNotInstalledError, Unkn
 from app.models.api import QueryRequest, IngestRequest, WorkspaceQueryRequest
 from app.reasoning.workspace_synthesis import compare_documents, document_lookup_question, resolve_workspace_followup, workspace_followup_year
 from app.reasoning.workspace_financial_rows import exact_financial_answer, normalize_financial_comparison, recover_financial_facts
+from app.reasoning.structured_synthesis import period_comparison
 from app.models.answer import Answer
 from app.models.document import DocumentIR
 from app.api.state import AppState
@@ -112,7 +115,7 @@ def _evidence_render_scale(evidence: dict) -> float:
 
 def _render_evidence_crop(evidence: dict) -> bytes | None:
     document_id = evidence.get('document_id')
-    document = indexer.documents.get(document_id) if document_id else None
+    document = _current_indexer().documents.get(document_id) if document_id else None
     source = document.get('source_path') if document else None
     page_number = int(evidence.get('page') or 0)
     if source is None or page_number < 1 or not Path(source).is_file():
@@ -159,7 +162,73 @@ application_state.recover_interrupted_jobs()
 application_state.recover_interrupted_workspace_rounds()
 processing_lock = RLock()
 model_processing_lock = RLock()
+reindex_jobs_lock = RLock()
 model_download_jobs: dict[str, dict] = {}
+
+
+@dataclass
+class AccountLibrary:
+    state: AppState
+    documents: DocumentWorkspace
+    uploads: Path
+    index_path: Path
+    index: HierarchicalIndexer
+    model_key: tuple
+
+
+account_library: ContextVar[AccountLibrary | None] = ContextVar('account_library', default=None)
+account_libraries: dict[Path, AccountLibrary] = {}
+
+
+def _account_root() -> Path:
+    return application_state.path.resolve().parent / 'accounts'
+
+
+def _private_library(user_id: str) -> AccountLibrary:
+    root = _account_root() / user_id
+    models = (getattr(configured_embedder, 'identifier', None), getattr(configured_visual_embedder, 'identifier', None))
+    library = account_libraries.get(root)
+    if library is not None and library.model_key == models:
+        return library
+    with processing_lock:
+        models = (getattr(configured_embedder, 'identifier', None), getattr(configured_visual_embedder, 'identifier', None))
+        library = account_libraries.get(root)
+        options = {
+            'embedder': configured_embedder,
+            'visual_embedder': configured_visual_embedder,
+            'vector_store_provider': settings.vector_store_provider,
+        }
+        if library is not None:
+            if library.model_key != models:
+                replacement = HierarchicalIndexer(**options)
+                for document in library.index.documents.values():
+                    replacement.index(document)
+                replacement.save(library.index_path)
+                library.index, library.model_key = replacement, models
+            return library
+        path = root / 'indexes' / 'hierarchical-index.json'
+        state = AppState(root / 'application.sqlite')
+        state.recover_interrupted_jobs()
+        state.recover_interrupted_workspace_rounds()
+        scoped_index = HierarchicalIndexer.load(path, **options) if path.exists() else HierarchicalIndexer(**options)
+        library = AccountLibrary(state, DocumentWorkspace(root), root / 'uploads', path, scoped_index, models)
+        account_libraries[root] = library
+        return library
+
+
+def _current_indexer() -> HierarchicalIndexer:
+    library = account_library.get()
+    return library.index if library is not None else indexer
+
+
+def _data_state() -> AppState:
+    library = account_library.get()
+    return library.state if library is not None else application_state
+
+
+def _current_index_file() -> Path | None:
+    library = account_library.get()
+    return library.index_path if library is not None else index_file
 
 
 def _session_token(request: Request) -> str:
@@ -169,13 +238,29 @@ def _session_token(request: Request) -> str:
 
 @app.middleware('http')
 async def protect_local_account(request: Request, call_next):
-    # The existing index is shared by a single local account. Preserve the
-    # pre-registration API workflow, but require a session after setup.
+    # Keep the original library with the first account and preserve the local
+    # setup API before any account has been registered.
+    path = request.url.path.rstrip('/')
     public = {'/health', '/auth/status', '/auth/register', '/auth/login', '/auth/logout'}
-    if request.url.path.rstrip('/') not in public and application_state.has_account():
-        if application_state.user_for_token(_session_token(request)) is None:
-            return JSONResponse({'detail': 'Vui lòng đăng nhập để truy cập dữ liệu.'}, status_code=401)
-    return await call_next(request)
+    if path in public:
+        return await call_next(request)
+    primary = await run_in_threadpool(application_state.primary_account_id)
+    if primary is None:
+        return await call_next(request)
+    user = await run_in_threadpool(application_state.user_for_token, _session_token(request))
+    if user is None:
+        return JSONResponse({'detail': 'Vui lòng đăng nhập để truy cập dữ liệu.'}, status_code=401)
+    request.state.user = user
+    if user['user_id'] == primary:
+        return await call_next(request)
+    if path in {'/index', '/ingest', '/ingest-and-index'} or path.startswith(('/model-profiles/', '/model-jobs/')):
+        return JSONResponse({'detail': 'Chức năng này dành cho tài khoản đầu tiên trên máy.'}, status_code=403)
+    library = await run_in_threadpool(_private_library, user['user_id'])
+    scope = account_library.set(library)
+    try:
+        return await call_next(request)
+    finally:
+        account_library.reset(scope)
 
 
 def reset_index(
@@ -204,8 +289,9 @@ def reset_index(
 
 
 def _save_index() -> None:
-    if index_file is not None:
-        indexer.save(index_file)
+    path = _current_index_file()
+    if path is not None:
+        _current_indexer().save(path)
 
 
 @app.get("/health")
@@ -221,18 +307,19 @@ def runtime_status():
             'visual_embedding_provider': settings.visual_embedding_provider,
             'vlm_provider': settings.vlm_provider,
             'ocr_provider': settings.ocr_provider, 'ocr_language': settings.ocr_language,
-            'vector_store_provider': indexer.vector_store_provider,
+            'vector_store_provider': _current_indexer().vector_store_provider,
             'layout_provider': 'heuristic',
             'reasoner': getattr(configured_multimodal_reasoner, 'provider', 'none'),
             'reranker_device': getattr(configured_reranker, 'device', 'cpu'),
             'reranker_requested_device': getattr(configured_reranker, 'requested_device', settings.reranker_device),
-            'indexed_documents': len(indexer.documents),
-            'persistence_enabled': index_file is not None}
+            'indexed_documents': len(_current_indexer().documents),
+            'persistence_enabled': _current_index_file() is not None}
 
 
 @app.get('/model-runtime')
 def model_runtime_status():
     payload = model_manager.status()
+    payload['can_manage_profiles'] = account_library.get() is None
     payload['active_profile'] = active_runtime_profile
     if payload['active_profile'] is None:
         embedding_name = configured_embedder.__class__.__name__ if configured_embedder is not None else 'none'
@@ -415,9 +502,11 @@ def _parse(path, progress=None):
 
 def _persist_document(document: dict, original_path: str | Path) -> dict:
     """Keep the PDF and complete DocumentIR together for later recovery."""
-    source = document_workspace.save_source(document["document_id"], original_path)
+    library = account_library.get()
+    workspace = library.documents if library is not None else document_workspace
+    source = workspace.save_source(document["document_id"], original_path)
     document["source_path"] = str(source.resolve())
-    document_workspace.save_ir(DocumentIR.model_validate(document))
+    workspace.save_ir(DocumentIR.model_validate(document))
     return document
 
 
@@ -433,7 +522,7 @@ def _ingest_and_index(path: str | Path, stage=None) -> dict:
         stage('indexing')
     with processing_lock:
         _persist_document(document, path)
-        indexed = indexer.index(
+        indexed = _current_indexer().index(
             document,
             progress=(lambda phase, done, total: stage('indexing', phase=phase, completed=done, total=total))
             if stage else None,
@@ -455,8 +544,10 @@ def _ingest_and_index(path: str | Path, stage=None) -> dict:
 
 
 async def _save_upload(file):
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    destination = upload_dir / uuid4().hex
+    library = account_library.get()
+    directory = library.uploads if library is not None else upload_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / uuid4().hex
     destination.mkdir()
     target = destination / Path(file.filename or "document.pdf").name
     with target.open('wb') as stream:
@@ -471,8 +562,39 @@ async def upload_document(file: UploadFile = File(...)) -> dict:
     return {"filename": target.name, "path": str(target), **_ingest_and_index(target)}
 
 
-def _process_upload(job_id, target):
-    job = application_state.job(job_id)
+def _replace_document_index(document_id, source, stage) -> dict:
+    global indexer
+    previous = _document(document_id)
+    stage('parsing')
+    parsed = _parse(source, progress=lambda done, total: stage('parsing', phase='pages', completed=done, total=total))
+    if parsed["document_id"] != document_id:
+        raise HTTPException(409, 'PDF gốc đã thay đổi. Hãy tải PDF này thành tài liệu mới.')
+    parsed.update(title=previous.get("title", parsed["title"]), source_path=str(source))
+    stage('indexing')
+    candidate = _current_indexer().with_replaced_document(
+        parsed, progress=lambda phase, done, total: stage('indexing', phase=phase, completed=done, total=total),
+    )
+    stage('saving')
+    path = _current_index_file()
+    if path is not None:
+        candidate.save(path)
+    library = account_library.get()
+    if library is None:
+        indexer = candidate
+    else:
+        library.index = candidate
+    warnings = [{"page": page["number"], "metadata": page["metadata"]} for page in parsed["pages"]
+                if "ocr_error" in page["metadata"] or "layout_error" in page["metadata"]]
+    try:
+        (document_workspace if library is None else library.documents).save_ir(DocumentIR.model_validate(parsed))
+    except (OSError, ValueError):
+        warnings.append({"page": 0, "metadata": {"message": "Chỉ mục đã cập nhật nhưng chưa lưu được bản sao dữ liệu PDF."}})
+    return {"document_id": document_id, "title": parsed["title"], "page_count": parsed["metadata"]["page_count"],
+            "status": parsed["metadata"]["processing_status"], "warnings": warnings}
+
+
+def _process_upload(job_id, target, reindex_document_id=None):
+    job = _data_state().job(job_id)
     started = monotonic()
     last_saved = [0.0]
     def stage(value, **detail):
@@ -485,82 +607,99 @@ def _process_upload(job_id, target):
         now = monotonic()
         if changed or now - last_saved[0] >= 1.0:
             job['elapsed_seconds'] = round(now - started)
-            application_state.save_job(job)
+            _data_state().save_job(job)
             last_saved[0] = now
     try:
         # Serialize processing to bound RAM usage on the demo laptop.
         with processing_lock:
-            result = _ingest_and_index(target, stage)
+            result = (_ingest_and_index(target, stage) if reindex_document_id is None
+                      else _replace_document_index(reindex_document_id, target, stage))
         job.update(stage=result['status'], result=result)
     except Exception as exc:
         job.update(stage='failed', error=exc.detail if isinstance(exc, HTTPException) else str(exc))
     job['elapsed_seconds'] = round(monotonic() - started)
-    application_state.save_job(job)
+    _data_state().save_job(job)
 
 
 @app.post('/document-jobs', status_code=202)
 async def submit_document(background: BackgroundTasks, file: UploadFile = File(...),
                           request_id: str | None = Query(default=None, pattern=r'^[0-9a-f]{32}$')):
     if request_id:
-        existing = application_state.job(request_id)
+        existing = _data_state().job(request_id)
         if existing is not None:
             return existing
     target = await _save_upload(file)
     # Another request with the same ID may have completed while reading the file.
     if request_id:
-        existing = application_state.job(request_id)
+        existing = _data_state().job(request_id)
         if existing is not None:
             target.unlink()
             target.parent.rmdir()
             return existing
     job = {'job_id': request_id or uuid4().hex, 'filename': target.name, 'stage': 'queued'}
-    application_state.save_job(job)
+    _data_state().save_job(job)
     background.add_task(_process_upload, job['job_id'], target)
     return job
 
 
 @app.get('/document-jobs/{job_id}')
 def upload_job(job_id: str):
-    job = application_state.job(job_id)
+    job = _data_state().job(job_id)
     if job is None:
         raise HTTPException(404, 'Không tìm thấy lượt xử lý')
     return job
 
 
 def _document(document_id):
-    document = indexer.documents.get(document_id)
+    document = _current_indexer().documents.get(document_id)
     if document is None:
         raise HTTPException(404, 'Không tìm thấy tài liệu')
     return document
 
 
+@app.post('/documents/{document_id}/reindex', status_code=202)
+def reindex_document(document_id: str, background: BackgroundTasks):
+    document = _document(document_id)
+    source = _source(document_id)
+    with reindex_jobs_lock:
+        existing = _data_state().active_reindex_job(document_id)
+        if existing is not None:
+            return existing
+        job = {'job_id': uuid4().hex, 'filename': document.get('title', source.name),
+               'stage': 'queued', 'reindex_document_id': document_id}
+        _data_state().save_job(job)
+    background.add_task(_process_upload, job['job_id'], source, document_id)
+    return job
+
+
 @app.get('/documents')
 def list_documents(archived: bool = False):
-    archived_ids = application_state.archived()
+    archived_ids = _data_state().archived()
     return [{'document_id': d['document_id'], 'title': d.get('title', d['document_id']),
              'page_count': d.get('page_count', len(d.get('pages', []))),
-             'status': d.get('metadata', {}).get('processing_status', 'ready')}
-            for d in indexer.documents.values()
+             'status': d.get('metadata', {}).get('processing_status', 'ready'),
+             'needs_reindex': d.get('metadata', {}).get('reader_version') != PDF_READER_VERSION}
+            for d in _current_indexer().documents.values()
             if (d['document_id'] in archived_ids) == archived]
 
 
 @app.get('/documents/{document_id}/history')
 def document_history(document_id: str):
     _document(document_id)
-    return application_state.history(document_id)
+    return _data_state().history(document_id)
 
 
 @app.post('/documents/{document_id}/archive')
 def archive_document(document_id: str):
     _document(document_id)
-    application_state.archive(document_id)
+    _data_state().archive(document_id)
     return {'status': 'archived'}
 
 
 @app.post('/documents/{document_id}/restore')
 def restore_document(document_id: str):
     _document(document_id)
-    application_state.archive(document_id, restore=True)
+    _data_state().archive(document_id, restore=True)
     return {'status': 'restored'}
 
 
@@ -624,11 +763,11 @@ def page_image(document_id: str, page_number: int):
 def evidence_image(document_id: str, evidence_id: str, query_id: str | None = None):
     _document(document_id)
     evidence = (
-        application_state.answer_evidence(document_id, query_id, evidence_id)
+        _data_state().answer_evidence(document_id, query_id, evidence_id)
         if query_id else None
     )
     if evidence is None:
-        evidence = indexer.evidence(document_id, evidence_id)
+        evidence = _current_indexer().evidence(document_id, evidence_id)
     if evidence is None:
         raise HTTPException(404, 'Không tìm thấy bằng chứng')
     page_number = int(evidence.get('page') or 0)
@@ -680,8 +819,10 @@ def answer(payload: dict) -> dict:
 
 @app.post("/index")
 def index_document(payload: dict) -> dict:
+    if payload.get('source_path'):
+        _check_local_import(payload['source_path'])
     with processing_lock:
-        result = indexer.index(payload)
+        result = _current_indexer().index(payload)
         _save_index()
     return result
 
@@ -695,45 +836,52 @@ def _query_answer(payload: QueryRequest, history_question: str | None = None, co
                   workspace_fact: tuple[str, str] | None = None) -> dict:
     if payload.document_id:
         _document(payload.document_id)
-        if payload.document_id in application_state.archived():
+        if payload.document_id in _data_state().archived():
             raise HTTPException(409, 'Khôi phục tài liệu trước khi đặt câu hỏi')
-    elif application_state.archived():
+    elif _data_state().archived():
         raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
     with processing_lock:
         result = None
-        if payload.document_id and not payload.claims:
+        if payload.document_id and not payload.claims and not period_comparison(payload.question):
             native_query, unit = workspace_fact or (comparison_question or payload.question, None)
             result = exact_financial_answer(
-                native_query, _document(payload.document_id), indexer.elements.values(),
+                native_query, _document(payload.document_id), _current_indexer().elements.values(),
                 allow_single_period=bool(workspace_fact or (comparison_question and comparison_question != payload.question)),
                 expected_unit=unit,
             )
         if result is None:
             result = QueryPipeline(
-                HybridRetrievalService(indexer, reranker=configured_reranker),
+                HybridRetrievalService(_current_indexer(), reranker=configured_reranker),
                 multimodal_reasoner=configured_multimodal_reasoner,
             ).run(
                 payload.question, document_id=payload.document_id,
                 top_k=payload.top_k, claims=payload.claims,
             )
     if payload.document_id:
-        application_state.add_answer(payload.document_id, history_question or payload.question, result)
+        _data_state().add_answer(payload.document_id, history_question or payload.question, result)
     return result
 
 
 @app.post("/ingest-and-index")
 def ingest_and_index(payload: IngestRequest) -> dict:
+    _check_local_import(payload.path)
     return _ingest_and_index(payload.path)
 
 
 @app.post("/ingest", response_model=DocumentIR)
 def ingest(payload: IngestRequest) -> dict:
     """Parse a local PDF into a provenance-preserving document IR."""
+    _check_local_import(payload.path)
     return _parse(payload.path)
 
 
+def _check_local_import(path: str | Path) -> None:
+    if Path(path).resolve().is_relative_to(_account_root().resolve()):
+        raise HTTPException(403, 'Không thể nhập tệp thuộc kho dữ liệu của tài khoản khác.')
+
+
 def _require_user(request: Request) -> dict:
-    user = application_state.user_for_token(_session_token(request))
+    user = getattr(request.state, 'user', None) or application_state.user_for_token(_session_token(request))
     if user is None:
         raise HTTPException(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.')
     return user
@@ -847,7 +995,7 @@ def update_profile_password(payload: dict, user: dict = Depends(_require_user)):
 
 @app.get('/settings')
 def get_settings(user: dict = Depends(_require_user)):
-    return application_state.settings(user['user_id'])
+    return _data_state().settings(user['user_id'])
 
 
 @app.put('/settings')
@@ -868,7 +1016,7 @@ def update_settings(payload: dict, user: dict = Depends(_require_user)):
         raise HTTPException(422, 'Tùy chọn khôi phục trang không hợp lệ.')
     if 'note_sort' in values and values['note_sort'] not in ('recent', 'oldest', 'title'):
         raise HTTPException(422, 'Cách sắp xếp không hợp lệ.')
-    return application_state.save_settings(user['user_id'], values)
+    return _data_state().save_settings(user['user_id'], values)
 
 
 @app.get('/settings/storage')
@@ -880,15 +1028,15 @@ def storage_usage(user: dict = Depends(_require_user)):
             return 0
 
     with processing_lock:
-        sources = {Path(doc['source_path']).resolve() for doc in indexer.documents.values() if doc.get('source_path')}
+        sources = {Path(doc['source_path']).resolve() for doc in _current_indexer().documents.values() if doc.get('source_path')}
         pdf_bytes = sum(size(path) for path in sources)
-        index_bytes = size(index_file)
-    return {'pdf_bytes': pdf_bytes, 'index_bytes': index_bytes, 'database_bytes': size(application_state.path)}
+        index_bytes = size(_current_index_file())
+    return {'pdf_bytes': pdf_bytes, 'index_bytes': index_bytes, 'database_bytes': size(_data_state().path)}
 
 
 @app.get('/workspaces')
 def list_workspaces(user: dict = Depends(_require_user)):
-    return application_state.workspaces(user['user_id'])
+    return _data_state().workspaces(user['user_id'])
 
 
 @app.post('/workspaces', status_code=201)
@@ -899,17 +1047,17 @@ def create_workspace(payload: dict, user: dict = Depends(_require_user)):
         raise HTTPException(422, 'Tên workspace cần từ 2 đến 100 ký tự.')
     if len(description) > 500:
         raise HTTPException(422, 'Mô tả workspace tối đa 500 ký tự.')
-    return application_state.create_workspace(user['user_id'], name, description)
+    return _data_state().create_workspace(user['user_id'], name, description)
 
 
 @app.get('/workspaces/{workspace_id}')
 def get_workspace(workspace_id: str, user: dict = Depends(_require_user)):
-    workspace = application_state.workspace(user['user_id'], workspace_id)
+    workspace = _data_state().workspace(user['user_id'], workspace_id)
     if workspace is None:
         raise HTTPException(404, 'Không tìm thấy workspace.')
     workspace['documents'] = [
         {'document_id': identity, 'title': _document(identity).get('title', identity)}
-        for identity in workspace['document_ids'] if identity in indexer.documents
+        for identity in workspace['document_ids'] if identity in _current_indexer().documents
     ]
     return workspace
 
@@ -921,7 +1069,7 @@ def _workspace_query_documents(workspace_id: str, payload: WorkspaceQueryRequest
         raise HTTPException(422, 'Chỉ có thể hỏi các tài liệu thuộc workspace.')
     for identity in identities:
         _document(identity)
-        if identity in application_state.archived():
+        if identity in _data_state().archived():
             raise HTTPException(409, 'Khôi phục tài liệu trước khi đặt câu hỏi.')
     return identities
 
@@ -951,7 +1099,7 @@ def _workspace_lookup(payload: WorkspaceQueryRequest, identities: list[str], res
     question = resolved or payload.question
     if len(identities) <= 1 or payload.claims:
         return question, question
-    comparison = normalize_financial_comparison(question, [indexer.documents.get(identity, {}) for identity in identities])
+    comparison = normalize_financial_comparison(question, [_current_indexer().documents.get(identity, {}) for identity in identities])
     return document_lookup_question(comparison), comparison
 
 
@@ -959,7 +1107,7 @@ def _workspace_followup(workspace_id, user, payload, identities):
     year = workspace_followup_year(payload.question)
     if not year or payload.claims:
         return None, None
-    context = application_state.workspace_followup_context(user['user_id'], workspace_id)
+    context = _data_state().workspace_followup_context(user['user_id'], workspace_id)
     resolved = resolve_workspace_followup(year, context, identities)
     if resolved is None:
         raise HTTPException(422, f'Bạn muốn hỏi chỉ tiêu nào cho năm {year} trong các PDF đang chọn?')
@@ -971,13 +1119,13 @@ def _workspace_followup(workspace_id, user, payload, identities):
 @app.get('/workspaces/{workspace_id}/query/history')
 def workspace_query_history(workspace_id: str, user: dict = Depends(_require_user)):
     get_workspace(workspace_id, user)
-    return application_state.workspace_rounds(user['user_id'], workspace_id)
+    return _data_state().workspace_rounds(user['user_id'], workspace_id)
 
 
 def _record_workspace_result(round_id, ordinal, result):
     identity = result['document_id']
-    title = indexer.documents.get(identity, {}).get('title') or identity
-    application_state.save_workspace_round_result(round_id, ordinal, {**result, 'document_title': title})
+    title = _current_indexer().documents.get(identity, {}).get('title') or identity
+    _data_state().save_workspace_round_result(round_id, ordinal, {**result, 'document_title': title})
 
 
 @app.post('/workspaces/{workspace_id}/query')
@@ -985,7 +1133,7 @@ def query_workspace(workspace_id: str, payload: WorkspaceQueryRequest, user: dic
     identities = _workspace_query_documents(workspace_id, payload, user)
     resolved, workspace_fact = _workspace_followup(workspace_id, user, payload, identities)
     lookup, comparison = _workspace_lookup(payload, identities, resolved)
-    round_id = application_state.start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
+    round_id = _data_state().start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
     if round_id is None:
         raise HTTPException(404, 'Không tìm thấy workspace.')
     results = []
@@ -995,13 +1143,13 @@ def query_workspace(workspace_id: str, payload: WorkspaceQueryRequest, user: dic
             _record_workspace_result(round_id, ordinal, result)
             results.append(result)
         synthesis = _workspace_synthesis(payload, results, comparison)
-        application_state.finish_workspace_round(round_id, 'complete', synthesis)
+        _data_state().finish_workspace_round(round_id, 'complete', synthesis)
         response = {'results': results, 'synthesis': synthesis}
         if resolved:
             response['resolved_question'] = resolved
         return response
     except Exception:
-        application_state.finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
+        _data_state().finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
         raise
 
 
@@ -1016,7 +1164,7 @@ def stream_workspace_query(workspace_id: str, payload: WorkspaceQueryRequest, re
         return json.dumps(event, ensure_ascii=False) + '\n'
 
     async def events():
-        round_id = application_state.start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
+        round_id = _data_state().start_workspace_round(user['user_id'], workspace_id, payload.question, resolved)
         if round_id is None:
             yield line({'type': 'error', 'error': 'Không tìm thấy workspace.'})
             return
@@ -1042,13 +1190,13 @@ def stream_workspace_query(workspace_id: str, payload: WorkspaceQueryRequest, re
             if await request.is_disconnected():
                 return
             synthesis = await run_in_threadpool(_workspace_synthesis, payload, results, comparison)
-            application_state.finish_workspace_round(round_id, 'complete', synthesis)
+            _data_state().finish_workspace_round(round_id, 'complete', synthesis)
             yield line({'type': 'complete', 'synthesis': synthesis})
         except Exception:
-            application_state.finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
+            _data_state().finish_workspace_round(round_id, 'failed', error='Không thể tổng hợp kết quả đối chiếu.')
             yield line({'type': 'error', 'error': 'Không thể tổng hợp kết quả đối chiếu.'})
         finally:
-            application_state.finish_workspace_round(round_id, 'cancelled')
+            _data_state().finish_workspace_round(round_id, 'cancelled')
 
     return StreamingResponse(events(), media_type='application/x-ndjson',
                              headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
@@ -1062,7 +1210,7 @@ def update_workspace(workspace_id: str, payload: dict, user: dict = Depends(_req
         raise HTTPException(422, 'Tên workspace cần từ 2 đến 100 ký tự.')
     if len(description) > 500:
         raise HTTPException(422, 'Mô tả workspace tối đa 500 ký tự.')
-    workspace = application_state.update_workspace(user['user_id'], workspace_id, name, description)
+    workspace = _data_state().update_workspace(user['user_id'], workspace_id, name, description)
     if workspace is None:
         raise HTTPException(404, 'Không tìm thấy workspace.')
     return workspace
@@ -1070,7 +1218,7 @@ def update_workspace(workspace_id: str, payload: dict, user: dict = Depends(_req
 
 @app.delete('/workspaces/{workspace_id}')
 def delete_workspace(workspace_id: str, user: dict = Depends(_require_user)):
-    if not application_state.delete_workspace(user['user_id'], workspace_id):
+    if not _data_state().delete_workspace(user['user_id'], workspace_id):
         raise HTTPException(404, 'Không tìm thấy workspace.')
     return {'status': 'deleted'}
 
@@ -1078,21 +1226,21 @@ def delete_workspace(workspace_id: str, user: dict = Depends(_require_user)):
 @app.post('/workspaces/{workspace_id}/documents/{document_id}')
 def add_workspace_document(workspace_id: str, document_id: str, user: dict = Depends(_require_user)):
     _document(document_id)
-    if not application_state.attach_document(user['user_id'], workspace_id, document_id):
+    if not _data_state().attach_document(user['user_id'], workspace_id, document_id):
         raise HTTPException(404, 'Không tìm thấy workspace.')
-    return application_state.workspace(user['user_id'], workspace_id)
+    return _data_state().workspace(user['user_id'], workspace_id)
 
 
 @app.delete('/workspaces/{workspace_id}/documents/{document_id}')
 def remove_workspace_document(workspace_id: str, document_id: str, user: dict = Depends(_require_user)):
-    if not application_state.detach_document(user['user_id'], workspace_id, document_id):
+    if not _data_state().detach_document(user['user_id'], workspace_id, document_id):
         raise HTTPException(404, 'Không tìm thấy tài liệu trong workspace.')
-    return application_state.workspace(user['user_id'], workspace_id)
+    return _data_state().workspace(user['user_id'], workspace_id)
 
 
 @app.get('/knowledge')
 def list_knowledge(search: str = '', user: dict = Depends(_require_user)):
-    return application_state.knowledge_entries(user['user_id'], search)
+    return _data_state().knowledge_entries(user['user_id'], search)
 
 
 @app.post('/knowledge', status_code=201)
@@ -1107,7 +1255,7 @@ def create_knowledge(payload: dict, user: dict = Depends(_require_user)):
         raise HTTPException(422, 'Nội dung cần từ 1 đến 30.000 ký tự.')
     if document_id:
         _document(str(document_id))
-    return application_state.create_knowledge_entry(
+    return _data_state().create_knowledge_entry(
         user['user_id'], title, content, str(document_id) if document_id else None,
         str(source_query_id) if source_query_id else None,
     )
@@ -1119,7 +1267,7 @@ def update_knowledge(entry_id: str, payload: dict, user: dict = Depends(_require
     content = str(payload.get('content', '')).strip()
     if not title or len(title) > 160 or not content or len(content) > 30000:
         raise HTTPException(422, 'Tiêu đề hoặc nội dung sổ tay không hợp lệ.')
-    entry = application_state.update_knowledge_entry(user['user_id'], entry_id, title, content)
+    entry = _data_state().update_knowledge_entry(user['user_id'], entry_id, title, content)
     if entry is None:
         raise HTTPException(404, 'Không tìm thấy mục sổ tay.')
     return entry
@@ -1127,28 +1275,28 @@ def update_knowledge(entry_id: str, payload: dict, user: dict = Depends(_require
 
 @app.delete('/knowledge/{entry_id}')
 def delete_knowledge(entry_id: str, user: dict = Depends(_require_user)):
-    if not application_state.delete_knowledge_entry(user['user_id'], entry_id):
+    if not _data_state().delete_knowledge_entry(user['user_id'], entry_id):
         raise HTTPException(404, 'Không tìm thấy mục sổ tay.')
     return {'status': 'deleted'}
 
 
 @app.get('/history')
 def list_all_history(search: str = '', limit: int = Query(default=100, ge=1, le=500), user: dict = Depends(_require_user)):
-    items = application_state.all_history(search, limit)
+    items = _data_state().all_history(search, limit)
     for item in items:
-        document = indexer.documents.get(item['document_id']) if item['document_id'] else None
+        document = _current_indexer().documents.get(item['document_id']) if item['document_id'] else None
         item['document_title'] = document.get('title', item['document_id']) if document else 'Tài liệu đã bị xóa'
     return items
 
 
 @app.get('/dashboard')
 def dashboard(user: dict = Depends(_require_user)):
-    counts = application_state.dashboard_counts(user['user_id'])
+    counts = _data_state().dashboard_counts(user['user_id'])
     documents = list_documents(False)
     archived_documents = list_documents(True)
-    recent_history = application_state.all_history(limit=5)
+    recent_history = _data_state().all_history(limit=5)
     for item in recent_history:
-        document = indexer.documents.get(item['document_id']) if item['document_id'] else None
+        document = _current_indexer().documents.get(item['document_id']) if item['document_id'] else None
         item['document_title'] = document.get('title', item['document_id']) if document else 'Tài liệu đã bị xóa'
     return {
         'metrics': {
@@ -1157,7 +1305,7 @@ def dashboard(user: dict = Depends(_require_user)):
             **counts,
         },
         'recent_documents': documents[:5],
-        'recent_workspaces': application_state.workspaces(user['user_id'])[:4],
-        'recent_knowledge': application_state.knowledge_entries(user['user_id'])[:4],
+        'recent_workspaces': _data_state().workspaces(user['user_id'])[:4],
+        'recent_knowledge': _data_state().knowledge_entries(user['user_id'])[:4],
         'recent_history': recent_history,
     }

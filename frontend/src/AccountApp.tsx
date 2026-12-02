@@ -5,7 +5,7 @@ import { DocumentWorkspace } from './App';
 import { WorkspaceAttach, WorkspaceChat, WorkspaceNotes } from './WorkspaceTools';
 import type {
   AppSettings, AuthStatus, DashboardData, DocumentSummary, GlobalHistoryItem,
-  KnowledgeEntry, UserProfile, WorkspaceDetail, WorkspaceSummary,
+  KnowledgeEntry, UploadJob, UserProfile, WorkspaceDetail, WorkspaceSummary,
 } from './contracts';
 
 type Screen = 'home' | 'reader' | 'workspaces' | 'library' | 'knowledge' | 'history' | 'settings' | 'profile';
@@ -99,6 +99,9 @@ function AuthForm({status, onLogin, notice}: {status: AuthStatus; onLogin: (user
     const data = new FormData(event.currentTarget);
     await action.run(async () => {
       const credentials = {email: field(data, 'email'), password: field(data, 'password')};
+      if (register && credentials.password !== field(data, 'password_confirmation')) {
+        throw new Error('Mật khẩu xác nhận chưa khớp.');
+      }
       const result = register
         ? await api.register({...credentials, display_name: field(data, 'name')})
         : await api.login(credentials);
@@ -111,17 +114,18 @@ function AuthForm({status, onLogin, notice}: {status: AuthStatus; onLogin: (user
     <div className="auth-features"><div><NavIcon name="reader"/><span><strong>Đọc và hỏi đáp PDF</strong><small>Tra cứu nội dung, mở bằng chứng ngay trên trang.</small></span></div><div><NavIcon name="workspaces"/><span><strong>Workspace</strong><small>Sắp xếp tài liệu theo từng dự án.</small></span></div><div><NavIcon name="knowledge"/><span><strong>Sổ tay kiến thức</strong><small>Lưu nội dung quan trọng để xem lại.</small></span></div></div>
   </section><section className="auth-card">
     <div className="auth-brand auth-mobile-brand"><span className="brand-mark"><NavIcon name="reader"/></span><strong>DACN AI</strong></div>
-    <h2>{register ? 'Tạo tài khoản cục bộ' : 'Đăng nhập'}</h2>
-    <p className="subtle">{register ? 'Thiết lập tài khoản cho dữ liệu trên máy này.' : 'Tiếp tục với tài khoản của bạn.'}</p>
+    <h2>{register ? 'Đăng ký tài khoản' : 'Đăng nhập'}</h2>
+    <p className="subtle">{register ? 'Tạo tài khoản để có kho tài liệu riêng trên máy này.' : 'Tiếp tục với tài khoản của bạn.'}</p>
     <Feedback notice={notice}/>
     <form className="app-form" onSubmit={submit}>
       {register && <label>Tên hiển thị<input name="name" required minLength={2} maxLength={80} autoComplete="name"/></label>}
       <label>Email<input name="email" type="email" required autoComplete="email"/></label>
       <label>Mật khẩu<input name="password" type="password" required minLength={register ? 8 : 1} autoComplete={register ? 'new-password' : 'current-password'}/></label>
+      {register && <label>Xác nhận mật khẩu<input name="password_confirmation" type="password" required minLength={8} autoComplete="new-password"/></label>}
       <Feedback error={action.error}/>
       <button className="primary" disabled={action.busy}>{action.busy ? 'Đang xử lý…' : register ? 'Đăng ký' : 'Đăng nhập'}</button>
     </form>
-    {!status.has_account && <button className="text-button" onClick={() => setRegister(value => !value)}>{register ? 'Đã có tài khoản? Đăng nhập' : 'Chưa có tài khoản? Đăng ký'}</button>}
+    <button type="button" className="text-button" disabled={action.busy} onClick={() => {action.clearFeedback(); setRegister(value => !value);}}>{register ? 'Đã có tài khoản? Đăng nhập' : 'Chưa có tài khoản? Đăng ký'}</button>
   </section></div>;
 }
 
@@ -195,7 +199,7 @@ function Home({user, revision, refresh, navigate, open, openHistory, openWorkspa
   </section>;
 }
 
-function Library({revision, refresh, open, onUpload}: {revision: number; refresh: () => void; open: OpenDocument; onUpload: () => void}) {
+function Library({userId, revision, refresh, open, onUpload}: {userId: string; revision: number; refresh: () => void; open: OpenDocument; onUpload: () => void}) {
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState('default');
@@ -203,6 +207,55 @@ function Library({revision, refresh, open, onUpload}: {revision: number; refresh
   const [view, setView] = useState<'grid' | 'list'>('grid');
   const {data, error, loading} = useData(() => api.documents(archived), revision, String(archived));
   const action = useAction(refresh);
+  const reindexKey = `mldi-reindex-job:${userId}`;
+  const [jobId, setJobId] = useState(() => sessionStorage.getItem(reindexKey));
+  const [reindexStatus, setReindexStatus] = useState('');
+  const [reindexWarning, setReindexWarning] = useState('');
+  const refreshRef = useRef(refresh);
+  useEffect(() => {refreshRef.current = refresh;}, [refresh]);
+  useEffect(() => {
+    if (!jobId) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function poll(id: string) {
+      try {
+        const job: UploadJob = await api.job(id);
+        if (cancelled) return;
+        if (job.stage === 'ready' || job.stage === 'partial' || job.stage === 'failed') {
+          sessionStorage.removeItem(reindexKey);
+          setJobId(null);
+          setReindexStatus(job.stage === 'failed' ? '' : 'Đã cập nhật chỉ mục PDF.');
+          setReindexWarning(job.stage === 'failed'
+            ? job.error || 'Cập nhật chỉ mục thất bại. Hãy thử lại.'
+            : job.stage === 'partial' || job.result?.warnings?.length
+              ? 'Chỉ mục đã lưu, một phần dữ liệu PDF cần kiểm tra.' : '');
+          refreshRef.current();
+          return;
+        }
+        const label = job.stage === 'parsing' ? 'Đang đọc lại PDF' : job.stage === 'indexing'
+          ? 'Đang lập chỉ mục' : job.stage === 'saving' ? 'Đang lưu chỉ mục' : 'Đang chờ cập nhật';
+        setReindexStatus(`${label} · ${job.filename}${job.total ? ` (${job.completed ?? 0}/${job.total})` : ''}`);
+        timer = window.setTimeout(() => void poll(id), 800);
+      } catch (error) {
+        if (cancelled) return;
+        sessionStorage.removeItem(reindexKey);
+        setJobId(null);
+        setReindexStatus('');
+        setReindexWarning(message(error));
+      }
+    }
+    void poll(jobId);
+    return () => {cancelled = true; window.clearTimeout(timer);};
+  }, [jobId, reindexKey]);
+  function updateIndex(documentId: string) {
+    setReindexStatus('');
+    setReindexWarning('');
+    void action.run(async () => {
+      const job = await api.reindex(documentId);
+      sessionStorage.setItem(reindexKey, job.job_id);
+      setJobId(job.job_id);
+    });
+  }
   const documents = (data || []).filter(doc => searchKey(doc.title).includes(searchKey(search)) && (status === 'all' || (status === 'partial' ? doc.status === 'partial' : doc.status !== 'partial')));
   if (sort === 'name') documents.sort((a, b) => a.title.localeCompare(b.title, 'vi'));
   if (sort === 'pages') documents.sort((a, b) => b.page_count - a.page_count);
@@ -212,9 +265,9 @@ function Library({revision, refresh, open, onUpload}: {revision: number; refresh
       <div className="search-field"><input type="search" aria-label="Tìm tài liệu" placeholder="Tìm theo tên PDF…" value={search} onChange={event => setSearch(event.target.value)}/></div>
       <select aria-label="Lọc trạng thái" value={status} onChange={event => setStatus(event.target.value)}><option value="all">Mọi trạng thái</option><option value="ready">Sẵn sàng</option><option value="partial">Cần kiểm tra</option></select>
       <select aria-label="Sắp xếp tài liệu" value={sort} onChange={event => setSort(event.target.value)}><option value="default">Mặc định</option><option value="name">Tên A–Z</option><option value="pages">Nhiều trang nhất</option></select><ViewToggle view={view} onChange={setView}/>
-    </div><Feedback error={error || action.error} notice={action.notice} loading={loading}/>
+    </div><Feedback error={error || action.error} notice={action.notice} loading={loading}/><Feedback error={reindexWarning} notice={reindexStatus}/>
       {!loading && !error && <><div className="results-caption" role="status">{documents.length} / {data?.length || 0} tài liệu{(search || status !== 'all') && <button className="text-button" onClick={() => {setSearch(''); setStatus('all');}}>Xóa bộ lọc</button>}</div>
-        {documents.length > 0 ? <div className={view === 'grid' ? 'document-card-grid' : 'document-card-list'}>{documents.map(doc => <article className="document-tile" key={doc.document_id}><button className="document-tile-main" onClick={() => open(doc.document_id, archived)}><span className="pdf-tile-icon"><NavIcon name="file"/></span><span><strong>{doc.title}</strong><small>{doc.page_count} trang · PDF</small></span></button><div className="document-tile-footer"><span className={`document-status${doc.status === 'partial' ? ' needs-review' : ''}`}>{doc.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</span><button disabled={action.busy} onClick={() => void action.run(() => archived ? api.restore(doc.document_id) : api.archive(doc.document_id), archived ? 'Đã khôi phục tài liệu.' : 'Đã lưu trữ tài liệu.')}>{archived ? 'Khôi phục' : 'Lưu trữ'}</button></div></article>)}</div> : <div className="empty-state"><NavIcon name="library"/><strong>{search || status !== 'all' ? 'Không tìm thấy tài liệu' : archived ? 'Chưa có tài liệu lưu trữ' : 'Thư viện chưa có tài liệu'}</strong>{!archived && !search && status === 'all' && <button className="accent" onClick={onUpload}>Tải PDF đầu tiên</button>}</div>}
+        {documents.length > 0 ? <div className={view === 'grid' ? 'document-card-grid' : 'document-card-list'}>{documents.map(doc => <article className="document-tile" key={doc.document_id}><button className="document-tile-main" onClick={() => open(doc.document_id, archived)}><span className="pdf-tile-icon"><NavIcon name="file"/></span><span><strong>{doc.title}</strong><small>{doc.page_count} trang · PDF</small></span></button><div className="document-tile-footer"><span className={`document-status${doc.status === 'partial' ? ' needs-review' : ''}`}>{doc.status === 'partial' ? 'Cần kiểm tra' : 'Sẵn sàng'}</span>{doc.needs_reindex && <span className="subtle">Chỉ mục chưa cập nhật</span>}<button disabled={action.busy || !!jobId} onClick={() => updateIndex(doc.document_id)}>Cập nhật chỉ mục</button><button disabled={action.busy} onClick={() => void action.run(() => archived ? api.restore(doc.document_id) : api.archive(doc.document_id), archived ? 'Đã khôi phục tài liệu.' : 'Đã lưu trữ tài liệu.')}>{archived ? 'Khôi phục' : 'Lưu trữ'}</button></div></article>)}</div> : <div className="empty-state"><NavIcon name="library"/><strong>{search || status !== 'all' ? 'Không tìm thấy tài liệu' : archived ? 'Chưa có tài liệu lưu trữ' : 'Thư viện chưa có tài liệu'}</strong>{!archived && !search && status === 'all' && <button className="accent" onClick={onUpload}>Tải PDF đầu tiên</button>}</div>}
       </>}
     </section>
   </Page>;
@@ -659,7 +712,7 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
   }
   function chooseUpload() {
     if (workspaceUploading) {setNotice('Workspace đang tải PDF. Vui lòng đợi xử lý hoàn tất.'); return;}
-    if (readerUploading || uploadFile || localStorage.getItem('mldi-upload-job')) {
+    if (readerUploading || uploadFile || localStorage.getItem(`mldi-upload-job:${user.user_id}`)) {
       setNotice('Đang có tác vụ xử lý tài liệu.'); navigate('reader'); return;
     }
     uploadPicker.current?.click();
@@ -705,10 +758,10 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
     <header className="app-header"><div className="header-location"><button className="sidebar-toggle" aria-label={collapsed ? 'Mở thanh điều hướng' : 'Thu gọn thanh điều hướng'} aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}><NavIcon name="menu"/></button><span>{navigation.find(item => item.id === screen)?.label}</span></div><div className="header-actions">{screen === 'reader' && readerFromWorkspace && workspaceId && <button className="reader-library-toggle" onClick={() => navigate('workspaces')}>← Workspace</button>}<button className="header-profile" aria-label="Tìm kiếm (Ctrl+K)" title="Tìm kiếm (Ctrl+K)" onClick={() => setSearchOpen(true)}><NavIcon name="search"/></button>{screen === 'reader' && <button className="reader-library-toggle" aria-pressed={libraryHidden} onClick={() => setLibraryHidden(value => !value)}><NavIcon name="library"/>{libraryHidden ? 'Hiện tài liệu' : 'Ẩn tài liệu'}</button>}<button className="header-profile" onClick={() => navigate('profile')} aria-label="Mở hồ sơ"><UserAvatar user={user}/></button></div></header>
     {(notice || error) && <div className="app-banner"><Feedback error={error} notice={notice}/><button onClick={() => {setNotice(''); setError('');}} aria-label="Đóng thông báo">×</button></div>}
     <input ref={uploadPicker} type="file" accept="application/pdf,.pdf" hidden onChange={event => {const file = event.target.files?.[0]; event.target.value = ''; if (file) {setUploadFile(file); setLibraryHidden(false); navigate('reader');}}}/>
-    {reader && <div className={`reader-panel${libraryHidden ? ' reader-library-hidden' : ''}`} hidden={screen !== 'reader'}><DocumentWorkspace key={reader.key} initialArchived={reader.archived} onSaveAnswer={saveNote} onDataChanged={refresh} historySelection={reader.history} openDocumentId={reader.id} defaultTopK={settings.default_top_k} autoSaveNotes={settings.auto_save_notes} readerZoom={settings.reader_zoom} restoreReadingPage={settings.restore_reading_page} uploadFile={uploadFile} onUploadHandled={setUploadFile} onUploadBusyChange={setReaderUploading} externalUploadBusy={workspaceUploading}/></div>}
+    {reader && <div className={`reader-panel${libraryHidden ? ' reader-library-hidden' : ''}`} hidden={screen !== 'reader'}><DocumentWorkspace key={reader.key} userId={user.user_id} initialArchived={reader.archived} onSaveAnswer={saveNote} onDataChanged={refresh} historySelection={reader.history} openDocumentId={reader.id} defaultTopK={settings.default_top_k} autoSaveNotes={settings.auto_save_notes} readerZoom={settings.reader_zoom} restoreReadingPage={settings.restore_reading_page} uploadFile={uploadFile} onUploadHandled={setUploadFile} onUploadBusyChange={setReaderUploading} externalUploadBusy={workspaceUploading}/></div>}
     {screen === 'home' && <Home user={user} revision={revision} refresh={refresh} navigate={navigate} open={open} openHistory={item => void openSource(item.document_id, item)} openWorkspace={openWorkspace} openNote={id => {navigate('knowledge'); setNoteId(id);}} onSearch={() => setSearchOpen(true)} onUpload={chooseUpload}/>}
-    {screen === 'library' && <Library revision={revision} refresh={() => {if (!readerUploading && !uploadFile) setReader(null); refresh();}} open={open} onUpload={chooseUpload}/>}
-    {(screen === 'workspaces' || workspaceId) && <div hidden={screen !== 'workspaces'}><WorkspacePage key={workspaceId} revision={revision} refresh={refresh} open={(id, archived, history) => history ? void openSource(id, history) : open(id, archived)} selectedId={workspaceId} setSelectedId={id => {if (workspaceUploading && id !== workspaceId) {setNotice('Workspace đang xử lý PDF. Hãy đợi trước khi chuyển workspace.'); return;} setWorkspaceId(id);}} userId={user.user_id} topK={settings.default_top_k} uploadBlocked={readerUploading || !!uploadFile || !!localStorage.getItem('mldi-upload-job')} uploading={workspaceUploading} onUploadBusy={setWorkspaceUploading}/></div>}
+    {screen === 'library' && <Library userId={user.user_id} revision={revision} refresh={() => {if (!readerUploading && !uploadFile) setReader(null); refresh();}} open={open} onUpload={chooseUpload}/>}
+    {(screen === 'workspaces' || workspaceId) && <div hidden={screen !== 'workspaces'}><WorkspacePage key={workspaceId} revision={revision} refresh={refresh} open={(id, archived, history) => history ? void openSource(id, history) : open(id, archived)} selectedId={workspaceId} setSelectedId={id => {if (workspaceUploading && id !== workspaceId) {setNotice('Workspace đang xử lý PDF. Hãy đợi trước khi chuyển workspace.'); return;} setWorkspaceId(id);}} userId={user.user_id} topK={settings.default_top_k} uploadBlocked={readerUploading || !!uploadFile || !!localStorage.getItem(`mldi-upload-job:${user.user_id}`)} uploading={workspaceUploading} onUploadBusy={setWorkspaceUploading}/></div>}
     {screen === 'knowledge' && <KnowledgePage key={noteId} revision={revision} refresh={refresh} open={(id, queryId) => void openSource(id, queryId)} initialId={noteId} sort={settings.note_sort}/>}
     {screen === 'history' && <HistoryPage revision={revision} openHistory={item => void openSource(item.document_id, item)}/>}
     {screen === 'settings' && <SettingsPage settings={settings} onSettings={value => setSettings({...defaultSettings, ...value})} navigate={navigate}/>}

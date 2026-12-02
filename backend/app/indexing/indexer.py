@@ -339,6 +339,27 @@ class HierarchicalIndexer:
             "visual_elements": visual_elements,
         }
 
+    def with_replaced_document(self, document: dict, progress=None) -> HierarchicalIndexer:
+        identity = document["document_id"]
+        if identity not in self.documents:
+            raise KeyError(identity)
+        candidate = HierarchicalIndexer(
+            self.embedder, self.visual_embedder, vector_store_provider=self.vector_store_provider,
+        )
+        candidate.documents = {key: item for key, item in self.documents.items() if key != identity}
+        for key, item in self.elements.items():
+            if item["document_id"] != identity:
+                candidate._add_index_item(key, item, deferred=[])
+                if key in self.vectors.vectors:
+                    candidate.vectors.add(key, self.vectors.vectors[key])
+        for key, item in self.visual_elements.items():
+            if item["document_id"] != identity:
+                candidate.visual_elements[key] = item
+                if key in self.visual_vectors.vectors:
+                    candidate.visual_vectors.add(key, self.visual_vectors.vectors[key])
+        candidate.index(document, progress=progress)
+        return candidate
+
     def search_text(self, query: str, k: int = 5, document_id: str | None = None) -> list[dict]:
         hits = self.lexical.search(query, max(k, len(self.elements)))
         return self._hydrate(hits, k, document_id)

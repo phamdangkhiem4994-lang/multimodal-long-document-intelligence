@@ -6,7 +6,10 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 import pymupdf
 
-from .structured_synthesis import _source, _unit
+from .structured_synthesis import (
+    _comparison_number, _INLINE_UNIT, _KNOWN_UNIT, _source, _unit,
+    comparison_pages, comparison_source_matches,
+)
 from .workspace_synthesis import _normalized, _numeric_value, _currency_scale
 
 logger = logging.getLogger(__name__)
@@ -82,13 +85,15 @@ def _contains(box, rect, padding=2):
 
 def _cited_value(item, metric, raw):
     if item.get('type') == 'table':
-        return any(any(_label(cell) == metric for cell in row) and raw in [str(cell).strip() for cell in row]
+        return any(any(_label(cell) == metric for cell in row) and
+                   any(re.fullmatch(r'\s*' + re.escape(raw) + r'(?:\s+[-+]?\d+(?:[,.]\d+)?\s*%)?\s*', str(cell))
+                       for cell in row)
                    for row in (item.get('metadata') or {}).get('rows', []))
     content = item.get('content') or ''
     return any(_label(line) == metric for line in content.splitlines()) and raw in content.split()
 
 
-def _facts_on_page(item, lines, metric, period):
+def _facts_on_page(item, lines, metric, period, *, report_numbers=False):
     bbox = item.get('bbox')
     if not bbox or item.get('type') not in {'table', 'text'}:
         return []
@@ -101,25 +106,26 @@ def _facts_on_page(item, lines, metric, period):
         # Use the cited row/table's horizontal extent to exclude adjacent tables.
         above = [(rect, text) for rect, text in lines if rect.x0 >= box.x0 - height
                  and rect.x1 <= box.x1 + height and rect.y1 <= label_box.y0 + 1
-                 and label_box.y0 - rect.y1 <= 20 * height]
-        headers = [(rect, _normalized(text)) for rect, text in above
-                   if re.fullmatch(r'(?:19|20)\d{2}|năm nay|năm trước', _normalized(text))]
+                 and (rect.y1 >= box.y0 - 7 * height if report_numbers else label_box.y0 - rect.y1 <= 20 * height)]
+        headers = [(rect, match[1], _declared_unit(match[2] or '')) for rect, text in above
+                   if (match := re.fullmatch(r'((?:19|20)\d{2}|năm nay|năm trước)(?:\s*\(([^)]+)\))?', _normalized(text)))]
         fiscal_years = {m[1] for _, text in above if (m := re.search(r'(?:năm tài chính kết thúc ngày|năm kết thúc ngày).*?\bnăm\s+((?:19|20)\d{2})\b', _normalized(text)))}
         for cell_box, raw in lines:
             if (cell_box.x0 <= label_box.x1 or abs(cell_box.y0 - label_box.y0) > height * .25
-                    or not _contains(box, cell_box) or _numeric_value(raw) is None
+                    or not _contains(box, cell_box)
+                    or (_numeric_value(raw) is None and not (report_numbers and re.fullmatch(r'[-+]?\d{1,3}(?:\.\d{3})+', raw)))
                     or not _cited_value(item, metric, raw)):
                 continue
-            aligned = [(rect, text) for rect, text in headers
+            aligned = [(rect, text, unit) for rect, text, unit in headers
                        if abs(rect.x1 - cell_box.x1) <= 1.5 * height
                        and rect.x0 <= cell_box.x1 + height and rect.x1 >= cell_box.x0 - height]
             if not aligned:
                 continue
-            nearest_y = max(rect.y0 for rect, _ in aligned)
-            nearest = [(rect, text) for rect, text in aligned if abs(rect.y0 - nearest_y) <= height * .25]
+            nearest_y = max(rect.y0 for rect, _, _ in aligned)
+            nearest = [(rect, text, unit) for rect, text, unit in aligned if abs(rect.y0 - nearest_y) <= height * .25]
             if len(nearest) != 1:
                 continue
-            header_box, header = nearest[0]
+            header_box, header, header_unit = nearest[0]
             if header in {'năm nay', 'năm trước'}:
                 if len(fiscal_years) != 1:
                     continue
@@ -135,7 +141,7 @@ def _facts_on_page(item, lines, metric, period):
             shared_units = {_declared_unit(text) for rect, text in above
                             if _UNIT_PREFIX.match(_normalized(text))
                             and 0 <= header_box.y0 - rect.y1 <= 3 * height}
-            units = (column_units - {None}) or (shared_units - {None})
+            units = {header_unit} if header_unit else (column_units - {None}) or (shared_units - {None})
             if len(units) != 1:
                 continue
             unit = next(iter(units))
@@ -145,6 +151,66 @@ def _facts_on_page(item, lines, metric, period):
                           'source_refs': [_source(item, {'bbox': dict(zip(('x0', 'y0', 'x1', 'y1'), cell_box)),
                                                         'header': period, 'label': label, 'value': raw})]})
     return facts
+
+
+def recover_financial_pair(query, document, evidence, periods):
+    """Confirm comparable values directly on the PDF, within a candidate table."""
+    source = document.get("source_path")
+    if not source:
+        return None
+    pages = comparison_pages(query)
+    wanted = _normalized(query)
+    pairs = {}
+    units = {"billion:vnd": "tỷ đồng", "million:vnd": "triệu VND", "thousand:vnd": "nghìn VND", "vnd": "VND"}
+    seen_pages = {}
+    try:
+        with pymupdf.open(source) as pdf:
+            for item in evidence:
+                page = item.get("page")
+                if item.get("document_id") != document["document_id"] or item.get("type") != "table":
+                    continue
+                if not isinstance(page, int) or not 1 <= page <= len(pdf) or (pages and page not in pages):
+                    continue
+                labels = []
+                for row in (item.get("metadata") or {}).get("rows", []):
+                    for raw in row[:2]:
+                        label = " ".join(str(raw).split())
+                        inline = _INLINE_UNIT.search(label)
+                        if inline and _KNOWN_UNIT.fullmatch(inline[1]):
+                            label = label[:inline.start()]
+                        metric = _label(label)
+                        if any(char.isalpha() for char in metric) and re.search(r"\b" + re.escape(metric) + r"\b", wanted):
+                            if (metric, label) not in labels:
+                                labels.append((metric, label))
+                if not labels:
+                    continue
+                if page not in seen_pages:
+                    if len(seen_pages) == 3:
+                        continue
+                    lines = _lines(pdf[page - 1])
+                    if not comparison_source_matches(query, item, " ".join(text for _, text in lines)):
+                        continue
+                    seen_pages[page] = lines
+                for metric, label in labels:
+                    results = []
+                    for period in periods:
+                        hits = _facts_on_page(item, seen_pages[page], metric, period, report_numbers=True)
+                        if len(hits) != 1 or hits[0]["unit"] not in units:
+                            break
+                        hit = hits[0]
+                        ref = hit["source_refs"][0]
+                        display = re.sub(r"^\d+\.\s*", "", label)
+                        results.append((item, {"evidence_id": item["evidence_id"], "page": page,
+                                               "value": hit["value"], "header": period, "bbox": ref["bbox"],
+                                               "unit": units[hit["unit"]], "label": display, "display_label": display}))
+                    if len(results) == 2 and results[0][1]["unit"] == results[1][1]["unit"]:
+                        key = (metric, results[0][1]["unit"], *(_comparison_number(cell) for _, cell in results))
+                        if None not in key:
+                            pairs.setdefault(key, results)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.exception("Unable to recover financial comparison")
+        return None
+    return next(iter(pairs.values())) if len(pairs) == 1 else None
 
 
 def recover_financial_facts(question, path, evidence):

@@ -34,6 +34,20 @@ class TinyEmbedder:
         return [float("revenue" in lowered), float("method" in lowered)]
 
 
+def test_replacing_document_drops_stale_evidence_and_preserves_other_vectors():
+    live = HierarchicalIndexer(embedder=TinyEmbedder())
+    live.index({"document_id": "one", "elements": [{"element_id": "old", "content": "old revenue"}]})
+    live.index({"document_id": "two", "elements": [{"element_id": "keep", "content": "research method"}]})
+    replacement = live.with_replaced_document(
+        {"document_id": "one", "elements": [{"element_id": "new", "content": "new revenue"}]}
+    )
+    assert live.evidence("one", "old")
+    assert replacement.evidence("one", "old") is None
+    assert "one:old" not in replacement.vectors.vectors
+    assert replacement.search_text("new", document_id="one")[0]["evidence_id"] == "new"
+    assert replacement.vectors.vectors["two:keep"].tolist() == live.vectors.vectors["two:keep"].tolist()
+
+
 def test_index_round_trip_preserves_lexical_dense_and_metadata(tmp_path):
     indexer = HierarchicalIndexer(embedder=TinyEmbedder())
     indexer.index(

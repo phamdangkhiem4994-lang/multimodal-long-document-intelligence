@@ -100,6 +100,63 @@ def test_non_structured_questions_remain_legacy():
     assert synthesize("Ai là người phát biểu trong đoạn hội thoại?", sources()) is None
 
 
+COMPARISON = "Doanh thu thuần của Vingroup năm 2024 là bao nhiêu? So sánh với năm 2023."
+
+
+def test_comparison_retains_trailing_page_scope():
+    result = synthesize(
+        "Doanh thu thuần năm 2024 so với năm 2023, theo báo cáo hợp nhất ở trang 125?",
+        [{**comparison_table(), "page": 125, "evidence_id": "consolidated"}, comparison_table()],
+        document_id="report",
+    )
+    assert result["status"] == "supported"
+    assert result["pages"] == [125]
+
+
+def comparison_table():
+    item = table("environment", 101, 2024, "186.942", unit="")
+    item["metadata"]["rows"] = [["Tiêu chí", "2023", "2024"],
+                               ["Doanh thu thuần (tỷ đồng) *", "151.938", "186.942"]]
+    item["metadata"]["cell_bboxes"] = [[None, None, None], [
+        None, {"x0": 10, "y0": 20, "x1": 20, "y1": 30}, {"x0": 30, "y0": 20, "x1": 40, "y1": 30},
+    ]]
+    return item
+
+
+def test_year_lookup_followed_by_comparison_explains_growth_and_cites_both_cells():
+    result = synthesize(COMPARISON, [comparison_table()], document_id="report")
+    assert result["status"] == "supported"
+    assert all(value in result["answer"] for value in ("trang 101", "186.942", "151.938", "tăng 35.004 tỷ đồng", "23,04%"))
+    refs = result["claims"][0]["source_refs"]
+    assert [ref["header"] for ref in refs] == ["2024", "2023"]
+    assert refs[0]["bbox"] != refs[1]["bbox"]
+    assert [entry["result"] for entry in result["calculations"]] == ["35004", "23.04"]
+
+
+def test_year_comparison_handles_prior_year_and_decline_without_inflating_numbers():
+    item = comparison_table()
+    item["metadata"]["rows"][1] = ["Lợi nhuận sau thuế (tỷ đồng)", "1.250", "1.000"]
+    for query in (
+        "So sánh lợi nhuận sau thuế năm 2024 với năm trước",
+        "Lợi nhuận sau thuế năm 2024 so với 2023?",
+        "Lợi nhuận sau thuế năm 2024 giảm bao nhiêu so với năm 2023?",
+    ):
+        result = synthesize(query, [item], document_id="report")
+        assert result["status"] == "supported"
+        assert "giảm 250 tỷ đồng" in result["answer"]
+        assert "20%" in result["answer"]
+        assert [entry["result"] for entry in result["calculations"]] == ["-250", "-20"]
+
+
+def test_year_comparison_declines_conflicting_units_and_missing_year():
+    item = comparison_table()
+    item["metadata"]["unit"] = "triệu đồng"
+    assert synthesize(COMPARISON, [item], document_id="report")["status"] == "unsupported"
+    item = comparison_table()
+    item["metadata"]["rows"][1][1] = ""
+    assert synthesize(COMPARISON, [item], document_id="report")["status"] == "unsupported"
+
+
 LOOKUP_QUESTION = "Doanh thu năm 2023 là bao nhiêu và lợi nhuận năm 2024 là bao nhiêu?"
 
 

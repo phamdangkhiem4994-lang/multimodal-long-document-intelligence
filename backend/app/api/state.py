@@ -174,17 +174,22 @@ class AppState:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute('SELECT 1 FROM users LIMIT 1').fetchone() is not None
 
+    def primary_account_id(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT user_id FROM users ORDER BY rowid LIMIT 1').fetchone()
+        return row[0] if row else None
+
     def create_account(self, email, display_name, password):
         now = datetime.now(timezone.utc).isoformat()
         identity = uuid4().hex
         with closing(sqlite3.connect(self.path)) as db:
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
-                raise ValueError('Ứng dụng đã có tài khoản cục bộ.')
-            db.execute(
-                'INSERT INTO users (user_id,email,display_name,password_hash,created_at,updated_at) VALUES (?,?,?,?,?,?)',
-                (identity, email.strip().lower(), display_name.strip(), self._password_hash(password), now, now),
-            )
+            try:
+                db.execute(
+                    'INSERT INTO users (user_id,email,display_name,password_hash,created_at,updated_at) VALUES (?,?,?,?,?,?)',
+                    (identity, email.strip().lower(), display_name.strip(), self._password_hash(password), now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError('Email này đã được đăng ký.') from exc
             db.commit()
         return identity
 
@@ -506,6 +511,15 @@ class AppState:
             db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?)',
                        (job['job_id'], json.dumps(job, ensure_ascii=False)))
             db.commit()
+
+    def active_reindex_job(self, document_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT payload FROM jobs WHERE json_extract(payload, '$.reindex_document_id')=? "
+                "AND json_extract(payload, '$.stage') IN ('queued','parsing','indexing','saving') LIMIT 1",
+                (document_id,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def job(self, identity):
         with closing(sqlite3.connect(self.path)) as db:
