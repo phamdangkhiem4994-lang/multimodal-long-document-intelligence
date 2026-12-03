@@ -87,7 +87,10 @@ configured_visual_embedder = create_visual_embedder(
     model_path=visual_config['model_path'],
     device=settings.visual_embedding_device,
 )
-index_file: Path | None = settings.data_dir / "indexes" / "hierarchical-index.json"
+index_file: Path | None = (
+    None if settings.runtime_profile == "hosted-demo"
+    else settings.data_dir / "indexes" / "hierarchical-index.json"
+)
 indexer = (
     HierarchicalIndexer.load(
         index_file,
@@ -95,7 +98,7 @@ indexer = (
         visual_embedder=configured_visual_embedder,
         vector_store_provider=settings.vector_store_provider,
     )
-    if index_file.exists()
+    if index_file is not None and index_file.exists()
     else HierarchicalIndexer(
         embedder=configured_embedder,
         visual_embedder=configured_visual_embedder,
@@ -172,7 +175,7 @@ class AccountLibrary:
     state: AppState
     documents: DocumentWorkspace
     uploads: Path
-    index_path: Path
+    index_path: Path | None
     index: HierarchicalIndexer
     model_key: tuple
 
@@ -204,14 +207,18 @@ def _private_library(user_id: str) -> AccountLibrary:
                 replacement = HierarchicalIndexer(**options)
                 for document in library.index.documents.values():
                     replacement.index(document)
-                replacement.save(library.index_path)
+                if library.index_path is not None:
+                    replacement.save(library.index_path)
                 library.index, library.model_key = replacement, models
             return library
-        path = root / 'indexes' / 'hierarchical-index.json'
+        path = None if settings.runtime_profile == "hosted-demo" else root / 'indexes' / 'hierarchical-index.json'
         state = AppState(root / 'application.sqlite')
         state.recover_interrupted_jobs()
         state.recover_interrupted_workspace_rounds()
-        scoped_index = HierarchicalIndexer.load(path, **options) if path.exists() else HierarchicalIndexer(**options)
+        scoped_index = (
+            HierarchicalIndexer.load(path, **options)
+            if path is not None and path.exists() else HierarchicalIndexer(**options)
+        )
         library = AccountLibrary(state, DocumentWorkspace(root), root / 'uploads', path, scoped_index, models)
         account_libraries[root] = library
         return library
