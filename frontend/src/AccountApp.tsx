@@ -108,22 +108,26 @@ function AuthForm({status, onLogin, notice}: {status: AuthStatus; onLogin: (user
       onLogin(result.user);
     });
   }
-  return <div className="auth-page"><section className="auth-intro" aria-label="Giới thiệu DACN AI">
-    <div className="auth-brand"><span className="brand-mark"><NavIcon name="reader"/></span><strong>DACN AI</strong></div>
+  async function enterGuestMode() {
+    await action.run(async () => onLogin((await api.enterGuestMode()).user));
+  }
+  return <div className="auth-page"><section className="auth-intro" aria-label="Giới thiệu PDFsmarter">
+    <div className="auth-brand"><span className="brand-mark"><NavIcon name="reader"/></span><strong>PDFsmarter</strong></div>
     <div><h1>Đọc sâu hơn.<br/>Tra cứu dễ hơn.</h1><p>Không gian làm việc với tài liệu PDF, câu hỏi và kiến thức của bạn.</p></div>
     <div className="auth-features"><div><NavIcon name="reader"/><span><strong>Đọc và hỏi đáp PDF</strong><small>Tra cứu nội dung, mở bằng chứng ngay trên trang.</small></span></div><div><NavIcon name="workspaces"/><span><strong>Workspace</strong><small>Sắp xếp tài liệu theo từng dự án.</small></span></div><div><NavIcon name="knowledge"/><span><strong>Sổ tay kiến thức</strong><small>Lưu nội dung quan trọng để xem lại.</small></span></div></div>
   </section><section className="auth-card">
-    <div className="auth-brand auth-mobile-brand"><span className="brand-mark"><NavIcon name="reader"/></span><strong>DACN AI</strong></div>
+    <div className="auth-brand auth-mobile-brand"><span className="brand-mark"><NavIcon name="reader"/></span><strong>PDFsmarter</strong></div>
     <h2>{register ? 'Đăng ký tài khoản' : 'Đăng nhập'}</h2>
-    <p className="subtle">{register ? 'Tạo tài khoản để có kho tài liệu riêng trên máy này.' : 'Tiếp tục với tài khoản của bạn.'}</p>
+    <button type="button" className="primary guest-entry" disabled={action.busy} onClick={() => void enterGuestMode()}>Dùng với tư cách khách</button>
+    <p className="subtle">Dữ liệu khách gắn với phiên trên trình duyệt này.</p>
     <Feedback notice={notice}/>
+    <Feedback error={action.error}/>
     <form className="app-form" onSubmit={submit}>
       {register && <label>Tên hiển thị<input name="name" required minLength={2} maxLength={80} autoComplete="name"/></label>}
       <label>Email<input name="email" type="email" required autoComplete="email"/></label>
       <label>Mật khẩu<input name="password" type="password" required minLength={register ? 8 : 1} autoComplete={register ? 'new-password' : 'current-password'}/></label>
       {register && <label>Xác nhận mật khẩu<input name="password_confirmation" type="password" required minLength={8} autoComplete="new-password"/></label>}
-      <Feedback error={action.error}/>
-      <button className="primary" disabled={action.busy}>{action.busy ? 'Đang xử lý…' : register ? 'Đăng ký' : 'Đăng nhập'}</button>
+      <button disabled={action.busy}>{action.busy ? 'Đang xử lý…' : register ? 'Đăng ký' : 'Đăng nhập'}</button>
     </form>
     <button type="button" className="text-button" disabled={action.busy} onClick={() => {action.clearFeedback(); setRegister(value => !value);}}>{register ? 'Đã có tài khoản? Đăng nhập' : 'Chưa có tài khoản? Đăng ký'}</button>
   </section></div>;
@@ -184,7 +188,7 @@ function Home({user, revision, refresh, navigate, open, openHistory, openWorkspa
           </HomeSection>
         </div>
         <div className="home-side-column">
-          <section className="home-guide"><h2>Bắt đầu với DACN AI</h2><ol><li>Tải tài liệu PDF và chờ xử lý.</li><li>Mở tài liệu, tìm kiếm hoặc đặt câu hỏi.</li><li>Kiểm tra bằng chứng và lưu ghi chú.</li></ol></section>
+          <section className="home-guide"><h2>Bắt đầu với PDFsmarter</h2><ol><li>Tải tài liệu PDF và chờ xử lý.</li><li>Mở tài liệu, tìm kiếm hoặc đặt câu hỏi.</li><li>Kiểm tra bằng chứng và lưu ghi chú.</li></ol></section>
           <HomeSection title="Workspace" action="Quản lý" onAction={() => navigate('workspaces')}>
             {data.recent_workspaces.map(workspace => <button className="home-list-row" key={workspace.workspace_id} onClick={() => openWorkspace(workspace.workspace_id)}><span className="home-row-icon"><NavIcon name="workspaces"/></span><span className="home-row-content"><strong>{workspace.name}</strong><small>{workspace.document_count} tài liệu</small></span><span className="home-arrow" aria-hidden="true">›</span></button>)}
             {!data.recent_workspaces.length && <div className="home-empty"><NavIcon name="workspaces"/><div><strong>Chưa có workspace</strong><p>Nhóm PDF theo môn học hoặc dự án.</p></div><button onClick={() => navigate('workspaces')}>Quản lý</button></div>}
@@ -648,7 +652,7 @@ function GlobalSearch({revision, onClose, onDocument, onWorkspace, onNote, onHis
   ];
   const loading = docs.loading || workspaces.loading || notes.loading || history.loading || historyQuery !== query.trim();
   return <dialog ref={dialog} className="global-search-dialog" onCancel={onClose} onClick={event => {if (event.target === event.currentTarget) onClose();}} aria-label="Tìm kiếm toàn hệ thống">
-    <div className="search-dialog-header"><NavIcon name="search"/><input autoFocus type="search" placeholder="Tìm kiếm trong DACN AI…" aria-label="Tìm kiếm toàn hệ thống" value={query} onChange={event => setQuery(event.target.value)}/><button onClick={onClose} aria-label="Đóng tìm kiếm">Esc</button></div>
+    <div className="search-dialog-header"><NavIcon name="search"/><input autoFocus type="search" placeholder="Tìm kiếm trong PDFsmarter…" aria-label="Tìm kiếm toàn hệ thống" value={query} onChange={event => setQuery(event.target.value)}/><button onClick={onClose} aria-label="Đóng tìm kiếm">Esc</button></div>
     <div className="search-dialog-results"><Feedback loading={loading} error={docs.error || workspaces.error || notes.error || history.error}/>{results.map(item => <button key={item.icon + item.id} className="search-result" onClick={() => {onClose(); item.open();}}><span className="home-row-icon"><NavIcon name={item.icon}/></span><span><strong>{item.title}</strong><small>{item.description}</small></span><span aria-hidden="true">›</span></button>)}{!loading && !results.length && <p className="empty">Không tìm thấy kết quả.</p>}</div>
   </dialog>;
 }
@@ -745,12 +749,12 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
   }
   async function logout() {
     setSigningOut(true); setError('');
-    try {await api.logout(); onSignOut('Đã đăng xuất.');}
+    try {await api.logout(); onSignOut(user.is_guest ? 'Đã thoát chế độ khách.' : 'Đã đăng xuất.');}
     catch (error) {setError(message(error)); setSigningOut(false);}
   }
   return <div className={`account-app${collapsed ? ' sidebar-collapsed' : ''}`} data-theme={settings.theme === 'system' ? (systemDark ? 'dark' : 'light') : settings.theme}>
     <aside className="app-sidebar">
-      <button className="brand-button" aria-label="DACN AI – Trang chủ" onClick={() => navigate('home')}><span className="brand-mark"><NavIcon name="reader"/></span><strong>DACN AI</strong></button>
+      <button className="brand-button" aria-label="PDFsmarter – Trang chủ" onClick={() => navigate('home')}><span className="brand-mark"><NavIcon name="reader"/></span><strong>PDFsmarter</strong></button>
       <nav className="app-navigation" aria-label="Điều hướng chính">{navigation.map(item => <button key={item.id} aria-label={item.label} title={item.label} aria-current={screen === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}><NavIcon name={item.id}/><span>{item.label}</span></button>)}</nav>
       <div className="sidebar-footer"><button className="sidebar-profile" aria-label="Hồ sơ cá nhân" onClick={() => navigate('profile')}><UserAvatar user={user}/><span className="sidebar-user">{user.display_name}</span></button><button className="logout-button" disabled={signingOut} title="Đăng xuất" aria-label="Đăng xuất" onClick={() => void logout()}><NavIcon name="logout"/><span>Đăng xuất</span></button></div>
     </aside>
@@ -765,7 +769,14 @@ function SignedIn({user, onProfile, onSignOut}: {user: UserProfile; onProfile: (
     {screen === 'knowledge' && <KnowledgePage key={noteId} revision={revision} refresh={refresh} open={(id, queryId) => void openSource(id, queryId)} initialId={noteId} sort={settings.note_sort}/>}
     {screen === 'history' && <HistoryPage revision={revision} openHistory={item => void openSource(item.document_id, item)}/>}
     {screen === 'settings' && <SettingsPage settings={settings} onSettings={value => setSettings({...defaultSettings, ...value})} navigate={navigate}/>}
-    {screen === 'profile' && <ProfilePage user={user} onProfile={onProfile} onSignOut={onSignOut} onLogout={() => void logout()} signingOut={signingOut} onSettings={() => navigate('settings')} revision={revision}/>}
+    {screen === 'profile' && (user.is_guest
+      ? <Page title="Chế độ khách">
+        <section className="app-card profile-card">
+          <p>Dữ liệu được lưu riêng cho phiên khách này. Sau khi thoát, ông sẽ không mở lại được dữ liệu của phiên.</p>
+          <button type="button" className="profile-logout" disabled={signingOut} onClick={() => void logout()}>Thoát chế độ khách</button>
+        </section>
+      </Page>
+      : <ProfilePage user={user} onProfile={onProfile} onSignOut={onSignOut} onLogout={() => void logout()} signingOut={signingOut} onSettings={() => navigate('settings')} revision={revision}/>)}
     {searchOpen && <GlobalSearch revision={revision} onClose={() => setSearchOpen(false)} onDocument={open} onWorkspace={openWorkspace} onNote={id => {navigate('knowledge'); setNoteId(id);}} onHistory={item => void openSource(item.document_id, item)}/>}
     </div>
   </div>;
@@ -785,17 +796,17 @@ export default function AccountApp() {
   }, [attempt]);
   const signOut = (notice = '') => {
     setAuthNotice(notice);
-    setStatus({has_account: true, authenticated: false, user: null});
+    setStatus(previous => ({has_account: previous?.has_account ?? false, authenticated: false, user: null}));
   };
   useEffect(() => {
     const expired = () => signOut('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
     window.addEventListener('mldi-session-expired', expired);
     return () => window.removeEventListener('mldi-session-expired', expired);
   }, []);
-  if (!status) return <div className="connection-page"><h1>DACN</h1><Feedback error={error} loading={!error}/>{error && <button onClick={() => setAttempt(value => value + 1)}>Thử kết nối lại</button>}</div>;
+  if (!status) return <div className="connection-page"><h1>PDFsmarter</h1><Feedback error={error} loading={!error}/>{error && <button onClick={() => setAttempt(value => value + 1)}>Thử kết nối lại</button>}</div>;
   const onProfile = (user: UserProfile) => {
     setAuthNotice('');
-    setStatus({has_account: true, authenticated: true, user});
+    setStatus(previous => ({has_account: !user.is_guest || !!previous?.has_account, authenticated: true, user}));
   };
   return status.authenticated && status.user
     ? <SignedIn key={status.user.user_id} user={status.user} onProfile={onProfile} onSignOut={signOut}/>

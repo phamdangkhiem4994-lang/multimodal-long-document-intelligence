@@ -122,7 +122,7 @@ export interface ModelActivation {
   active_profile: string; embedding_provider: string; reranker_provider: string;
   visual_embedding_provider: string; vlm_provider: string; reindexed_documents: number;
 }
-export interface UserProfile { user_id: string; email: string; display_name: string; created_at: string; bio: string; avatar: string }
+export interface UserProfile { user_id: string; email: string; display_name: string; created_at: string; bio: string; avatar: string; is_guest?: boolean }
 export interface AuthStatus { has_account: boolean; authenticated: boolean; user: UserProfile | null }
 export interface AuthSession { token: string; user: UserProfile }
 export interface WorkspaceSummary {

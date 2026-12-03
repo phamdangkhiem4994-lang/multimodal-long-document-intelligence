@@ -73,6 +73,7 @@ async function streamWorkspace(workspaceId: string, question: string, document_i
 }
 export const api = {
   authStatus: () => request<AuthStatus>('/auth/status'),
+  enterGuestMode: () => request<{user: UserProfile}>('/auth/guest', {method: 'POST'}),
   register: (payload: {email: string; display_name: string; password: string}) =>
     request<AuthSession>('/auth/register', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)}),
   login: (payload: {email: string; password: string}) =>

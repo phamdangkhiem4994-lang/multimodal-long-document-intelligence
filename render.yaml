@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: dacn-demo
+    name: PDFsmarter
     runtime: docker
     plan: free
     region: singapore

@@ -791,6 +791,7 @@
 .auth-features strong { font-size: 14px; }
 .auth-features small { color: #5b6e89; margin-top: 4px; font-size: 12px; }
 .auth-card { max-width: 460px; padding: clamp(26px,4vw,40px); border-radius: 12px; }
+.auth-card .guest-entry { width: 100%; margin: 4px 0 10px; }
 .auth-card .auth-mobile-brand { display: none; }
 @media (max-width: 800px) {
   .auth-page { grid-template-columns: minmax(0,1fr); padding: 24px; }

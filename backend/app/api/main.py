@@ -253,15 +253,15 @@ async def protect_local_account(request: Request, call_next):
     if hosted and (path in {'/index', '/ingest', '/ingest-and-index'}
                    or path.startswith(('/model-profiles/', '/model-jobs/'))):
         return JSONResponse({'detail': 'Chức năng này chỉ có trong bản chạy trên máy.'}, status_code=404)
-    public = {'/health', '/auth/status', '/auth/register', '/auth/login', '/auth/logout'}
+    public = {'/health', '/auth/status', '/auth/register', '/auth/login', '/auth/logout', '/auth/guest'}
     if path in public:
         return await call_next(request)
     primary = await run_in_threadpool(application_state.primary_account_id)
-    if primary is None and not hosted:
-        return await call_next(request)
     user = await run_in_threadpool(application_state.user_for_token, _session_token(request))
     if user is None:
-        return JSONResponse({'detail': 'Vui lòng đăng nhập để truy cập dữ liệu.'}, status_code=401)
+        if primary is None and not hosted:
+            return await call_next(request)
+        return JSONResponse({'detail': 'Vui lòng đăng nhập hoặc tiếp tục với tư cách khách.'}, status_code=401)
     if hosted and request.method == 'POST' and path in {'/documents', '/document-jobs'}:
         size = request.headers.get('content-length', '')
         if not size.isdecimal():
@@ -918,6 +918,20 @@ def auth_status(request: Request):
     return {'has_account': application_state.has_account(), 'authenticated': user is not None, 'user': user}
 
 
+@app.post('/auth/guest', status_code=201)
+def enter_guest_mode(request: Request, response: Response):
+    token = _session_token(request)
+    user = application_state.user_for_token(token)
+    if user is not None:
+        if not user.get('is_guest'):
+            raise HTTPException(409, 'Hãy đăng xuất trước khi dùng chế độ khách.')
+        response.status_code = 200
+        return {'user': user}
+    session = application_state.create_guest_session()
+    _set_session_cookie(response, request, session['token'])
+    return {'user': session['user']}
+
+
 @app.post('/auth/register', status_code=201)
 def register(payload: dict, response: Response, request: Request):
     email = str(payload.get('email', '')).strip()
@@ -969,6 +983,8 @@ def get_profile(user: dict = Depends(_require_user)):
 
 @app.put('/profile')
 def update_profile(payload: dict, user: dict = Depends(_require_user)):
+    if user.get('is_guest'):
+        raise HTTPException(403, 'Cần tài khoản để sửa hồ sơ cá nhân.')
     email = str(payload.get('email', '')).strip()
     display_name = str(payload.get('display_name', '')).strip()
     if not _valid_email(email):
@@ -1005,6 +1021,8 @@ def update_profile(payload: dict, user: dict = Depends(_require_user)):
 
 @app.put('/profile/password')
 def update_profile_password(payload: dict, user: dict = Depends(_require_user)):
+    if user.get('is_guest'):
+        raise HTTPException(403, 'Cần tài khoản để đổi mật khẩu.')
     current_password = str(payload.get('current_password', ''))
     new_password = str(payload.get('new_password', ''))
     if len(new_password) < 8:

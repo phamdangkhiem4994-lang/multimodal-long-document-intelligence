@@ -34,6 +34,12 @@ class AppState:
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS guest_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS workspaces (
                     workspace_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -211,6 +217,24 @@ class AppState:
             db.commit()
         return {'token': token, 'user': self._public_user((row[0], row[1], row[2], row[4], row[5], row[6]))}
 
+    @staticmethod
+    def _guest_user(user_id, created_at):
+        return dict(user_id=user_id, created_at=created_at, display_name='Khách',
+                    email='', bio='', avatar='', is_guest=True)
+
+    def create_guest_session(self):
+        user_id = uuid4().hex
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                'INSERT INTO guest_sessions VALUES (?,?,?,?)',
+                (hashlib.sha256(token.encode()).hexdigest(), user_id, now.isoformat(),
+                 (now + timedelta(days=30)).isoformat()),
+            )
+            db.commit()
+        return {'token': token, 'user': self._guest_user(user_id, now.isoformat())}
+
     def user_for_token(self, token):
         if not token:
             return None
@@ -223,7 +247,13 @@ class AppState:
                 'WHERE sessions.token_hash=? AND sessions.expires_at>?',
                 (token_hash, now),
             ).fetchone()
-        return self._public_user(row) if row else None
+            if row:
+                return self._public_user(row)
+            guest = db.execute(
+                'SELECT user_id,created_at FROM guest_sessions WHERE token_hash=? AND expires_at>?',
+                (token_hash, now),
+            ).fetchone()
+        return self._guest_user(*guest) if guest else None
 
     def delete_session(self, token):
         if not token:
@@ -231,6 +261,7 @@ class AppState:
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('DELETE FROM sessions WHERE token_hash=?', (token_hash,))
+            db.execute('DELETE FROM guest_sessions WHERE token_hash=?', (token_hash,))
             db.commit()
 
     def update_profile(self, user_id, email, display_name, bio=None, avatar=None):

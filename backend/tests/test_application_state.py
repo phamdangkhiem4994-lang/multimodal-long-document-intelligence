@@ -37,6 +37,48 @@ def test_hosted_demo_requires_auth_and_disables_local_management(tmp_path, monke
     assert client.post('/api/document-jobs', headers={'content-length': str(33 * 1024 * 1024)}).status_code == 413
 
 
+def test_guest_can_use_documents_and_workspace_in_a_private_session(tmp_path, monkeypatch, sample_native_pdf):
+    setup_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(main.settings, 'runtime_profile', 'hosted-demo')
+    monkeypatch.setattr(main, '_account_root', lambda: tmp_path / 'accounts')
+    guest, other, account = (TestClient(main.app, base_url='https://demo.example') for _ in range(3))
+
+    response = guest.post('/auth/guest')
+    assert response.status_code == 201
+    assert 'Secure' in response.headers['set-cookie']
+    user = response.json()['user']
+    assert user['is_guest'] is True
+    assert guest.get('/auth/status').json() == {'has_account': False, 'authenticated': True, 'user': user}
+    assert guest.post('/auth/guest').json()['user'] == user
+    assert main.application_state.primary_account_id() is None
+
+    upload = guest.post('/documents', files={'file': ('report.pdf', sample_native_pdf.read_bytes())})
+    assert upload.status_code == 200
+    document_id = upload.json()['document_id']
+    answer = guest.post('/query', json={'question': 'Revenue', 'document_id': document_id})
+    assert answer.status_code == 200
+    assert guest.get('/history').json()
+    workspace = guest.post('/workspaces', json={'name': 'Guest workspace'})
+    assert workspace.status_code == 201
+    assignment = guest.post(f"/workspaces/{workspace.json()['workspace_id']}/documents/{document_id}")
+    assert assignment.status_code == 200
+    assert guest.post('/knowledge', json={'title': 'Revenue', 'content': 'A note', 'document_id': document_id}).status_code == 201
+    assert guest.put('/settings', json={'default_top_k': 7}).json()['default_top_k'] == 7
+
+    assert other.post('/auth/guest').json()['user']['user_id'] != user['user_id']
+    assert account.post('/auth/register', json={
+        'email': 'account@example.com', 'display_name': 'Account', 'password': 'account-password',
+    }).status_code == 201
+    for client in (other, account):
+        for path in ('/documents', '/workspaces', '/knowledge', '/history'):
+            assert client.get(path).json() == []
+    assert guest.get('/documents').json()[0]['document_id'] == document_id
+    assert guest.post('/auth/logout').status_code == 200
+    assert guest.get('/documents').status_code == 401
+    assert guest.post('/auth/guest').json()['user']['user_id'] != user['user_id']
+    assert guest.get('/documents').json() == []
+
+
 def test_reindex_publishes_new_reader_version_and_keeps_history(tmp_path, monkeypatch, sample_native_pdf):
     client = setup_app(tmp_path, monkeypatch)
     uploaded = client.post('/ingest-and-index', json={'path': str(sample_native_pdf)}).json()
