@@ -18,6 +18,231 @@ class KeywordEmbedder:
         return [float("revenue" in lowered), float("method" in lowered)]
 
 
+@pytest.mark.parametrize("question, series, values, expected", [
+    ("Trong biểu đồ doanh số bán xe ô tô và xe máy điện VinFast, số ô tô điện bán năm 2023 và 2024 "
+     "là bao nhiêu, tăng bao nhiêu phần trăm?", "ô tô điện",
+     {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Trong biểu đồ doanh số ô tô điện VinFast, số ô tô điện bán năm 2024 tăng bao nhiêu phần trăm "
+     "so với năm 2023?", "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Trong biểu đồ doanh số ô tô điện VinFast, số ô tô điện bán năm 2023 giảm bao nhiêu % "
+     "so với năm 2024?", "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "giảm 62.544 xe (64,21%)"),
+    ("Trong biểu đồ doanh số VinFast, số xe máy điện bán năm 2023 và 2024 là bao nhiêu, "
+     "tăng bao nhiêu phần trăm?", "xe máy điện", {"2023": "70.266", "2024": "70.977"}, "tăng 711 xe (1,01%)"),
+    ("Trong biểu đồ doanh số ô tô điện VinFast, số ô tô điện bán năm 2024 và 2023 là bao nhiêu, "
+     "tăng bao nhiêu phần trăm?", "ô tô điện",
+     {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Theo biểu đồ doanh số VinFast trang 17, doanh số ô tô điện năm 2024 tăng bao nhiêu % so với 2023?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Theo biểu đồ doanh số VinFast trang 17, doanh số xe máy điện năm 2024 tăng bao nhiêu % so với 2023?",
+     "xe máy điện", {"2023": "70.266", "2024": "70.977"}, "tăng 711 xe (1,01%)"),
+    ("Theo biểu đồ doanh số VinFast trang 17, số ô tô điện bán năm 2024 nhiều hơn năm 2023 bao nhiêu chiếc?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe."),
+    ("Theo biểu đồ doanh số VinFast trang 17, số xe ô tô điện bán năm 2023 ít hơn năm 2024 bao nhiêu xe?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "giảm 62.544 xe."),
+    ("Theo biểu đồ doanh số VinFast trang 17, số ô tô điện bán năm 2024 tăng bao nhiêu % so với năm trước?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "179,44%"),
+    ("Theo biểu đồ ở trang 17, VinFast bán nhiều hơn bao nhiêu xe máy điện năm 2024 so với 2023?",
+     "xe máy điện", {"2023": "70.266", "2024": "70.977"}, "711 xe"),
+    ("Doanh số ô tô điện VinFast năm 2024 tăng bao nhiêu so với 2023, theo trang 17?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Theo biểu đồ trang 17, doanh số ô tô điện VinFast năm 2024 tăng bao nhiêu so với 2023?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Doanh số ô tô điện vinfast năm 2024 tăng bao nhiêu so với 2023?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "tăng 62.544 xe (179,44%)"),
+    ("Số ô tô điện VinFast bán năm 2023 giảm bao nhiêu so với năm 2024?",
+     "ô tô điện", {"2023": "34.855", "2024": "97.399"}, "giảm 62.544 xe (64,21%)"),
+])
+def test_vehicle_chart_growth_uses_the_same_series_without_model_retrieval(question, series, values, expected):
+    class Retriever:
+        requested_pages = staticmethod(HybridRetrievalService.requested_pages)
+
+        def search(self, *args, **kwargs):
+            pytest.fail("A verified chart calculation should not use model retrieval")
+
+        def labeled_chart_values(self, document_id, company, requested_series, year, pages):
+            assert company.casefold() == "vinfast" and requested_series == series
+            box = {"x0": 10, "y0": int(year), "x1": 20, "y1": int(year) + 1}
+            yield {"evidence_id": "chart", "document_id": document_id, "page": 17, "type": "chart",
+                   "bbox": box,
+                   "metadata": {"chart_label_proof": {"value": values[year],
+                                                       "bbox": box}}}
+
+    answer = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert answer["grounding_status"] == "grounded"
+    assert answer["pages"] == [17]
+    assert all(value in answer["answer"] for value in values.values())
+    assert expected in answer["answer"]
+    assert len(answer["evidence"]) == 2
+
+
+def test_vehicle_sales_chart_inference_respects_an_explicit_table_scope():
+    from app.reasoning.chart_comparison import resolve_chart_comparison
+
+    class Retriever:
+        def labeled_chart_values(self, *args):
+            pytest.fail("A chart cannot be used to answer a question scoped to the table")
+
+    assert resolve_chart_comparison(
+        "Theo bảng trang 17, doanh số ô tô điện VinFast năm 2024 tăng bao nhiêu so với 2023?",
+        Retriever(), "report",
+    ) is None
+
+
+def test_cross_series_chart_percentage_uses_the_named_comparison_series():
+    class Retriever:
+        def labeled_chart_values(self, document_id, company, series, year, pages):
+            value = {"ô tô điện": "97.399", "xe máy điện": "70.977"}[series]
+            box = {"x0": 10, "y0": 20, "x1": 30, "y1": 40}
+            yield {"evidence_id": "chart", "document_id": document_id, "page": 17, "type": "chart",
+                   "metadata": {"chart_label_proof": {"value": value, "bbox": box}}}
+
+    result = QueryPipeline(Retriever()).run(
+        "Theo biểu đồ doanh số bán xe máy điện và ô tô điện VinFast, năm 2024 ô tô điện bán "
+        "nhiều hơn xe máy điện bao nhiêu phần trăm?",
+        document_id="report",
+    )
+    assert result["grounding_status"] == "grounded"
+    assert "37,23%" in result["answer"]
+    assert result["pages"] == [17]
+
+
+@pytest.mark.parametrize("question, supported", [
+    ("Theo biểu đồ trang 17, VinFast bán được bao nhiêu chiếc ô tô điện trong năm 2023?", True),
+    ("Theo biểu đồ doanh số VinFast trang 17, năm 2022 bán được bao nhiêu ô tô điện?", False),
+    ("Theo biểu đồ doanh số VinFast trang 17, giá trung bình một ô tô điện năm 2023 là bao nhiêu đồng?", False),
+])
+def test_vehicle_chart_lookup_requires_the_requested_series_label_and_quantity(question, supported):
+    class Retriever:
+        def search(self, *args, **kwargs):
+            pytest.fail("The named chart should establish the value or refuse with no generic chart excerpt")
+
+        def labeled_chart_values(self, document_id, company, series, year, pages):
+            if year == "2023" and company == "VinFast" and series == "ô tô điện":
+                yield {"evidence_id": "chart", "document_id": document_id, "page": 17, "type": "chart",
+                       "metadata": {"chart_label_proof": {"value": "34.855", "bbox": {"x0": 1, "y0": 2, "x1": 3, "y1": 4}}}}
+
+    result = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert result["grounding_status"] == ("grounded" if supported else "unsupported")
+    assert result["pages"] == ([17] if supported else [])
+    assert ("34.855" in result["answer"]) == supported
+
+
+@pytest.mark.parametrize("query,values,proofs", [
+    ("năm 2024 bán bao nhiêu ô tô điện và bao nhiêu xe máy điện?", ("97.399", "70.977"), 2),
+    ("tổng ô tô điện và xe máy điện năm 2024 là bao nhiêu xe?", ("168.376",), 2),
+    ("tổng doanh số ô tô điện và xe máy điện năm 2024 tăng bao nhiêu % so với 2023?",
+     ("168.376", "105.121", "60,17%"), 4),
+    ("năm 2024 ô tô điện chiếm bao nhiêu phần trăm trong tổng ô tô điện và xe máy điện?",
+     ("57,85%", "168.376"), 2),
+    ("cộng số xe máy điện bán năm 2022, 2023 và 2024 được bao nhiêu xe?", ("201.507",), 3),
+    ("liệt kê doanh số xe máy điện từng năm 2024, 2022 và 2023.", ("70.977", "60.264", "70.266"), 3),
+    ("liệt kê doanh số ô tô điện từng năm 2022, 2023 và 2024, ghi rõ nếu thiếu.", ("34.855", "97.399", "thiếu"), 2),
+    ("tổng doanh số ô tô điện và xe máy điện năm 2022 là bao nhiêu xe?", (), 0),
+])
+def test_vehicle_chart_uses_every_operand_for_multi_series_or_year_questions(query, values, proofs):
+    labels = {
+        "ô tô điện": {"2023": "34.855", "2024": "97.399"},
+        "xe máy điện": {"2022": "60.264", "2023": "70.266", "2024": "70.977"},
+    }
+
+    class Retriever:
+        def search(self, *args, **kwargs):
+            pytest.fail("An explicit chart calculation should not fall back to a chart excerpt")
+
+        def labeled_chart_values(self, document_id, company, series, year, pages):
+            if raw := labels[series].get(year):
+                bbox = {"x0": 1, "y0": int(year), "x1": 2, "y1": int(year) + 1}
+                yield {"evidence_id": "sales", "document_id": document_id, "page": 17, "type": "chart",
+                       "metadata": {"chart_label_proof": {"value": raw, "bbox": bbox}}}
+
+    result = QueryPipeline(Retriever()).run(f"Theo biểu đồ doanh số VinFast trang 17, {query}", document_id="report")
+    assert result["grounding_status"] == ("grounded" if proofs else "unsupported")
+    assert len(result["evidence"]) == proofs
+    assert all(value in result["answer"] for value in values)
+    if "thiếu" in values:
+        assert result["metadata"]["synthesis"]["status"] == "partial"
+        assert "2022" in result["answer"]
+    if "liệt kê doanh số xe máy" in query:
+        assert [result["answer"].index(value) for value in values] == sorted(result["answer"].index(value) for value in values)
+
+
+@pytest.mark.parametrize("question", [
+    "Theo biểu đồ trang 17, doanh số máy bay điện VinFast năm 2024 là bao nhiêu chiếc?",
+    "Theo biểu đồ trang 17, bán bao nhiêu máy bay điện năm 2024?",
+])
+def test_vehicle_chart_does_not_ground_an_unlisted_series(question):
+    class Retriever:
+        requested_pages = staticmethod(HybridRetrievalService.requested_pages)
+
+        def search(self, *args, **kwargs):
+            pytest.fail("Do not fall back to a generic excerpt of an unrelated vehicle chart")
+
+        def vehicle_sales_chart_in_scope(self, document_id, pages):
+            return document_id == "report" and pages == {17}
+
+        def labeled_chart_values(self, *args):
+            pytest.fail("Do not try to verify a label for a series the chart does not describe")
+
+    result = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert result["grounding_status"] == "unsupported"
+    assert result["pages"] == []
+
+
+def test_annual_report_refuses_future_actual_sales_without_model_retrieval():
+    from types import SimpleNamespace
+
+    class Retriever:
+        indexer = SimpleNamespace(documents={"report": {"title": "Vingroup_Annual_Report_2024_VI"}})
+
+        def search(self, *args, **kwargs):
+            pytest.fail("A future full-year actual should be rejected before retrieval")
+
+    answer = QueryPipeline(Retriever()).run(
+        "Báo cáo thường niên 2024 công bố doanh số ô tô điện VinFast thực tế cả năm 2027 là bao nhiêu?",
+        document_id="report",
+    )
+    assert answer["grounding_status"] == "unsupported"
+    assert "doanh số thực tế năm 2027" in answer["answer"]
+
+
+@pytest.mark.parametrize("chart_unit, status", [
+    ("(nghìn tỷ ồng)", "grounded"),
+    ("(triệu USD)", "unsupported"),
+])
+@pytest.mark.parametrize("question, expected", [
+    ("Theo biểu đồ tổng tài sản, tài sản năm 2020 và 2024 là bao nhiêu nghìn tỷ đồng? Tăng khoảng bao nhiêu lần?",
+     "Năm 2024 bằng khoảng 1,98 lần năm 2020"),
+    ("Theo biểu đồ tổng tài sản, năm 2024 so với năm 2020 là bao nhiêu nghìn tỷ đồng và gấp bao nhiêu lần?",
+     "Năm 2024 bằng khoảng 1,98 lần năm 2020"),
+    ("Theo biểu đồ tổng tài sản, năm 2020 bằng mấy lần năm 2024? Đơn vị nghìn tỷ đồng.",
+     "Năm 2020 bằng khoảng 0,51 lần năm 2024"),
+    ("Theo biểu đồ tổng tài sản trang 17, năm 2024 tăng bao nhiêu phần trăm so với năm 2020? "
+     "Đơn vị nghìn tỷ đồng.", "Năm 2024 tăng 97,64% so với năm 2020"),
+])
+def test_named_asset_chart_comparison_verifies_reported_units(chart_unit, status, question, expected):
+    class Retriever:
+        requested_pages = staticmethod(HybridRetrievalService.requested_pages)
+
+        def search(self, *args, **kwargs):
+            pytest.fail("The named-chart proof must not switch to an unrelated chart")
+
+        def labeled_report_chart_values(self, document_id, title, years, pages):
+            assert title == "Tổng tài sản" and set(years) == {"2020", "2024"}
+            yield {"document_id": document_id, "evidence_id": "assets", "page": 17, "type": "chart",
+                   "content": f"Tổng tài sản\n{chart_unit}"}, {
+                       "2020": {"value": "423,3", "bbox": {"x0": 1, "y0": 1, "x1": 10, "y1": 10}},
+                       "2024": {"value": "836,6", "bbox": {"x0": 1, "y0": 11, "x1": 10, "y1": 20}},
+                   }
+
+    answer = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert answer["grounding_status"] == status
+    if status == "grounded":
+        assert answer["pages"] == [17]
+        assert expected in answer["answer"]
+    else:
+        assert not answer["evidence"]
+
+
 def sample_document() -> dict:
     return {
         "document_id": "annual-report",
@@ -324,6 +549,302 @@ def test_compound_question_recovers_evidence_for_second_clause():
     assert 7 in answer["pages"]
     assert "results" in [item["evidence_id"] for item in answer["evidence"]]
     assert len(answer["metadata"]["retrieval"]["subqueries"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("body", "context_path", "should_reject_early"),
+    [
+        ("BAO CAO MOI TRUONG - Quan ly chat thai va cac chi tieu nam 2024", [], True),
+        ("", [], False),
+        ("BAO CAO KET QUA HOAT DONG KINH DOANH HOP NHAT", [], False),
+        ("So lieu tiep theo nam 2024 va cac chi tieu cua tap doan", [
+            "Báo cáo kết quả hoạt động kinh doanh hợp nhất",
+        ], False),
+    ],
+)
+def test_named_financial_comparison_rejects_only_confirmed_wrong_page(
+    tmp_path, body, context_path, should_reject_early,
+):
+    from types import SimpleNamespace
+    import pymupdf
+
+    path = tmp_path / "report.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        if body:
+            page.insert_text((48, 72), body)
+        pdf.save(path)
+
+    class SearchReached(Exception):
+        pass
+
+    class Retriever:
+        indexer = SimpleNamespace(
+            documents={"report": {"document_id": "report", "source_path": str(path)}},
+            elements={"table": {"document_id": "report", "evidence_id": "table", "page": 1,
+                                "type": "table", "context_path": context_path}},
+        )
+
+        def search(self, *args, **kwargs):
+            raise SearchReached
+
+    pipeline = QueryPipeline(Retriever())
+    question = "Doanh thu thuần năm 2024 so với năm 2023, theo báo cáo kết quả kinh doanh hợp nhất ở trang 1?"
+    if not should_reject_early:
+        with pytest.raises(SearchReached):
+            pipeline.run(question, document_id="report")
+        return
+    answer = pipeline.run(question, document_id="report")
+    assert answer["grounding_status"] == "unsupported"
+    assert answer["pages"] == []
+    assert "Trang 1 không chứa báo cáo kết quả kinh doanh hợp nhất" in answer["answer"]
+
+
+@pytest.mark.parametrize("question", [
+    "Doanh thu thuần năm 2024 so với năm 2023, theo báo cáo kết quả kinh doanh hợp nhất ở trang 999?",
+    "Tài liệu nói gì về doanh thu ở trang 999?",
+])
+def test_out_of_range_page_is_rejected_before_retrieval(question):
+    from types import SimpleNamespace
+
+    class Retriever:
+        indexer = SimpleNamespace(documents={"report": {"page_count": 173}}, elements={})
+
+        def search(self, *args, **kwargs):
+            pytest.fail("Out-of-range pages should not trigger retrieval")
+
+    answer = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert answer["grounding_status"] == "unsupported"
+    assert answer["pages"] == []
+    assert "Trang 999 nằm ngoài tài liệu" in answer["answer"]
+    assert "173 trang" in answer["answer"]
+
+
+def test_financial_comparison_can_use_a_valid_page_alongside_an_invalid_alternative():
+    from types import SimpleNamespace
+
+    class Retriever:
+        indexer = SimpleNamespace(
+            documents={"report": {"page_count": 173}},
+            elements={"table": {
+                "document_id": "report", "evidence_id": "table", "page": 125, "type": "table",
+                "context_path": ["Báo cáo kết quả hoạt động kinh doanh hợp nhất"],
+                "metadata": {"unit": "tỷ đồng", "rows": [
+                    ["Chỉ tiêu", "2024", "2023"], ["Doanh thu thuần", "120", "100"],
+                ]},
+            }},
+        )
+
+        def search(self, *args, **kwargs):
+            pytest.fail("The valid table should be resolved without retrieval")
+
+    answer = QueryPipeline(Retriever()).run(
+        "Doanh thu thuần năm 2024 so với năm 2023, theo báo cáo kết quả kinh doanh hợp nhất ở trang 999 hoặc trang 125?",
+        document_id="report",
+    )
+    assert answer["grounding_status"] == "grounded"
+    assert answer["pages"] == [125]
+    assert "20%" in answer["answer"]
+
+
+@pytest.mark.parametrize("question", [
+    "Theo bảng ở trang 101, doanh thu thuần Vingroup năm 2024 là bao nhiêu và tăng bao nhiêu phần trăm so với 2023?",
+    "Doanh thu thuần Vingroup năm 2024 đạt bao nhiêu? Tăng bao nhiêu % so với năm 2023, ở trang 101?",
+    "Doanh thu thuần Vingroup năm 2024 là bao nhiêu và tăng bao nhiêu % so với 2023 theo bảng ở trang 101?",
+    "Doanh thu thuần Vingroup năm 2024 là bao nhiêu và tăng bao nhiêu % so với 2023, trong bảng ở trang 101?",
+    "So với năm 2023, theo bảng ở trang 101, doanh thu thuần năm 2024 là bao nhiêu và tăng bao nhiêu phần trăm?",
+])
+def test_financial_lookup_and_growth_use_both_cells_before_retrieval(question):
+    from types import SimpleNamespace
+
+    prior_box = {"x0": 10, "y0": 20, "x1": 20, "y1": 30}
+    current_box = {"x0": 30, "y0": 20, "x1": 40, "y1": 30}
+    table = {"document_id": "report", "evidence_id": "revenue", "page": 101, "type": "table",
+             "metadata": {"rows": [["Tiêu chí", "2023", "2024"],
+                                   ["Doanh thu thuần (tỷ đồng) *", "151.938", "186.942"]],
+                          "cell_bboxes": [[None, None, None], [None, prior_box, current_box]]}}
+
+    class Retriever:
+        indexer = SimpleNamespace(documents={"report": {"page_count": 173}}, elements={"revenue": table})
+
+        def search(self, *args, **kwargs):
+            pytest.fail("The indexed comparison should be answered before model retrieval")
+
+    result = QueryPipeline(Retriever()).run(question, document_id="report")
+
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [101]
+    assert all(part in result["answer"] for part in ("186.942 tỷ đồng", "151.938 tỷ đồng", "35.004 tỷ đồng", "23,04%"))
+    refs = result["metadata"]["synthesis"]["claims"][0]["source_refs"]
+    assert [ref["bbox"] for ref in refs] == [current_box, prior_box]
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Theo Bảng 3 trang 7, nhóm 2-hop đạt F1 bao nhiêu và mất trung bình bao nhiêu mili giây?", "155"),
+    ("Trong Bảng 3 trang 7, F1 của nhóm 1-hop cao hơn nhóm 3-hop bao nhiêu điểm phần trăm?", "16 điểm phần trăm"),
+    ("Theo Bảng 3, chênh lệch F1 giữa nhóm 3-hop và 2-hop là bao nhiêu điểm phần trăm?", "10 điểm phần trăm"),
+    ("Theo Bảng 3 trang 7, thời gian phản hồi của 2-hop và 3-hop là bao nhiêu?", "155.*190"),
+    ("Theo Bảng 3 trang 7, nhóm 4-hop đạt F1 và thời gian phản hồi trung bình bao nhiêu?", None),
+    ("Theo Bảng 2 trang 7, nhóm 3-hop có F1 bao nhiêu?", None),
+    ("Theo Bảng 3 trang 7, F1 của nhóm suy luận 3 bước thấp hơn nhóm suy luận 1 bước bao nhiêu điểm phần trăm?", "16 điểm phần trăm"),
+    ("Theo Bảng 3 trang 7, F1 và số token trung bình của các nhóm 2-hop và 3-hop là bao nhiêu?", None),
+    ("Theo Bảng 3 trang 7, phương pháp tìm kiếm từ khóa có F1 bao nhiêu?", None),
+])
+def test_numbered_hop_table_selects_only_the_requested_rows(question, expected):
+    index = HierarchicalIndexer()
+    rows = [["Loại câu hỏi", "Số câu", "F1-score (%)", "Thời gian TB (ms)"],
+            ["1-hop (trực tiếp)", "20", "97", "120"],
+            ["2-hop (suy luận 2 bước)", "20", "91", "155"],
+            ["3-hop (suy luận 3 bước)", "10", "81", "190"]]
+    index.index({"document_id": "paper", "elements": [
+        {"element_id": "hops", "page": 7, "type": "table", "caption": "Bảng 3. Hiệu năng",
+         "content": "\n".join(" | ".join(row) for row in rows), "metadata": {"rows": rows}},
+    ]})
+    result = QueryPipeline(HybridRetrievalService(index)).run(question, document_id="paper")
+    if expected:
+        assert result["grounding_status"] == "grounded"
+        assert result["pages"] == [7]
+        import re
+        assert re.search(expected, result["answer"])
+        if expected == "155.*190":
+            assert "1-hop" not in result["answer"]
+    else:
+        assert result["grounding_status"] == "unsupported"
+        assert result["pages"] == []
+
+
+def test_financial_lookup_respects_company_and_empty_page_scope():
+    index = HierarchicalIndexer()
+    table = {"element_id": "report-table", "page": 11, "type": "table",
+             "content": "Tổng doanh thu năm 2024: 62.849 tỷ VNĐ. Năm 2023: 52.618 tỷ VNĐ.",
+             "metadata": {"rows": [["Chỉ tiêu", "2023", "2024"], ["Tổng doanh thu", "52.618", "62.849"]],
+                          "unit": "tỷ VNĐ"}}
+    index.index({"document_id": "report", "title": "FPT 2024", "page_count": 20, "elements": [table],
+                 "pages": [{"number": 1, "raw_text": "Báo cáo thường niên năm 2024"}]})
+    pipeline = QueryPipeline(HybridRetrievalService(index))
+    verified = pipeline.run(
+        "Theo bảng trang 11, tổng doanh thu FPT năm 2024 so với năm 2023 là bao nhiêu?",
+        document_id="report",
+    )
+    assert verified["grounding_status"] == "grounded"
+    for question in (
+        "Theo bảng ở trang 11, tổng doanh thu Vinamilk năm 2024 là bao nhiêu và tăng bao nhiêu % so với 2023?",
+        "Doanh thu của Vingroup năm 2024 là bao nhiêu?",
+        "Theo số liệu ở trang 1, doanh thu năm 2024 là bao nhiêu?",
+    ):
+        result = pipeline.run(question, document_id="report")
+        assert result["grounding_status"] == "unsupported"
+        assert result["pages"] == []
+
+
+@pytest.mark.parametrize("question", [
+    "doanh thu của vinfast 2024 như thế nào, so sánh với 2023",
+    "Doanh thu thuần riêng của VinFast năm 2024 là bao nhiêu và tăng bao nhiêu phần trăm so với năm 2023?",
+    "Năm 2024, doanh thu thuần của VinFast là bao nhiêu, so với năm 2023?",
+    "Theo bảng trang 101, doanh thu thuần riêng của VinFast năm 2024 tăng bao nhiêu % so với năm 2023?",
+    "Doanh thu thuần của Vingroup năm 2024 và doanh thu thuần riêng của VinFast năm 2023 là bao nhiêu?",
+])
+def test_named_financial_issuer_is_checked_before_search_regardless_of_wording(question):
+    from types import SimpleNamespace
+
+    class Retriever:
+        indexer = SimpleNamespace(documents={"report": {"title": "Vingroup_Annual_Report_2024_VI", "page_count": 173}})
+
+        def search(self, *args, **kwargs):
+            pytest.fail("The selected issuer and the requested issuer must be checked before lookup")
+
+    result = QueryPipeline(Retriever()).run(question, document_id="report")
+    assert result["grounding_status"] == "unsupported"
+    assert result["pages"] == []
+    assert not result["evidence"]
+    assert "vinfast" in result["answer"].casefold()
+
+
+def test_consolidated_question_without_a_page_uses_the_indexed_statement_before_search():
+    from types import SimpleNamespace
+
+    class Retriever:
+        indexer = SimpleNamespace(
+            documents={"report": {"title": "Vingroup_Annual_Report_2024_VI", "page_count": 173}},
+            elements={"statement": {
+                "document_id": "report", "evidence_id": "statement", "type": "table", "page": 125,
+                "context_path": ["Báo cáo kết quả hoạt động kinh doanh hợp nhất"],
+                "metadata": {"rows": [["Chỉ tiêu", "2024", "2023"],
+                                      ["Doanh thu thuần về bán hàng và cung cấp dịch vụ",
+                                       "189.068.040", "161.427.568"]], "unit": "triệu VND"},
+            }},
+        )
+
+        def search(self, question, *args, **kwargs):
+            if "trang 101" in question:
+                return RetrievalResult(evidence=[{
+                    "document_id": "report", "evidence_id": "esg", "type": "table", "page": 101,
+                    "context_path": ["Hệ sinh thái Vingroup"],
+                    "metadata": {"rows": [["Chỉ tiêu", "2024", "2023"],
+                                          ["Doanh thu thuần", "186.942", "151.938"]], "unit": "tỷ VND"},
+                }])
+            pytest.fail("The exact indexed statement already supplies both operands")
+
+        def expand(self, evidence):
+            return evidence
+
+    pipeline = QueryPipeline(Retriever())
+    result = pipeline.run(
+        "Doanh thu thuần hợp nhất của Tập đoàn Vingroup 2024 như thế nào, so sánh với 2023?",
+        document_id="report",
+    )
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [125]
+    assert "17,12%" in result["answer"]
+    wrong_page = pipeline.run(
+        "Theo bảng trang 101, doanh thu thuần hợp nhất Vingroup năm 2024 tăng bao nhiêu % so với năm 2023?",
+        document_id="report",
+    )
+    assert wrong_page["grounding_status"] == "unsupported"
+    assert wrong_page["pages"] == []
+
+
+@pytest.mark.parametrize("missing_left_value", [False, True])
+def test_generic_pdf_title_recovers_only_native_financial_cells_from_the_correct_panel(tmp_path, missing_left_value):
+    import pymupdf
+    from app.ingestion.pipeline import DocumentIngestionPipeline
+
+    source = tmp_path / "bao-cao-2024.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1100, height=500)
+        for x, y, text in [
+            (25, 30, "Annual report Alpha 2024"),
+            (25, 80, "Bao cao tai chinh hop nhat"),
+            (300, 125, "31/12/2024"), (430, 125, "31/12/2023"),
+            (300, 143, "million VND"), (430, 143, "million VND"),
+            (25, 205, "Doanh thu"), (300, 205, "52.576.991"), (430, 205, "51.465.324"),
+            (560, 125, "31/12/2024"), (690, 125, "31/12/2023"),
+            (560, 143, "million VND"), (690, 143, "million VND"),
+            (545, 205, "Chi phi"), (560, 205, "40.000.000"), (690, 205, "39.000.000"),
+            (25, 260, "Other companies include Beta."),
+        ]:
+            if not (missing_left_value and text == "51.465.324"):
+                page.insert_text((x, y), text)
+        pdf.save(source)
+    report = DocumentIngestionPipeline().ingest(source)
+    index = HierarchicalIndexer()
+    index.index(report)
+    pipeline = QueryPipeline(HybridRetrievalService(index))
+    query = "Theo bảng trang 1, doanh thu Alpha năm 2024 là bao nhiêu và tăng bao nhiêu phần trăm so với 2023?"
+    result = pipeline.run(query, document_id=report["document_id"])
+    if missing_left_value:
+        assert result["grounding_status"] == "unsupported"
+        assert result["pages"] == []
+        return
+    assert result["grounding_status"] == "grounded"
+    assert result["pages"] == [1]
+    assert all(term in result["answer"] for term in ("52.576.991", "51.465.324", "2,16%"))
+    refs = result["metadata"]["synthesis"]["claims"][0]["source_refs"]
+    assert [ref["header"] for ref in refs] == ["2024", "2023"]
+    assert refs[0]["bbox"]["x0"] < refs[1]["bbox"]["x0"] < 545
+    wrong_company = pipeline.run(query.replace("Alpha", "Beta"), document_id=report["document_id"])
+    assert wrong_company["grounding_status"] == "unsupported"
+    assert wrong_company["pages"] == []
 
 
 @pytest.mark.parametrize("missing_plan", [False, True])
@@ -710,8 +1231,14 @@ def test_query_pipeline_recalls_matrix_by_detached_headers_and_field():
     ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu km?', '602', '387 km'),
     ('Thiết bị A có phạm vi di chuyển tối đa nhỏ hơn Thiết bị B bao nhiêu km?', '602', '387 km'),
     ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu km?', '590 – 602', None),
-    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu m?', '602', None),
+    ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị A bao nhiêu kg?', '602', None),
     ('Thiết bị B có phạm vi di chuyển tối đa lớn hơn Thiết bị C bao nhiêu km?', '602', None),
+    ('Thiết bị B đi xa hơn Thiết bị A bao nhiêu km trong một lần sạc?', '602', '387 km'),
+    ('Phạm vi di chuyển tối đa của Thiết bị B cao hơn Thiết bị A bao nhiêu phần trăm?', '602', '180%'),
+    ('Phạm vi di chuyển tối đa của Thiết bị A bằng bao nhiêu phần trăm phạm vi của Thiết bị B?', '602', '35,71%'),
+    ('Tính khoảng chênh lệch quãng đường mỗi lần sạc giữa Thiết bị B và Thiết bị A, lấy giá trị nhỏ nhất và lớn nhất.',
+     '590 – 602', '375–387 km'),
+    ('Thiết bị B đi xa hơn Thiết bị A bao nhiêu km và chênh nhau bao nhiêu tiền?', '602', 'thiếu dữ liệu giá'),
 ])
 def test_query_pipeline_matrix_difference_uses_exact_cited_operands(question, second_value, expected):
     left = {'x0': 100, 'y0': 120, 'x1': 150, 'y1': 132}
@@ -731,7 +1258,11 @@ def test_query_pipeline_matrix_difference_uses_exact_cited_operands(question, se
     indexer.index({'document_id': 'matrix-doc', 'pages': [
         {'number': 2, 'width': 600, 'height': 800, 'elements': [table]},
     ]})
-    result = QueryPipeline(HybridRetrievalService(indexer)).run(question, document_id='matrix-doc')
+    class ExactMatrixRetriever(HybridRetrievalService):
+        def search(self, *args, **kwargs):
+            pytest.fail("A known matrix comparison must be decided before model retrieval")
+
+    result = QueryPipeline(ExactMatrixRetriever(indexer)).run(question, document_id='matrix-doc')
     if expected is None:
         assert result['grounding_status'] == 'unsupported'
         assert result['metadata']['answer_evidence_ids'] == []
@@ -742,7 +1273,58 @@ def test_query_pipeline_matrix_difference_uses_exact_cited_operands(question, se
     assert result['metadata']['answer_evidence_ids'] == ['matrix']
     cells = result['metadata']['selected_cells']
     assert [(cell['row_index'], cell['column_index'], cell['value'], cell['bbox'])
-            for cell in cells] == [(0, 1, '215', left), (0, 2, '602', right)]
+            for cell in cells] == [(0, 1, '215', left), (0, 2, second_value, right)]
+
+
+def test_matrix_lookup_preserves_known_vehicle_and_names_the_missing_model():
+    box = {"x0": 10, "y0": 20, "x1": 30, "y1": 40}
+    indexer = HierarchicalIndexer()
+    indexer.index({"document_id": "report", "elements": [
+        {"element_id": "spec", "type": "table", "page": 54, "metadata": {
+            "column_headers": ["", "VF 5", "VF 9"], "matrix_column_headers": True,
+            "rows": [["Khả năng di chuyển tối đa / lần sạc (km)", "326,4", "602"],
+                     ["Hệ dẫn động", "FWD", "AWD"]],
+            "cell_bboxes": [[None, box, box], [None, box, box]],
+        }},
+    ]})
+    result = QueryPipeline(HybridRetrievalService(indexer)).run(
+        "Theo bảng trang 54, khả năng di chuyển tối đa mỗi lần sạc của VF 5 và VF10 là bao nhiêu? "
+        "Ghi rõ nếu mẫu nào thiếu dữ liệu.", document_id="report",
+    )
+    assert result["grounding_status"] == "grounded"
+    assert "326,4 km" in result["answer"] and "VF 10" in result["answer"] and "thiếu" in result["answer"]
+    assert result["metadata"]["synthesis"]["status"] == "partial"
+    assert [cell["entity"] for cell in result["metadata"]["selected_cells"]] == ["VF 5"]
+
+
+def test_matrix_comparison_preserves_explicit_page_scope_and_refuses_conflicting_grids():
+    indexer = HierarchicalIndexer()
+    box = {"x0": 10, "y0": 20, "x1": 30, "y1": 40}
+    tables = [
+        {"element_id": f"specs-{page}", "page": page, "type": "table",
+         "metadata": {"column_headers": ["", "VF 3", "VF 9"], "matrix_column_headers": True,
+                      "rows": [["Khả năng di chuyển tối đa / lần sạc (km)", "215", value],
+                               ["Hệ dẫn động", "RWD", "AWD"]],
+                      "cell_bboxes": [[None, box, box], [None, box, box]]}}
+        for page, value in [(54, "602"), (55, "410")]
+    ]
+    indexer.index({"document_id": "report", "page_count": 55, "elements": tables})
+    pipe = QueryPipeline(HybridRetrievalService(indexer))
+    question = "VF 9 có phạm vi di chuyển tối đa lớn hơn VF 3 bao nhiêu km"
+    assert pipe.run(question + "?", document_id="report")["grounding_status"] == "unsupported"
+    scoped = pipe.run(question + " ở trang 54?", document_id="report")
+    assert scoped["grounding_status"] == "grounded"
+    assert scoped["pages"] == [54]
+    assert "387 km" in scoped["answer"]
+    compact = pipe.run(
+        "VF9 có phạm vi di chuyển tối đa lớn hơn VF3 bao nhiêu mét theo bảng trang 54?",
+        document_id="report",
+    )
+    assert compact["pages"] == [54]
+    assert "387.000 m" in compact["answer"]
+    wrong_page = pipe.run(question + " ở trang 1?", document_id="report")
+    assert wrong_page["grounding_status"] == "unsupported"
+    assert wrong_page["pages"] == []
 
 
 @pytest.mark.parametrize('has_matching_note', [True, False])

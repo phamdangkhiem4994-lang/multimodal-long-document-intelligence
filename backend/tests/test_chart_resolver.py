@@ -366,6 +366,16 @@ def test_resolve_year_series_pairs_values_with_axis_years_and_computes_ratio(tmp
         )
     assert reversed_years is not None
     assert reversed_years["calculated_ratio"] == pytest.approx(3.0)
+    with pymupdf.open(target) as document:
+        for question, expected in (
+            ("Theo biểu đồ doanh thu, năm 2021 bằng mấy lần năm 2024?", "0,33 lần"),
+            ("Theo biểu đồ doanh thu, năm 2024 tăng bao nhiêu % so với 2021?", "200,00%"),
+        ):
+            result = resolve_percentage_from_legend(
+                document[0], question, [], {"x0": 50, "y0": 25, "x1": 510, "y1": 300},
+            )
+            assert result is not None
+            assert expected in result["value_text"]
 
 
 @pytest.mark.parametrize("metric, expected", [

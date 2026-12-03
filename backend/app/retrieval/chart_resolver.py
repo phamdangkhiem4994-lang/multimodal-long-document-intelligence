@@ -7,6 +7,8 @@ from typing import Any
 
 import pymupdf
 
+from app.reasoning.answer_selection import explicit_comparison_baseline, requested_years as query_years
+
 
 _PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[.,]\d+)?)\s*%")
 _COUNT_LABEL_RE = re.compile(r"(?:\d{1,3}(?:\.\d{3})+|\d+)")
@@ -129,11 +131,22 @@ def resolve_labeled_horizontal_value(page, region_bbox, year: str, series: str) 
     region = _rect_from_bbox(region_bbox)
     words = _region_words(page, region_bbox)
     axes = [word for word in words if _YEAR_WORD_RE.fullmatch(word["text"])]
-    matching_years = [axis for axis in axes if axis["text"] == year]
+    prefixes = [word for word in words if word["text"].casefold() == "trước"]
+    plain_year = year.rsplit(" ", 1)[-1]
+    before = year != plain_year
+    matching_years = []
+    for axis in axes:
+        if axis["text"] != plain_year:
+            continue
+        height = axis["bbox"]["y1"] - axis["bbox"]["y0"]
+        is_before = any(abs(prefix["x"] - axis["x"]) < 8 and 0 < axis["y"] - prefix["y"] <= 1.2 * height
+                        for prefix in prefixes)
+        if is_before == before:
+            matching_years.append(axis)
     if len(matching_years) != 1:
         return None
     axis = matching_years[0]
-    if not any(other["text"] != year and abs(other["x"] - axis["x"]) < 8 for other in axes):
+    if not any(other["text"] != plain_year and abs(other["x"] - axis["x"]) < 8 for other in axes):
         return None
     shapes = [(drawing["rect"], drawing["fill"]) for drawing in page.get_drawings()
               if region.contains(drawing["rect"]) and len(drawing.get("fill") or ()) == 3]
@@ -170,6 +183,33 @@ def resolve_labeled_horizontal_value(page, region_bbox, year: str, series: str) 
     value = values[0]
     return {"value": value["text"], "bbox": value["bbox"], "axis_bbox": axis["bbox"],
             "legend_bbox": legend_boxes[0], "bar_bbox": _bbox_dict(bar)}
+
+
+def resolve_horizontal_year_labels(page, bbox, years, *, stacked_total=False):
+    """Read labels on horizontal year rows within one already identified chart."""
+    words = _region_words(page, bbox)
+    axes = [word for word in words if _YEAR_WORD_RE.fullmatch(word["text"])]
+    matches = {}
+    for year in years:
+        candidates = [axis for axis in axes if axis["text"] == year
+                      and any(other["text"] != year and abs(other["x"] - axis["x"]) < 8 for other in axes)]
+        if len(candidates) != 1:
+            return None
+        axis = candidates[0]
+        values = sorted(
+            (word for word in words if word["x"] > axis["x"] + 12 and abs(word["y"] - axis["y"]) < 4
+             and _number_from_label(word["text"]) is not None and not _YEAR_WORD_RE.fullmatch(word["text"])),
+            key=lambda word: word["x"],
+        )
+        if stacked_total:
+            if len(values) != 3 or abs(sum(_number_from_label(w["text"]) for w in values[:2])
+                                       - _number_from_label(values[-1]["text"])) > .11:
+                return None
+        elif len(values) != 1:
+            return None
+        value = values[-1]
+        matches[year] = {"value": value["text"], "bbox": value["bbox"], "axis_bbox": axis["bbox"]}
+    return matches
 
 
 def resolve_percentage_from_legend(
@@ -514,9 +554,9 @@ def _resolve_amount_and_percentage(
 
 def _resolve_year_series(page, query: str, region_bbox: dict[str, Any]) -> dict[str, Any] | None:
     """Pair chart value labels to the year labels directly below them."""
-    requested_years = sorted({
-        int(year) for year in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", query)
-    })
+    explicit_years = query_years(query)
+    year_labels = explicit_years or re.findall(r"\b(?:19|20)\d{2}\b", query)
+    requested_years = sorted({int(year) for year in year_labels})
     if len(requested_years) < 2 or not re.search(
         r"\b(chart|graph|plot|times|grow|ratio)\b|biểu đồ|lần|tăng", query, re.I
     ):
@@ -611,6 +651,9 @@ def _resolve_year_series(page, query: str, region_bbox: dict[str, Any]) -> dict[
         if len(matches) != len(requested_years):
             continue
         start, end = requested_years[0], requested_years[-1]
+        baseline = explicit_comparison_baseline(query, ratio=True)
+        if baseline and len(requested_years) == 2 and int(baseline) == end:
+            start, end = end, start
         denominator = _number_from_label(matches[start]["text"])
         numerator = _number_from_label(matches[end]["text"])
         if not denominator or numerator is None or numerator <= 0:
@@ -622,10 +665,24 @@ def _resolve_year_series(page, query: str, region_bbox: dict[str, Any]) -> dict[
         ))
         vn_units = bool(re.search(r"tỷ\s*vnđ|tỷ\s*vnd", query + " " + region_text, re.I))
         vietnamese = bool(re.search(r"biểu đồ|giai đoạn|bao nhiêu|lần", query, re.I))
-        if vietnamese:
-            unit = " tỷ VNĐ" if vn_units else ""
-            value_text = (f"Từ {matches[start]['text']} lên {matches[end]['text']}{unit}, "
-                          f"tương ứng khoảng {ratio:.2f} lần.").replace(f"{ratio:.2f}", f"{ratio:.2f}".replace(".", ","))
+        lowered = query.casefold()
+        percent_change = ("điểm phần trăm" not in lowered
+                          and bool(re.search(r"\b(?:tăng|giảm|thay đổi)\b.*(?:%|phần trăm)", lowered)))
+        unit = " tỷ VNĐ" if vn_units else ""
+        if percent_change:
+            change = f"{abs(numerator - denominator) * 100 / denominator:.2f}".replace(".", ",")
+            change_text = ("không đổi" if numerator == denominator else
+                           f"{'tăng' if numerator > denominator else 'giảm'} {change}%")
+            value_text = (f"Năm {end} đạt {matches[end]['text']}{unit}, {change_text} "
+                          f"so với mức {matches[start]['text']}{unit} năm {start}.")
+        elif vietnamese and baseline:
+            multiple = f"{ratio:.2f}".replace(".", ",")
+            value_text = (f"Năm {end} đạt {matches[end]['text']}{unit}, bằng khoảng {multiple} lần "
+                          f"mức {matches[start]['text']}{unit} năm {start}.")
+        elif vietnamese:
+            multiple = f"{ratio:.2f}".replace(".", ",")
+            direction = "lên" if numerator >= denominator else "xuống"
+            value_text = f"Từ {matches[start]['text']} {direction} {matches[end]['text']}{unit}, tương ứng khoảng {multiple} lần."
         else:
             value_text = (f"{start}: {matches[start]['text']}; {end}: {matches[end]['text']}; "
                           f"{ratio:.2f} times")
@@ -642,6 +699,6 @@ def _resolve_year_series(page, query: str, region_bbox: dict[str, Any]) -> dict[
                            (["raster_ocr_year_axis"] if any(
                                years[year].get("source") == "raster_ocr"
                                for year in requested_years
-                           ) else []) + ["year_axis_alignment", "arithmetic_ratio"]),
+                           ) else []) + ["year_axis_alignment", "arithmetic_growth" if percent_change else "arithmetic_ratio"]),
         }
     return None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+from itertools import chain
 import re
 
 from app.reasoning.answer_selection import (
@@ -9,6 +10,10 @@ from app.reasoning.answer_selection import (
     entity_percentage_request,
     matrix_lookup,
     matrix_header_recovery_candidate,
+    matching_table_evidence,
+    missing_metric_fields,
+    missing_numbered_hop_rows,
+    numbered_metric_table,
     ownership_request,
     select_anonymous_table_name,
     select_entity_percentage_cells,
@@ -19,6 +24,7 @@ from app.reasoning.answer_selection import (
     table_footnote_request,
 )
 from app.reasoning.generator import GroundedAnswerGenerator
+from app.reasoning.chart_comparison import resolve_chart_comparison, unavailable_report_sales
 from app.reasoning.document_summary import is_document_summary_query, summarize_document
 from app.reasoning.multi_source import resolve_multi_source
 from app.reasoning.multimodal_reasoner import (
@@ -34,8 +40,13 @@ from app.reasoning.sufficiency import (
     coordinated_action_clauses,
     unsupported_answer,
 )
-from app.reasoning.structured_synthesis import comparison_pages, period_comparison, synthesize
-from app.reasoning.workspace_financial_rows import recover_financial_pair
+from app.reasoning.structured_synthesis import (
+    comparison_pages, period_comparison, requires_consolidated_results, shared_year_lookup_clauses, synthesize,
+    unmatched_financial_company,
+)
+from app.reasoning.workspace_financial_rows import (
+    consolidated_report_page_mismatch, recover_financial_pair, recover_unruled_financial_row,
+)
 from app.retrieval.service import HybridRetrievalService
 
 
@@ -453,12 +464,56 @@ class QueryPipeline:
         claims: list[dict] | None = None,
         enable_context_expansion: bool = True,
     ) -> dict:
+        pages = comparison_pages(question)
+        comparison_index = getattr(self.retriever, "indexer", None)
+        document = getattr(comparison_index, "documents", {}).get(document_id) if document_id else None
+        if document:
+            count = document.get("page_count") or (document.get("metadata") or {}).get("page_count")
+            requested = pages | HybridRetrievalService.requested_pages(question)
+            if requested and type(count) is int and count > 0:
+                valid = {number for number in requested if 1 <= number <= count}
+                if not valid:
+                    numbers = ", ".join(map(str, sorted(requested)))
+                    label = "Trang" if len(requested) == 1 else "Các trang"
+                    result = unsupported_answer(question, {
+                        "sufficient": False,
+                        "missing": [f"trang {numbers}"],
+                        "reason": "requested_pages_out_of_range",
+                        "page_count": count,
+                        "requested_pages": sorted(requested),
+                    })
+                    result["answer"] = f"{label} {numbers} nằm ngoài tài liệu. PDF này có {count} trang."
+                    return result
+                pages &= valid
+        if document and (entity := unmatched_financial_company(question, document)):
+            result = unsupported_answer(question, {
+                "sufficient": False, "missing": [entity], "reason": "financial_company_unverified",
+            })
+            result["answer"] = f"Chưa xác minh được số liệu riêng của {entity} trong báo cáo đang mở."
+            return result
         if is_document_summary_query(question) and not claims:
             return summarize_document(question, self.retriever, document_id)
         if not claims:
             multi_source = resolve_multi_source(question, self.retriever, document_id)
             if multi_source is not None:
                 return multi_source
+            if document:
+                unavailable_sales = unavailable_report_sales(question, document)
+                if unavailable_sales is not None:
+                    return unavailable_sales
+            chart_comparison = resolve_chart_comparison(question, self.retriever, document_id)
+            if chart_comparison is not None:
+                return chart_comparison
+            matrix_evidence = getattr(self.retriever, "matrix_comparison_evidence", None)
+            if callable(matrix_evidence) and (items := matrix_evidence(question, document_id)) is not None:
+                if not items:
+                    return unsupported_answer(question, {
+                        "sufficient": False, "missing": ["hai ô thông số trong trang được chỉ định"],
+                        "reason": "matrix_comparison_page_scope_mismatch",
+                    })
+                result = self.generator.generate(question, items)
+                result["metadata"]["retrieval"] = {"sources": ["matrix_cell"], "mode": "indexed_matrix"}
+                return result
         footnote = table_footnote_request(question)
         alias = anonymous_table_label(question)
         if footnote or alias:
@@ -489,20 +544,70 @@ class QueryPipeline:
                 result = unsupported_answer(question, sufficiency)
             result['claims'] = context['claims']
             return result
-        pages = comparison_pages(question)
-        comparison_index = getattr(self.retriever, "indexer", None)
-        if pages and not claims and period_comparison(question) and comparison_index is not None and document_id:
-            document = comparison_index.documents.get(document_id)
-            if document:
-                evidence = [item for item in comparison_index.elements.values()
-                            if item.get("document_id") == document_id and item.get("page") in pages and item.get("type") == "table"]
-                proof = synthesize(
-                    question, evidence, document_id=document_id,
-                    recover_pair=lambda query, items, periods: recover_financial_pair(query, document, items, periods),
-                )
-                if proof and proof["status"] == "supported":
-                    return self._structured_answer(question, proof, {"evidence": evidence, "claims": []}, {}, {})
+        periods = period_comparison(question)
+        scoped_financial_lookup = periods and (pages or requires_consolidated_results(question))
+        if document and not claims and (scoped_financial_lookup or (pages and shared_year_lookup_clauses(question))):
+            evidence = [item for item in comparison_index.elements.values()
+                        if item.get("document_id") == document_id and item.get("type") == "table"
+                        and (not pages or item.get("page") in pages)]
+            proof = synthesize(
+                question, evidence, document_id=document_id,
+                document_title=document.get("title") or "",
+                recover_pair=lambda query, items, periods: recover_financial_pair(query, document, items, periods),
+            )
+            if proof and proof["status"] == "supported":
+                return self._structured_answer(question, proof, {"evidence": evidence, "claims": []}, {}, {})
+            if len(pages) == 1:
+                page_number = next(iter(pages))
+                native_row = recover_unruled_financial_row(question, document, page_number, periods) if periods else None
+                if native_row:
+                    proof = synthesize(question, [native_row], document_id=document_id)
+                    if proof and proof["status"] == "supported":
+                        return self._structured_answer(question, proof, {"evidence": [native_row], "claims": []}, {}, {})
+                if consolidated_report_page_mismatch(question, document, page_number, evidence):
+                    result = unsupported_answer(question, {
+                        "sufficient": False,
+                        "missing": [f"báo cáo kết quả kinh doanh hợp nhất ở trang {page_number}"],
+                        "reason": "comparison_page_scope_mismatch",
+                    })
+                    result["answer"] = (
+                        f"Trang {page_number} không chứa báo cáo kết quả kinh doanh hợp nhất. "
+                        "Hãy chọn trang có báo cáo để so sánh."
+                    )
+                    return result
         retrieval = self.retriever.search(question, top_k=top_k, document_id=document_id)
+        metric_table = numbered_metric_table(question) if not claims else None
+        if metric_table:
+            indexed_tables = getattr(comparison_index, "elements", {}).values() if document else ()
+            scoped = (item for item in chain(retrieval.evidence, indexed_tables)
+                      if (not pages or item.get("page") in pages)
+                      and (not document_id or item.get("document_id") == document_id))
+            tables = matching_table_evidence(question, scoped)
+            missing_hops, has_hop_rows = missing_numbered_hop_rows(question, tables)
+            if missing_hops:
+                result = unsupported_answer(question, {
+                    "sufficient": False, "missing": [f"hàng {level}-hop" for level in missing_hops],
+                    "reason": "requested_table_rows_missing",
+                })
+                labels = ", ".join(f"{level}-hop" for level in missing_hops)
+                result["answer"] = (f"Bảng được hỏi không có hàng {labels}." if has_hop_rows else
+                                    f"Chưa tìm thấy dữ liệu cho {labels} trong Bảng {metric_table}.")
+                return result
+            missing_fields = missing_metric_fields(question, tables)
+            asks_method_value = (
+                re.search(r"\bphương pháp\b", question, re.I)
+                and not re.search(r"cao hơn|thấp hơn|chênh lệch|so với|so sánh", question, re.I)
+            )
+            if missing_fields or asks_method_value and not select_metric_row(question, tables):
+                result = unsupported_answer(question, {
+                    "sufficient": False, "missing": missing_fields or ["hàng của phương pháp được hỏi"],
+                    "reason": "requested_table_metrics_unverified",
+                })
+                return result
+            by_id = {}
+            for item in tables:
+                by_id.setdefault(item["evidence_id"], item)
+            retrieval.evidence = list(by_id.values())
         formula_answer = self._native_formula_answer(
             question, retrieval.evidence, retrieval.metadata, claims,
         )
@@ -534,10 +639,11 @@ class QueryPipeline:
                 for item in expanded
                 if int(item.get("page") or 0) in requested_pages
             ]
-            if page_evidence:
-                expanded = page_evidence
-                page_ids = {item["evidence_id"] for item in page_evidence}
-                seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
+            expanded = page_evidence
+            page_ids = {item["evidence_id"] for item in page_evidence}
+            seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
+        if metric_table:
+            expanded = matching_table_evidence(question, expanded)
         context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
         context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
         context["evidence"] = self._enrich_matrix_evidence(question, context["evidence"])
@@ -571,19 +677,15 @@ class QueryPipeline:
                 retrieval.metadata["supplemental_clause_top_k"] = supplemental_clause_top_k
             expanded = self.retriever.expand(list(combined.values()))
             seed_ids = list(combined)
-            if requested_pages and document_id is not None:
-                page_evidence = [
-                    item
-                    for item in expanded
-                    if int(item.get("page") or 0) in requested_pages
-                ]
-                if page_evidence:
-                    expanded = page_evidence
-                    page_ids = {item["evidence_id"] for item in page_evidence}
-                    seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
             expand_adjacent = getattr(self.retriever, "expand_adjacent", None)
             if enable_context_expansion and callable(expand_adjacent):
                 expanded = expand_adjacent(expanded, seed_ids)
+            if requested_pages and document_id is not None:
+                expanded = [item for item in expanded if int(item.get("page") or 0) in requested_pages]
+                page_ids = {item["evidence_id"] for item in expanded}
+                seed_ids = [seed_id for seed_id in seed_ids if seed_id in page_ids]
+            if metric_table:
+                expanded = matching_table_evidence(question, expanded)
             context = self.reasoning.prepare_answer_context(expanded, seed_ids, claims or [])
             context["evidence"] = self._enrich_ownership_evidence(question, context["evidence"])
             context["evidence"] = self._enrich_matrix_evidence(question, context["evidence"])
@@ -616,6 +718,7 @@ class QueryPipeline:
             question,
             context["evidence"],
             document_id=document_id,
+            document_title=(document or {}).get("title") or "",
             recover_pair=recover_pair,
         )
         if (structured_synthesis and structured_synthesis["reason"] == "missing_or_incompatible_operands"
@@ -679,6 +782,19 @@ class QueryPipeline:
             # reach this branch, so they keep their refusal metadata.
             return self._structured_answer(question, structured_synthesis, context, sufficiency, retrieval.metadata)
 
+        if periods and requires_consolidated_results(question):
+            # Let retrieval recover candidates from old indexes, then refuse
+            # if the consolidated scope still lacks a supported comparison.
+            result = unsupported_answer(question, {
+                "sufficient": False,
+                "missing": ["hai giá trị cùng chỉ tiêu trong báo cáo kết quả kinh doanh hợp nhất"],
+                "reason": "consolidated_comparison_unverified",
+            })
+            scope = "trong phạm vi trang được hỏi" if pages else "trong PDF đang mở"
+            result["answer"] = f"Chưa xác minh được hai số liệu từ báo cáo kết quả kinh doanh hợp nhất {scope}."
+            result["claims"] = context["claims"]
+            return result
+
         chart_resolver = getattr(self.retriever, "resolve_chart_percentage", None)
         if (
             visual_intent
@@ -729,7 +845,7 @@ class QueryPipeline:
             and renderable_visual_pages
         )
         visual_can_resolve = (
-            getattr(self.multimodal_reasoner, "enabled", False)
+            not metric_table and getattr(self.multimodal_reasoner, "enabled", False)
             and caller_claims_supported
             and (
                 has_visual_evidence(context["evidence"])
@@ -799,7 +915,7 @@ class QueryPipeline:
                 if structured_table_answer is not None:
                     break
         needs_visual_reasoning = (
-            not ownership_request(question) and (visual_intent or text_support < 0.65)
+            not metric_table and not ownership_request(question) and (visual_intent or text_support < 0.65)
         ) and (structured_table_answer is None or multiple_visual_targets)
         # Native PDF text can answer coordinated narrative questions even when
         # a page-render copy has low literal coverage due to paraphrasing.

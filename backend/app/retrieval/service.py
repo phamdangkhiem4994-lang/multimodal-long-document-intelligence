@@ -8,10 +8,13 @@ from typing import Any
 import pymupdf
 
 from app.ingestion.layout import extract_tables, table_cell_bboxes, table_rows_match
-from app.reasoning.answer_selection import entity_ownership_row_match, focus_tokens, matrix_lookup, matrix_header_recovery_candidate, ownership_request
+from app.reasoning.answer_selection import (
+    entity_ownership_row_match, focus_tokens, matrix_difference_request, matrix_header_recovery_candidate,
+    matrix_lookup, ownership_request,
+)
 from app.reasoning.answer_selection import table_footnote_markers, table_footnote_texts
 from .context_expansion import expand_context
-from .chart_resolver import resolve_labeled_horizontal_value, resolve_percentage_from_legend
+from .chart_resolver import resolve_horizontal_year_labels, resolve_labeled_horizontal_value, resolve_percentage_from_legend
 from .reranker import CandidateReranker
 
 
@@ -58,10 +61,12 @@ class HybridRetrievalService:
                          "_index_key": key, "score": 1.0})
         return hits
 
-    def _matrix_hits(self, query: str, document_id: str | None) -> list[dict]:
+    def _matrix_hits(self, query: str, document_id: str | None, *, restrict_pages: bool = True) -> list[dict]:
         """Recall matrices by cell labels, including detached PDF headers."""
+        pages = self.requested_pages(query) if restrict_pages else set()
         entries = [(key, item) for key, item in getattr(self.indexer, 'elements', {}).items()
                    if item.get('type') == 'table'
+                   and (not pages or item.get('page') in pages)
                    and (document_id is None or item.get('document_id') == document_id)]
         legacy = [(key, item) for key, item in entries if matrix_header_recovery_candidate(query, item)]
         hydrated = dict(zip((key for key, _ in legacy),
@@ -74,6 +79,21 @@ class HybridRetrievalService:
                 hits.append({**item, 'id': item['evidence_id'], '_index_key': key,
                              'score': 1.0 if answer else 0.5})
         return hits
+
+    def matrix_comparison_evidence(self, query: str, document_id: str | None) -> list[dict] | None:
+        """Resolve numeric table comparisons before embedding and reranking the question."""
+        if not document_id or not matrix_difference_request(query) or re.search(
+            r"\b(?:biểu đồ|đồ thị|hình|chart|graph|figure)\b", query, re.I,
+        ):
+            return None
+        hits = self._matrix_hits(query, document_id)
+        if not hits:
+            # An identified matrix on a different page is a scope failure,
+            # never evidence for the requested page.
+            if self.requested_pages(query) and self._matrix_hits(query, document_id, restrict_pages=False):
+                return []
+            return None
+        return [{key: value for key, value in hit.items() if key not in {"id", "_index_key", "score"}} for hit in hits]
 
     def table_footnote(self, query: str, document_id: str | None) -> tuple[str, dict] | None:
         requested_pages = self.requested_pages(query)
@@ -488,16 +508,25 @@ class HybridRetrievalService:
             )
         return rendered
 
+    def _vehicle_sales_charts(self, document_id: str, pages: set[int]):
+        for item in getattr(self.indexer, "elements", {}).values():
+            if (item.get("document_id") != document_id or item.get("type") != "chart"
+                    or not item.get("bbox") or (pages and item["page"] not in pages)):
+                continue
+            content = item.get("content", "").casefold()
+            if "doanh số" in content and ("ô tô" in content or "xe máy" in content):
+                yield item
+
+    def vehicle_sales_chart_in_scope(self, document_id: str, pages: set[int]) -> bool:
+        return bool(pages) and next(self._vehicle_sales_charts(document_id, pages), None) is not None
+
     def labeled_chart_values(self, document_id: str, company: str, series: str, year: str, pages: set[int]):
         document = getattr(self.indexer, "documents", {}).get(document_id)
         source = Path(str((document or {}).get("source_path") or ""))
         if not source.is_file():
             return
-        candidates = [item for item in self.indexer.elements.values()
-                      if item.get("document_id") == document_id and item.get("type") == "chart"
-                      and item.get("bbox") and (not pages or item["page"] in pages)
-                      and company.casefold() in item.get("content", "").casefold()
-                      and "doanh số" in item["content"].casefold()]
+        candidates = [item for item in self._vehicle_sales_charts(document_id, pages)
+                      if company.casefold() in item.get("content", "").casefold()]
         if not candidates:
             return
         with pymupdf.open(source) as pdf:
@@ -510,6 +539,27 @@ class HybridRetrievalService:
                             "provenance": [*item.get("provenance", []), "native_pdf_text", "year_row", "vector_legend_color"],
                             "metadata": {**(item.get("metadata") or {}), "chart_label_proof": proof},
                         }
+
+    def labeled_report_chart_values(self, document_id, title, years, pages, *, stacked_total=False):
+        document = getattr(self.indexer, "documents", {}).get(document_id)
+        source = Path(str((document or {}).get("source_path") or ""))
+        if not source.is_file():
+            return
+        title = title.casefold()
+        candidates = [item for item in self.indexer.elements.values()
+                      if item.get("document_id") == document_id and item.get("type") == "chart"
+                      and item.get("bbox") and (not pages or item["page"] in pages)
+                      and (item.get("content") or "").strip().partition("\n")[0].strip().casefold() == title]
+        if not candidates:
+            return
+        with pymupdf.open(source) as pdf:
+            for item in candidates:
+                if 1 <= item["page"] <= len(pdf):
+                    values = resolve_horizontal_year_labels(
+                        pdf[item["page"] - 1], item["bbox"], years, stacked_total=stacked_total,
+                    )
+                    if values:
+                        yield item, values
 
     def resolve_chart_percentage(
         self,

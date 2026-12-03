@@ -113,6 +113,47 @@ def test_comparison_retains_trailing_page_scope():
     assert result["pages"] == [125]
 
 
+def test_consolidated_revenue_without_page_does_not_use_the_esg_table():
+    official = {**comparison_table(), "page": 125, "evidence_id": "financial",
+                "context_path": ["Báo cáo kết quả hoạt động kinh doanh hợp nhất"]}
+    official["metadata"]["rows"][1] = [
+        "Doanh thu thuần về bán hàng và cung cấp dịch vụ (triệu VND)", "161.427.568", "189.068.040",
+    ]
+    result = synthesize(
+        "doanh thu thuần hợp nhất của vingroup 2024 như thế nào, so sánh với 2023",
+        [comparison_table(), official], document_id="report",
+    )
+    assert result["status"] == "supported"
+    assert result["pages"] == [125]
+    assert "189.068.040" in result["answer"] and "17,12%" in result["answer"]
+    wrong_page = synthesize(
+        "Theo bảng trang 101, doanh thu thuần hợp nhất Vingroup năm 2024 tăng bao nhiêu % so với năm 2023?",
+        [comparison_table(), official], document_id="report",
+    )
+    assert wrong_page["status"] == "unsupported"
+    assert wrong_page["pages"] == []
+
+
+def test_comparison_verifies_each_indicator_and_converts_display_units():
+    evidence = comparison_table()
+    evidence["metadata"]["rows"].append(["Tổng tài sản (tỷ đồng)", "150.000", "210.000"])
+    checks = [
+        ("Doanh thu thuần năm 2024 so với tổng tài sản năm 2023 chênh lệch bao nhiêu tỷ đồng?",
+         ("186.942", "150.000", "36.942")),
+        ("Tổng tài sản năm 2024 so với doanh thu thuần năm 2024 chênh lệch bao nhiêu tỷ đồng?",
+         ("210.000", "186.942", "23.058")),
+        ("Chênh lệch giữa doanh thu thuần năm 2023 và năm 2024 là bao nhiêu tỷ đồng?",
+         ("186.942", "151.938", "35.004")),
+        ("Doanh thu thuần năm 2024 là bao nhiêu triệu VNĐ và tăng bao nhiêu phần trăm so với 2023?",
+         ("186.942.000", "151.938.000", "23,04%")),
+    ]
+    for question, expected in checks:
+        result = synthesize(question, [evidence], document_id="report")
+        assert result["status"] == "supported"
+        assert all(term in result["answer"] for term in expected)
+        assert result["pages"] == [101]
+
+
 def comparison_table():
     item = table("environment", 101, 2024, "186.942", unit="")
     item["metadata"]["rows"] = [["Tiêu chí", "2023", "2024"],
@@ -188,3 +229,31 @@ def test_compound_year_lookups_reject_missing_or_ambiguous_cells():
 
 def test_single_year_lookup_remains_legacy():
     assert synthesize("Doanh thu năm 2023 là bao nhiêu?", sources()) is None
+
+
+def test_shared_year_lookup_keeps_both_metrics_on_the_requested_page():
+    evidence = [table("revenue", 11, 2024, "62.849"),
+                table("assets", 11, 2024, "72.000", metric="Tổng tài sản"),
+                table("other", 12, 2024, "70.000", metric="Tổng tài sản")]
+    result = synthesize(
+        "Theo bảng trang 11, tổng doanh thu và tổng tài sản FPT năm 2024 lần lượt là bao nhiêu?",
+        evidence, document_id="report", document_title="FPT-2024",
+    )
+    assert result["status"] == "supported"
+    assert result["pages"] == [11]
+    assert [fact["raw_value"] for fact in result["facts"]] == ["62.849", "72.000"]
+    wrong_company = synthesize(
+        "Theo bảng trang 11, tổng doanh thu và tổng tài sản FPT năm 2024 lần lượt là bao nhiêu?",
+        evidence, document_id="report", document_title="Vingroup-2024",
+    )
+    assert wrong_company["status"] == "unsupported"
+
+    for question in (
+        "Theo bảng trang 11, tổng doanh thu và tổng tài sản FPT năm 2024 là bao nhiêu?",
+        "Theo bảng trang 10 hoặc trang 11, tổng doanh thu và tổng tài sản năm 2024 lần lượt là bao nhiêu?",
+        "Theo bảng trang 11, tổng doanh thu năm 2024 là bao nhiêu và tổng tài sản năm 2024 là bao nhiêu?",
+    ):
+        result = synthesize(question, evidence, document_id="report", document_title="FPT-2024")
+        assert result["status"] == "supported"
+        assert result["pages"] == [11]
+        assert [fact["raw_value"] for fact in result["facts"]] == ["62.849", "72.000"]

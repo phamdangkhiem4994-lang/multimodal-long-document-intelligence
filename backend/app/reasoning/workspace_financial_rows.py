@@ -6,9 +6,12 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 import pymupdf
 
+from app.ingestion.routing import text_quality
+
 from .structured_synthesis import (
-    _comparison_number, _INLINE_UNIT, _KNOWN_UNIT, _source, _unit,
-    comparison_pages, comparison_source_matches,
+    _comparison_number, _INLINE_UNIT, _KNOWN_UNIT, _normalized_label, _source, _unit,
+    _vietnamese_report_number, _without_page_scope, comparison_pages, comparison_source_matches,
+    financial_company_match, requires_consolidated_results,
 )
 from .workspace_synthesis import _normalized, _numeric_value, _currency_scale
 
@@ -153,6 +156,25 @@ def _facts_on_page(item, lines, metric, period, *, report_numbers=False):
     return facts
 
 
+def consolidated_report_page_mismatch(query, document, page_number, evidence):
+    """Reject a readable, explicitly selected page only when it lacks the requested report scope."""
+    source = document.get("source_path")
+    if not source or not requires_consolidated_results(query):
+        return False
+    if any(comparison_source_matches(query, item) for item in evidence):
+        return False
+    try:
+        with pymupdf.open(source) as pdf:
+            if not 1 <= page_number <= len(pdf):
+                return False
+            text = pdf[page_number - 1].get_text("text")
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return False
+    # A scan or suspect text layer needs the normal evidence recovery path.
+    return (len(re.findall(r"\b[^\W\d_]+\b", text)) >= 8 and text_quality(text) >= 0.9
+            and not comparison_source_matches(query, {}, text))
+
+
 def recover_financial_pair(query, document, evidence, periods):
     """Confirm comparable values directly on the PDF, within a candidate table."""
     source = document.get("source_path")
@@ -211,6 +233,125 @@ def recover_financial_pair(query, document, evidence, periods):
         logger.exception("Unable to recover financial comparison")
         return None
     return next(iter(pairs.values())) if len(pairs) == 1 else None
+
+
+def recover_unruled_financial_row(question, document, page_number, periods):
+    """Prove one same-metric comparison on a selected financial statement page."""
+    source = document.get("source_path")
+    if not source or re.search(r"\b(?:chênh lệch|bảng\s*\d+)\b", question, re.I):
+        return None
+    subject = _without_page_scope(question)
+    request = re.match(r"\s*(?:so sánh\s+)?([^,;?]+?)\s+năm\s+((?:19|20)\d{2})", subject, re.I)
+    if not request or request[2] != periods[0]:
+        return None
+    company = financial_company_match(subject)
+    label = request[1]
+    if company and label.endswith(company["company"]):
+        label = label[:-len(company["company"])].strip()
+    metric = _label(label)
+    units = {"billion:vnd": "tỷ VND", "million:vnd": "triệu VND", "thousand:vnd": "nghìn VND"}
+    try:
+        with pymupdf.open(source) as pdf:
+            if not 1 <= page_number <= len(pdf):
+                return None
+            lines = _lines(pdf[page_number - 1])
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+    page_text = " ".join(text for _, text in lines)
+    normalized = _normalized_label(page_text)
+    if ("hop nhat" not in normalized
+            or not re.search(r"bao cao (?:tai chinh|tinh hinh tai chinh|ket qua (?:hoat dong )?kinh doanh)", normalized)
+            or not comparison_source_matches(question, {}, page_text)):
+        return None
+
+    headers = [(box, year[1]) for box, text in lines
+               if (year := re.fullmatch(r"(?:(?:\d{1,2}/){2})?((?:19|20)\d{2})", text))]
+    matches = []
+    for label_box, text in lines:
+        if _label(text) != metric:
+            continue
+        tolerance = max(10, label_box.height)
+        above = [(box, year) for box, year in headers if box.y1 < label_box.y0 and box.x1 > label_box.x1]
+        if not above:
+            continue
+        nearest = max(box.y0 for box, _ in above)
+        columns = sorted((entry for entry in above if abs(entry[0].y0 - nearest) < tolerance / 2),
+                         key=lambda entry: entry[0].x1)[:2]
+        if len(columns) != 2 or {year for _, year in columns} != set(periods):
+            continue
+        row = []
+        for box, year in columns:
+            column_units = {unit for rect, raw in lines
+                            if abs(rect.x1 - box.x1) < tolerance and abs(rect.y0 - box.y1) < tolerance
+                            and (unit := _declared_unit(raw)) in units}
+            values = [(rect, raw) for rect, raw in lines if rect.x0 > label_box.x1
+                      and abs(rect.x1 - box.x1) < tolerance
+                      and abs(rect.y0 - label_box.y0) < tolerance * .4
+                      and _vietnamese_report_number(raw) is not None]
+            if len(column_units) != 1 or len(values) != 1:
+                break
+            row.append((year, *values[0], next(iter(column_units))))
+        if len(row) != 2 or row[0][3] != row[1][3]:
+            continue
+        if any(label_box.x1 < rect.x0 < row[-1][1].x0
+               and abs(rect.y0 - label_box.y0) < tolerance * .4
+               and any(char.isalpha() for char in raw) for rect, raw in lines):
+            continue
+        matches.append((label_box, text, row))
+    if len(matches) != 1:
+        return None
+    label_box, label, row = matches[0]
+    box = label_box | row[0][1] | row[1][1]
+    keys = ("x0", "y0", "x1", "y1")
+    evidence_id = f"{document['document_id']}:page:{page_number}:native-financial:{round(label_box.x0)}:{round(label_box.y0)}"
+    unit = units[row[0][3]]
+    return {
+        "evidence_id": evidence_id, "document_id": document["document_id"], "page": page_number,
+        "type": "table", "bbox": dict(zip(keys, box)),
+        "content": f"{label} ({unit}) " + " ".join(f"{year}: {value}" for year, _, value, _ in row),
+        "caption": label, "provenance": ["native_financial_row"],
+        "context_path": ["Báo cáo kết quả hoạt động kinh doanh hợp nhất"] if requires_consolidated_results(question) else [],
+        "metadata": {"unit": unit, "rows": [["Chỉ tiêu", *(entry[0] for entry in row)],
+                                            [label, *(entry[2] for entry in row)]],
+                     "cell_bboxes": [[None, None, None],
+                                     [dict(zip(keys, label_box)), *(dict(zip(keys, entry[1])) for entry in row)]]},
+    }
+
+
+def recover_report_revenue_total(document, elements, year):
+    """Read the unrounded-billion value from a financial-results table, not an ESG table."""
+    source = document.get("source_path")
+    if not source:
+        return None
+    metric = "doanh thu thuần"
+    matches = {}
+    lines_by_page = {}
+    try:
+        with pymupdf.open(source) as pdf:
+            for item in elements:
+                if item.get("document_id") != document["document_id"] or item.get("type") != "table":
+                    continue
+                scope = _normalized(" ".join(item.get("context_path") or []))
+                if not re.search(r"kết quả (?:hoạt động )?kinh doanh|kết quả tài chính", scope):
+                    continue
+                rows = (item.get("metadata") or {}).get("rows", [])
+                if not any(any(_label(value) == metric for value in row[:2]) for row in rows):
+                    continue
+                page = item.get("page")
+                if not isinstance(page, int) or not 1 <= page <= len(pdf):
+                    continue
+                if page not in lines_by_page:
+                    if len(lines_by_page) == 3:
+                        return None
+                    lines_by_page[page] = _lines(pdf[page - 1])
+                for fact in _facts_on_page(item, lines_by_page[page], metric, year, report_numbers=True):
+                    if fact["unit"] == "billion:vnd":
+                        box = fact["source_refs"][0]["bbox"]
+                        matches[(page, fact["value"], tuple(box.values()))] = item, {"value": fact["value"], "bbox": box}
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.exception("Unable to recover financial-results revenue")
+        return None
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def recover_financial_facts(question, path, evidence):

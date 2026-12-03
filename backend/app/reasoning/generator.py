@@ -7,6 +7,7 @@ from .answer_selection import (
     entity_percentage_request,
     focus_tokens,
     matrix_lookup,
+    matrix_missing_requests,
     selection_bonus,
     select_entity_percentage_cells,
     select_metric_row,
@@ -1011,10 +1012,14 @@ class GroundedAnswerGenerator:
         selected_cells = []
         calculation = None
         compound_answer = None
+        missing_matrix_data = []
         matrix_requested, matrix_answer = matrix_lookup(query, evidence)
         if matrix_answer:
             answer, evidence_id, selected_cells = matrix_answer
             answer_ids = [evidence_id]
+            missing_matrix_data = matrix_missing_requests(query, selected_cells)
+            if missing_matrix_data:
+                answer += " Bảng thiếu " + ", ".join(missing_matrix_data) + " cho phần còn lại của câu hỏi."
         elif matrix_requested:
             return {"answer": "Tài liệu chưa cung cấp đủ bằng chứng cho các ô bảng được hỏi.",
                     "grounding_status": "unsupported", "pages": [], "evidence": [],
@@ -1119,6 +1124,9 @@ class GroundedAnswerGenerator:
 
         metadata = {"query": query, "generator": "offline-template",
                     "answer_evidence_ids": answer_ids, "selected_cells": selected_cells}
+        if answer and missing_matrix_data:
+            metadata["synthesis"] = {"version": 1, "status": "partial", "requirements": [], "facts": [],
+                                     "calculations": [], "claims": []}
         if calculation is not None:
             metadata["calculation"] = calculation
         return {

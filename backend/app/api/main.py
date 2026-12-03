@@ -15,6 +15,7 @@ from threading import RLock
 from fastapi import FastAPI, File, UploadFile, HTTPException, Response, BackgroundTasks, Depends, Request, Query
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import get_route_path
 
 from app.config import Settings
 from app.reasoning.pipeline import ReasoningPipeline
@@ -33,7 +34,7 @@ from app.runtime.model_manager import ModelManager, ModelNotInstalledError, Unkn
 from app.models.api import QueryRequest, IngestRequest, WorkspaceQueryRequest
 from app.reasoning.workspace_synthesis import compare_documents, document_lookup_question, resolve_workspace_followup, workspace_followup_year
 from app.reasoning.workspace_financial_rows import exact_financial_answer, normalize_financial_comparison, recover_financial_facts
-from app.reasoning.structured_synthesis import period_comparison
+from app.reasoning.structured_synthesis import period_comparison, unmatched_financial_company
 from app.models.answer import Answer
 from app.models.document import DocumentIR
 from app.api.state import AppState
@@ -155,7 +156,7 @@ configured_multimodal_reasoner = create_multimodal_reasoner(
     max_images=settings.vlm_max_images,
     max_new_tokens=settings.vlm_max_new_tokens,
 )
-upload_dir = Path("workspace/uploads")
+upload_dir = settings.data_dir / "uploads" if settings.runtime_profile == "hosted-demo" else Path("workspace/uploads")
 application_state = AppState(settings.data_dir / 'application.sqlite')
 document_workspace = DocumentWorkspace(settings.data_dir)
 application_state.recover_interrupted_jobs()
@@ -240,16 +241,26 @@ def _session_token(request: Request) -> str:
 async def protect_local_account(request: Request, call_next):
     # Keep the original library with the first account and preserve the local
     # setup API before any account has been registered.
-    path = request.url.path.rstrip('/')
+    path = get_route_path(request.scope).rstrip('/')
+    hosted = settings.runtime_profile == 'hosted-demo'
+    if hosted and (path in {'/index', '/ingest', '/ingest-and-index'}
+                   or path.startswith(('/model-profiles/', '/model-jobs/'))):
+        return JSONResponse({'detail': 'Chức năng này chỉ có trong bản chạy trên máy.'}, status_code=404)
     public = {'/health', '/auth/status', '/auth/register', '/auth/login', '/auth/logout'}
     if path in public:
         return await call_next(request)
     primary = await run_in_threadpool(application_state.primary_account_id)
-    if primary is None:
+    if primary is None and not hosted:
         return await call_next(request)
     user = await run_in_threadpool(application_state.user_for_token, _session_token(request))
     if user is None:
         return JSONResponse({'detail': 'Vui lòng đăng nhập để truy cập dữ liệu.'}, status_code=401)
+    if hosted and request.method == 'POST' and path in {'/documents', '/document-jobs'}:
+        size = request.headers.get('content-length', '')
+        if not size.isdecimal():
+            return JSONResponse({'detail': 'Thiếu kích thước tải lên.'}, status_code=411)
+        if int(size) > 32 * 1024 * 1024:
+            return JSONResponse({'detail': 'Bản demo hỗ trợ tệp PDF tối đa 32 MiB.'}, status_code=413)
     request.state.user = user
     if user['user_id'] == primary:
         return await call_next(request)
@@ -834,18 +845,20 @@ def query(payload: QueryRequest) -> dict:
 
 def _query_answer(payload: QueryRequest, history_question: str | None = None, comparison_question: str | None = None,
                   workspace_fact: tuple[str, str] | None = None) -> dict:
+    document = None
     if payload.document_id:
-        _document(payload.document_id)
+        document = _document(payload.document_id)
         if payload.document_id in _data_state().archived():
             raise HTTPException(409, 'Khôi phục tài liệu trước khi đặt câu hỏi')
     elif _data_state().archived():
         raise HTTPException(409, 'Chọn một tài liệu đang hoạt động để đặt câu hỏi')
     with processing_lock:
         result = None
-        if payload.document_id and not payload.claims and not period_comparison(payload.question):
+        if (document is not None and not payload.claims and not period_comparison(payload.question)
+                and not unmatched_financial_company(payload.question, document)):
             native_query, unit = workspace_fact or (comparison_question or payload.question, None)
             result = exact_financial_answer(
-                native_query, _document(payload.document_id), _current_indexer().elements.values(),
+                native_query, document, _current_indexer().elements.values(),
                 allow_single_period=bool(workspace_fact or (comparison_question and comparison_question != payload.question)),
                 expected_unit=unit,
             )
@@ -931,7 +944,8 @@ def login(payload: dict, response: Response, request: Request):
 
 def _set_session_cookie(response: Response, request: Request, token: str):
     response.set_cookie('mldi_session', token, httponly=True, samesite='strict',
-                        secure=request.url.scheme == 'https', max_age=30 * 86400)
+                        secure=settings.runtime_profile == 'hosted-demo' or request.url.scheme == 'https',
+                        max_age=30 * 86400)
 
 
 @app.post('/auth/logout')

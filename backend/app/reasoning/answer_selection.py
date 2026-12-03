@@ -1,7 +1,7 @@
 """Question-aware selection heuristics; never synthesize missing table cells."""
 import re
 import unicodedata
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 
 STOPWORDS = set('ở trang page trong của là và với các một những cho từ theo về có hay không năm bao nhiêu nào gì ra đó khi được như thì the a an is are was what which who where how in on of and for to does do include'.split())
@@ -25,6 +25,13 @@ def requested_years(query):
     # A table's date range identifies the table, not the requested value years.
     query = re.sub(r'(?:giai\s+đoạn|period)\s*(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}', '', query, flags=re.I)
     return list(dict.fromkeys(re.findall(r'\b(?:19|20)\d{2}\b', query)))
+
+
+def explicit_comparison_baseline(query, *, ratio=False):
+    match = re.search(r'\bso với\s+(?:cùng kỳ\s+)?(?:năm\s+)?((?:19|20)\d{2})\b', query, re.I)
+    if ratio and not match:
+        match = re.search(r'\b(?:bao nhiêu|mấy)\s+lần\s+(?:của\s+)?(?:năm\s+)?((?:19|20)\d{2})\b', query, re.I)
+    return match[1] if match else None
 
 
 def selection_bonus(query, item, *, retrieval=False):
@@ -246,10 +253,47 @@ def _table_matches(query, item, *, check_scope=True):
     return True
 
 
-def _row_matches(query, label, item):
-    hop = re.search(r'\b(\d+)\s*[-‑–‐]\s*hop\b', query.casefold())
-    row_hop = re.search(r'\b(\d+)\s*[-‑–‐]\s*hop\b', label.casefold())
-    if hop and (not row_hop or hop[1] != row_hop[1]):
+def _hop_levels(text):
+    mentions = re.findall(r'\b(?:(\d+)\s*[-‑–‐]\s*hop|suy luận\s+(\d+)\s+bước)\b', text, re.I)
+    return list(dict.fromkeys(first or second for first, second in mentions))
+
+
+def numbered_metric_table(query):
+    match = re.search(r'\b(?:bảng|table)\s*(\d+)\b', query, re.I)
+    metric = re.search(r'\b(?:f1|precision|recall|vram|thời gian|số token)\b', query, re.I)
+    return match[1] if match and (_hop_levels(query) or metric) else None
+
+
+def matching_table_evidence(query, evidence):
+    return [item for item in evidence if item.get('type') == 'table' and _table_matches(query, item)]
+
+
+def missing_numbered_hop_rows(query, tables):
+    existing = {
+        level for item in tables
+        for row in (item.get('metadata') or {}).get('rows', [])[1:] if row
+        for level in _hop_levels(str(row[0]))
+    }
+    return [level for level in _hop_levels(query) if level not in existing], bool(existing)
+
+
+def missing_metric_fields(query, tables):
+    # Explicit extra metrics must have a column before a partial row can be
+    # described as a complete answer. Match these aliases as whole fields.
+    patterns = {
+        'F1': r'\bf1\b', 'Precision': r'\bprecision\b', 'Recall': r'\brecall\b',
+        'VRAM': r'\bvram\b', 'số token': r'\b(?:số token|token count)\b',
+        'thời gian': r'\b(?:thời gian|mili\s+giây|ms|milliseconds?)\b',
+    }
+    headers = ' '.join(str(field) for item in tables
+                       for field in ((item.get('metadata') or {}).get('rows') or [[]])[0])
+    return [field for field, pattern in patterns.items()
+            if re.search(pattern, query, re.I) and not re.search(pattern, headers, re.I)]
+
+
+def _row_matches(query, label, item, *, match_hops=True):
+    hops = _hop_levels(query) if match_hops else []
+    if hops and not set(hops) <= set(_hop_levels(label)):
         return False
     method = re.search(r'\b(?:phương pháp|method|model|mô hình)\s+(\w+)\b', query.casefold())
     if method and method[1] not in tokens(label):
@@ -406,7 +450,8 @@ def _matrix_field_matches(label, query):
     aliases = {field, normalized}
     if 'di chuyen toi da' in normalized and 'lan sac' in normalized:
         aliases.update({'pham vi di chuyen toi da', 'kha nang di chuyen toi da',
-                        'quang duong di chuyen toi da', 'maximum range', 'driving range'})
+                        'quang duong di chuyen toi da', 'quang duong moi lan sac', 'di xa hon',
+                        'maximum range', 'driving range'})
     if 'ban giao' in normalized and 'khach hang' in normalized:
         aliases.update({'bat dau giao xe', 'thoi diem giao xe', 'thoi diem ban giao', 'delivery date'})
     return any(alias and re.search(r'\b' + re.escape(alias) + r'\b', query) for alias in aliases)
@@ -495,34 +540,136 @@ def matrix_header_recovery_candidate(query, item):
         row and _matrix_field_matches(row[0], _normalized_label(query)) for row in rows)
 
 
-def _matrix_difference(query, comparison, amount, cells):
+def _matrix_entity_pattern(label):
+    normalized = _normalized_label(label)
+    model = re.fullmatch(r"([a-z]{2,5})\s*([a-z]?\d+)", normalized)
+    if model:
+        return r"\b" + re.escape(model[1]) + r"\s*" + re.escape(model[2]) + r"\b"
+    return r"\b" + re.escape(normalized) + r"\b"
+
+
+def _matrix_difference(request, cells):
     if len(cells) != 2 or cells[0]['metric'] != cells[1]['metric']:
         return None
+    operation, left_subject, right_subject, target_unit, smaller = request
     unit = cells[0]['unit']
-    if not unit or (amount[1] and amount[1] != _normalized_label(unit)):
+    if not unit or _normalized_label(unit) != _normalized_label(cells[1]['unit']):
         return None
 
     left, right = [], []
     for cell in cells:
-        entity = r'\b' + re.escape(_normalized_label(cell['entity'])) + r'\b'
-        if re.search(entity, query[:comparison.start()]):
+        entity = _matrix_entity_pattern(cell['entity'])
+        if re.search(entity, left_subject):
             left.append(cell)
-        if re.search(entity, query[comparison.end():amount.start()]):
+        if re.search(entity, right_subject):
             right.append(cell)
+    if operation == "interval":
+        left, right = cells[:1], cells[1:]
     if len(left) != 1 or len(right) != 1 or left[0] is right[0]:
         return None
-    smaller_requested = comparison[1] in {'nho', 'thap', 'it'}
-    high, low = (right[0], left[0]) if smaller_requested else (left[0], right[0])
-    # A separator followed by three digits may be a decimal or a thousands
-    # separator. A range or an ambiguous value cannot be used as a scalar.
-    if any(not re.fullmatch(r'[+-]?\d+(?:[.,]\d{1,2})?', cell['value']) for cell in cells):
+    left, right = left[0], right[0]
+
+    # Three trailing digits can be a decimal or a thousands separator.
+    # Only a requested interval can use printed ranges as operands.
+    number = r'[+-]?\d+(?:[.,]\d{1,2})?'
+    if operation == "interval":
+        ranges = []
+        for cell in (left, right):
+            bounds = re.fullmatch(rf'({number})(?:\s*[-–—]\s*({number}))?', cell['value'])
+            if not bounds:
+                return None
+            lower, upper = _parse_decimal(bounds[1]), _parse_decimal(bounds[2] or bounds[1])
+            if lower > upper:
+                return None
+            ranges.append((lower, upper))
+        (a, b), (c, d) = ranges
+        nearest, farthest = max(a - d, c - b, Decimal(0)), max(abs(a - d), abs(b - c))
+        minimum, maximum = (_format_decimal(value).replace('.', ',') for value in (nearest, farthest))
+        return (f"Khoảng chênh lệch giữa {left['entity']} ({left['value']} {unit}) và "
+                f"{right['entity']} ({right['value']} {unit}) là {minimum}–{maximum} {unit}.")
+    if any(not re.fullmatch(number, cell['value']) for cell in cells):
         return None
-    delta = _parse_decimal(high['value']) - _parse_decimal(low['value'])
+    a, b = _parse_decimal(left['value']), _parse_decimal(right['value'])
+    if operation in {"ratio", "ratio_percent", "relative"}:
+        if b <= 0 or a < 0:
+            return None
+        if operation == "relative":
+            value = (a - b) * 100 / b
+            if (smaller and value >= 0) or (not smaller and value <= 0):
+                return None
+            relation = "thấp hơn" if smaller else "cao hơn"
+            detail = f"{relation} {right['entity']}"
+        else:
+            value = a / b * (100 if operation == "ratio_percent" else 1)
+        rounded = _format_decimal(abs(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)).replace('.', ',')
+        suffix = " lần" if operation == "ratio" else "%"
+        if operation != "relative":
+            detail = f"bằng {rounded}{suffix} giá trị của {right['entity']}"
+        else:
+            detail += f" {rounded}{suffix}"
+        return (f"{left['entity']} {detail} "
+                f"({left['value']} {unit} so với {right['value']} {unit}).")
+    high, low = (right, left) if smaller else (left, right)
+    delta = abs(a - b)
+    if (a > b) == smaller:
+        return None
     if delta <= 0:
         return None
+    source_unit = _normalized_label(unit)
+    requested_unit = {"met": "m"}.get(target_unit, target_unit) or source_unit
+    scales = {"km": Decimal(1000), "m": Decimal(1), "cm": Decimal(".01"), "mm": Decimal(".001")}
+    if requested_unit != source_unit and (requested_unit not in scales or source_unit not in scales):
+        return None
     difference = _format_decimal(delta).replace('.', ',')
+    if requested_unit != source_unit:
+        converted = delta * scales[source_unit] / scales[requested_unit]
+        converted_text = format(converted.normalize(), ",f").translate(str.maketrans(",.", ".,"))
+        return (f"{high['entity']} lớn hơn {low['entity']} {converted_text} {requested_unit} "
+                f"(chênh lệch {difference} {unit}).")
     return (f"{high['entity']} lớn hơn {low['entity']} {difference} {unit} "
             f"({high['value']} − {low['value']}).")
+
+
+def _matrix_question(query):
+    return re.sub(r'\s+(?:(?:o|tai|theo|trong)\s+)?(?:bang\s+(?:o\s+)?)?(?:trang|page)\s+\d+'
+                  r'(?:\s+hoac\s+trang\s+\d+)*$', '', _normalized_label(query))
+
+
+_MATRIX_PRICE = re.compile(r'\b(?:gia niem yet|gia ban|bao nhieu tien)\b')
+
+
+def _matrix_difference_parts(normalized):
+    subject = re.split(r'\s+va\s+chenh nhau bao nhieu tien\b', normalized, maxsplit=1)[0]
+    if re.search(r'\bkhoang chenh lech\b', subject) and re.search(r'\b(?:nho nhat|lon nhat)\b', subject):
+        return "interval", "", "", None, False
+    ratio = re.search(r'\b(gap|bang) bao nhieu (lan|phan tram)\b', subject)
+    if ratio:
+        return ("ratio" if ratio[2] == "lan" else "ratio_percent", subject[:ratio.start()],
+                subject[ratio.end():], None, False)
+    comparison = re.search(r'\b(lon|cao|nhieu|nho|thap|it|xa) hon\b', subject)
+    amount = re.search(r'\bbao nhieu(?: (phan tram|\w+))?(?: (?:trong mot|moi) lan sac)?$', subject)
+    if comparison and amount and comparison.end() < amount.start():
+        return ("relative" if amount[1] == "phan tram" else "subtract", subject[:comparison.start()],
+                subject[comparison.end():amount.start()], amount[1], comparison[1] in {"nho", "thap", "it"})
+    return None
+
+
+def matrix_difference_request(query):
+    return bool(_matrix_difference_parts(_matrix_question(query.replace("%", " phần trăm "))))
+
+
+def matrix_missing_requests(query, cells):
+    normalized = _normalized_label(query)
+    missing = []
+    names = {_normalized_label(cell["entity"]) for cell in cells}
+    families = {match[1] for name in names if (match := re.fullmatch(r"([a-z]{2,5})\s+[a-z]?\d+", name))}
+    for family in sorted(families):
+        codes = re.findall(rf"\b{re.escape(family)}\s*([a-z]?\d+)\b", normalized)
+        missing.extend(f"{family.upper()} {code}" for code in dict.fromkeys(codes)
+                       if f"{family} {code}" not in names)
+    if _MATRIX_PRICE.search(normalized) and not any(_MATRIX_PRICE.search(_normalized_label(c["metric"])) for c in cells):
+        missing.append("dữ liệu giá")
+    return missing
 
 
 def matrix_lookup(query, evidence):
@@ -531,13 +678,11 @@ def matrix_lookup(query, evidence):
     Return whether a matrix request was recognized, plus a complete answer or None.
     A partial or contradictory matrix must not be serialized as an answer.
     """
-    normalized = _normalized_label(query)
-    comparison = re.search(r'\b(lon|cao|nhieu|nho|thap|it) hon\b', normalized)
-    amount = re.search(r'\bbao nhieu(?: (\w+))?$', normalized)
-    difference_requested = comparison and amount and comparison.end() < amount.start()
+    normalized = _matrix_question(query.replace("%", " phần trăm "))
+    difference = _matrix_difference_parts(normalized)
     if (locator_query(query) or entity_percentage_request(query)
             or re.search(r'\b(?:footnote|chu thich)\b', normalized)
-            or (not difference_requested and re.search(
+            or (not difference and re.search(
                 r'\b(?:so sanh|so voi|lon hon|nho hon|cao hon|thap hon|chenh lech|tang|giam|difference|compare)\b', normalized))):
         return False, None
     requested_entities = set()
@@ -570,7 +715,7 @@ def matrix_lookup(query, evidence):
         entities = [(index, str(label)) for index, label in entities
                     if len(_normalized_label(label)) >= 3
                     and not _normalized_label(label).isdigit()
-                    and re.search(r'\b' + re.escape(_normalized_label(label)) + r'\b', normalized)]
+                    and re.search(_matrix_entity_pattern(label), normalized)]
         fields = [(index, str(label)) for index, label in fields if _matrix_field_matches(label, normalized)]
         if not entities or not fields:
             continue
@@ -608,8 +753,8 @@ def matrix_lookup(query, evidence):
     if len(signatures) != 1:
         return True, None
     _, _, item, cells = complete[0]
-    if difference_requested:
-        answer = _matrix_difference(normalized, comparison, amount, cells)
+    if difference:
+        answer = _matrix_difference(difference, cells)
         return True, (answer, item['evidence_id'], cells) if answer else None
     answers = []
     for entity in dict.fromkeys(cell['entity'] for cell in cells):
@@ -625,10 +770,11 @@ def matrix_lookup(query, evidence):
 
 
 def select_metric_row(query, evidence):
-    if locator_query(query) or any(s in query.casefold() for s in ('cao hơn', 'so với', 'tăng', 'giảm', 'so sánh')):
+    if locator_query(query) or any(s in query.casefold() for s in ('cao hơn', 'thấp hơn', 'chênh lệch', 'so với', 'tăng', 'giảm', 'so sánh')):
         return None
     wanted = focus_tokens(query)
-    hop = re.search(r'\b(\d+)\s*[-‑–‐]\s*hop\b', query.casefold())
+    hops = _hop_levels(query)
+    requests_ms = bool(re.search(r'\b(?:ms|mili\s+giây|milliseconds?)\b', query, re.I))
     table_number = re.search(r'\b(?:bảng|table)\s*(\d+)\b', query.casefold())
     matches = []
     for rank, item in enumerate(evidence):
@@ -648,37 +794,45 @@ def select_metric_row(query, evidence):
                 requested = 'số câu' in query.casefold() or 'bao nhiêu câu' in query.casefold()
             else:
                 field_tokens = focus_tokens(field_text) - {'tb', 'ms', 'score'}
-                requested = bool(field_tokens & wanted)
+                requested = bool(field_tokens & wanted) or (requests_ms and 'ms' in tokens(field_text))
             if requested:
                 columns.append(col)
         if not columns:
             continue
+        selected_rows = []
         for row_index, row in enumerate(rows[1:], 1):
             if len(row) <= max(columns):
                 continue
             label = str(row[0])
-            if not _row_matches(query, label, item):
+            if not _row_matches(query, label, item, match_hops=False):
                 continue
-            row_hop = re.search(r'\b(\d+)\s*[-‑–‐]\s*hop\b', label.casefold())
-            if hop:
-                if not row_hop or hop[1] != row_hop[1]:
-                    continue
-            elif not focus_tokens(label) or not focus_tokens(label) <= wanted:
+            row_hops = _hop_levels(label)
+            if hops and (len(row_hops) != 1 or row_hops[0] not in hops):
+                continue
+            label_tokens = focus_tokens(re.sub(r'\s*\([^()]*\)\s*$', '', label))
+            if not hops and (not label_tokens or not label_tokens <= wanted):
                 continue
             values = [str(row[col] or '').strip() for col in columns]
             if any(not re.fullmatch(r'[-+]?\d[\d.,]*%?', value) for value in values):
                 continue
-            matches.append((-rank, item, row_index, label, header, columns, values))
+            selected_rows.append((row_hops[0] if row_hops else None, row_index, label, values))
+        if hops:
+            if len(selected_rows) != len(hops) or {row[0] for row in selected_rows} != set(hops):
+                continue
+            selected_rows.sort(key=lambda row: hops.index(row[0]))
+        if selected_rows:
+            matches.append((-rank, item, header, columns, selected_rows if hops else selected_rows[:1]))
     if not matches:
         return None
-    _, item, row_index, label, header, columns, values = max(matches, key=lambda entry: entry[0])
+    _, item, header, columns, selected_rows = max(matches, key=lambda entry: entry[0])
     boxes = item.get('metadata', {}).get('cell_bboxes', [])
     cells = [{'evidence_id': item['evidence_id'], 'page': item.get('page'),
               'row_index': row_index, 'column_index': col, 'header': str(header[col]),
               'label': label, 'value': value,
               'bbox': boxes[row_index][col] if row_index < len(boxes) and col < len(boxes[row_index]) else None}
-             for col, value in zip(columns, values)]
-    answer = label + ': ' + '; '.join(f'{header[col]}: {value}' for col, value in zip(columns, values)) + '.'
+             for _, row_index, label, values in selected_rows for col, value in zip(columns, values)]
+    answer = ' '.join(label + ': ' + '; '.join(f'{header[col]}: {value}' for col, value in zip(columns, values)) + '.'
+                      for _, _, label, values in selected_rows)
     return answer, item['evidence_id'], cells
 
 
@@ -768,6 +922,9 @@ def select_percentage_point_difference(query, evidence):
     if not any(phrase in lowered for phrase in ('cao hơn', 'thấp hơn', 'chênh lệch', 'difference')):
         return None
 
+    hops = _hop_levels(query)
+    if hops and len(hops) != 2:
+        return None
     wanted = focus_tokens(query)
     candidates = []
     for rank, item in enumerate(evidence):
@@ -793,18 +950,22 @@ def select_percentage_point_difference(query, evidence):
                 if len(row) <= col:
                     continue
                 label = str(row[0] or '').strip()
+                row_hops = _hop_levels(label)
+                if hops and (len(row_hops) != 1 or row_hops[0] not in hops):
+                    continue
                 label_tokens = focus_tokens(label)
                 overlap = len(label_tokens & wanted)
-                if not label_tokens or not overlap:
+                if not hops and (not label_tokens or not overlap):
                     continue
                 parsed = _parse_decimal(row[col])
                 if parsed is None:
                     continue
                 exact = int(label.casefold() in lowered)
-                query_position = lowered.find(label.casefold()) if exact else len(lowered) + row_index
-                row_matches.append((exact, overlap / len(label_tokens), -query_position,
+                query_position = hops.index(row_hops[0]) if hops else (
+                    lowered.find(label.casefold()) if exact else len(lowered) + row_index)
+                row_matches.append((exact, overlap / max(len(label_tokens), 1), -query_position,
                                     -row_index, row_index, label, str(row[col]).strip(), parsed))
-            if len(row_matches) < 2:
+            if len(row_matches) < 2 or (hops and (len(row_matches) != 2 or row_matches[0][2] == row_matches[1][2])):
                 continue
             row_matches.sort(reverse=True)
             chosen = row_matches[:2]
@@ -815,6 +976,8 @@ def select_percentage_point_difference(query, evidence):
             delta = left_value - right_value
             if 'thấp hơn' in lowered:
                 delta = right_value - left_value
+            elif 'cao hơn' not in lowered:
+                delta = abs(delta)
             if delta < 0:
                 continue
 
@@ -842,7 +1005,7 @@ def select_percentage_point_difference(query, evidence):
             left_display = _format_decimal(left_value)
             right_display = _format_decimal(right_value)
             result_display = _format_decimal(delta)
-            relation = 'cao hơn' if 'thấp hơn' not in lowered else 'thấp hơn'
+            relation = 'thấp hơn' if 'thấp hơn' in lowered else 'cao hơn' if 'cao hơn' in lowered else 'chênh lệch'
             answer = (
                 f'{left_display}% so với {right_display}%, '
                 f'{relation} {result_display} điểm phần trăm.'
@@ -936,7 +1099,9 @@ def select_table_growth(query, evidence):
             (year for year in years if year != target_year),
             None,
         )
-    if not baseline_year or target_year not in cells_by_year or baseline_year not in cells_by_year:
+    if baseline_match and not target_match and len(years) == 2:
+        target_year = next((year for year in years if year != baseline_year), target_year)
+    if not baseline_year or target_year == baseline_year or target_year not in cells_by_year or baseline_year not in cells_by_year:
         return None
 
     target_cell = cells_by_year[target_year]

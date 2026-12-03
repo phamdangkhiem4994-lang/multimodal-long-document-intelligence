@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: dacn-demo
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health

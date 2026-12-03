@@ -1,3 +1,4 @@
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import asyncio
 import base64
@@ -12,6 +13,28 @@ def setup_app(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'application_state', AppState(tmp_path / 'app.sqlite'))
     monkeypatch.setattr(main, 'upload_dir', tmp_path / 'uploads')
     return TestClient(main.app)
+
+
+def test_hosted_demo_requires_auth_and_disables_local_management(tmp_path, monkeypatch):
+    setup_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(main.settings, 'runtime_profile', 'hosted-demo')
+    hosted = FastAPI()
+    hosted.mount('/api', main.app)
+    client = TestClient(hosted, base_url='https://demo.example')
+
+    assert client.get('/api/health').status_code == 200
+    assert client.get('/api/auth/status').json()['has_account'] is False
+    assert client.get('/api/documents').status_code == 401
+    assert client.post('/api/index', json={}).status_code == 404
+
+    response = client.post('/api/auth/register', json={
+        'email': 'demo@example.com', 'display_name': 'Demo', 'password': 'demo-password',
+    })
+    assert response.status_code == 201
+    assert 'Secure' in response.headers['set-cookie']
+    assert client.get('/api/documents').status_code == 200
+    assert client.post('/api/model-profiles/quality/download').status_code == 404
+    assert client.post('/api/document-jobs', headers={'content-length': str(33 * 1024 * 1024)}).status_code == 413
 
 
 def test_reindex_publishes_new_reader_version_and_keeps_history(tmp_path, monkeypatch, sample_native_pdf):
